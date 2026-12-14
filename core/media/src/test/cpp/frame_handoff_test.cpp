@@ -10,6 +10,7 @@ namespace {
 using evcam::FrameClock;
 using evcam::FrameHandoff;
 using evcam::MosaicClock;
+using std::nullopt;
 
 void onlyFreshFramesKeepTheirOwnSlotOnline() {
     using namespace std::chrono_literals;
@@ -31,20 +32,105 @@ void followsFastestCameraInsteadOfCountingEveryCallback() {
     for (int tick = 0; tick < 120; ++tick) {
         // Two 60 fps streams, one 30 fps stream and one 120 fps stream, arriving separately.
         const auto timeNs = tick * 8'333'333LL;
-        previews += clock.advance(8, timeNs);
+        previews += clock.advance({nullopt, nullopt, nullopt, timeNs}).has_value();
         if (tick % 2 == 0) {
-            previews += clock.advance(1, timeNs + 500'000);
-            previews += clock.advance(2, timeNs + 1'000'000);
+            previews += clock.advance({timeNs + 500'000}).has_value();
+            previews += clock.advance({nullopt, timeNs + 1'000'000}).has_value();
         }
-        if (tick % 4 == 0) previews += clock.advance(4, timeNs + 1'500'000);
-        assert(!clock.advance(0, 0));
+        if (tick % 4 == 0) previews += clock.advance({nullopt, nullopt, timeNs + 1'500'000}).has_value();
+        assert(!clock.advance({}));
     }
     assert(previews == 120);
     // The original leader disappears. Combined signals still advance the mosaic.
-    assert(clock.advance(7, 1'000'000'000));
-    assert(clock.advance(7, 1'016'666'667));
+    assert(clock.advance({1'000'000'000, 1'000'000'000, 1'000'000'000}));
+    assert(clock.advance({1'016'666'667, 1'016'666'667, 1'016'666'667}));
     // A faster camera must not be capped by the previous period.
-    assert(clock.advance(4, 1'020'000'000));
+    assert(clock.advance({nullopt, nullopt, 1'020'000'000}));
+}
+
+void delayedCallbacksDoNotStartAnotherMosaic() {
+    MosaicClock clock;
+    assert(clock.advance({0}) == 0);
+    assert(!clock.advance({nullopt, 5'000'000}));
+    assert(clock.advance({33'333'000}) == 33'333'000);
+    // A late pair from another camera can arrive after a newer mosaic.
+    // Neither the late image nor its next in-burst update starts a frame.
+    assert(!clock.advance({nullopt, nullopt, 12'000'000}));
+    assert(!clock.advance({nullopt, nullopt, 45'333'000}));
+    assert(!clock.advance({nullopt, 38'333'000}));
+    assert(clock.advance({66'666'000}) == 66'666'000);
+    assert(!clock.advance({nullopt, 66'666'000}));
+    assert(clock.advance({nullopt, 99'999'000}) == 99'999'000);
+    assert(clock.advance({nullopt, 199'998'000}) == 199'998'000);
+}
+
+void coalescedCallbacksKeepTheLeadingSensorTime() {
+    MosaicClock clock;
+    assert(clock.advance({nullopt, 10'000'000}) == 10'000'000);
+    assert(!clock.advance({22'000'000}));
+    assert(clock.advance({55'000'000, 43'000'000}) == 43'000'000);
+    assert(clock.advance({nullopt, 76'000'000}) == 76'000'000);
+    // A real gap on the leading input must survive into the movie.
+    assert(clock.advance({188'000'000, 176'000'000}) == 176'000'000);
+}
+
+void anyPrimedCameraCanContinueAlone() {
+    for (int slot = 0; slot < evcam::kCameraCount; ++slot) {
+        MosaicClock clock;
+        assert(clock.advance({0, 2'000'000, 4'000'000, 6'000'000}));
+        MosaicClock::Captures captures{};
+        for (const int64_t stamp : {17'000'000, 97'000'000, 128'000'000, 253'000'000}) {
+            captures[slot] = stamp;
+            assert(clock.advance(captures) == stamp);
+        }
+    }
+}
+
+void staggeredCamerasKeepOneMosaicPerCapturePeriod() {
+    MosaicClock clock;
+    constexpr int64_t step = 33'333'333;
+    constexpr int64_t phase = 12'900'000;
+    assert(clock.advance({0}) == 0);
+    assert(!clock.advance({nullopt, phase}));
+    assert(clock.advance({step}) == step);
+    assert(!clock.advance({nullopt, step + phase}));
+    // The offset camera's next frame arrives before the leading callback.
+    // A later frame from the leader is still part of that same capture cycle.
+    for (int i = 2; i < 60; ++i) {
+        assert(!clock.advance({nullopt, i * step + phase}));
+        assert(clock.advance({i * step}) == i * step);
+    }
+    // No detach notification: a healthy peer must take over on its own.
+    assert(!clock.advance({nullopt, 60 * step + phase}));
+    assert(clock.advance({nullopt, 61 * step + phase}) == 61 * step + phase);
+    clock.forget(1);
+    assert(clock.advance({62 * step}) == 62 * step);
+}
+
+void rotationKeepsTheDequeuedSyncFrameOutOfTheCodecQueue() {
+    evcam::CodecBacklog codec;
+    evcam::writer::SegmentTimeline timeline(59'998, 60'000, 30);
+    using Action = evcam::writer::SegmentTimeline::Action;
+    assert(timeline.next(0, true).action == Action::Start);
+    int presented = 1, dequeued = 1;
+    const auto present = [&](int64_t ms) {
+        if (!codec.admit(ms * 1'000'000, presented, dequeued)) return false;
+        ++presented;
+        return true;
+    };
+
+    // The last write completed at t=0. Two swaps precede the sync sample
+    // coming out at t=50 ms. The old file is still closing at t=105 ms.
+    assert(present(5));
+    assert(present(32));
+    assert(timeline.next(5'000, true).action == Action::Start);
+    ++dequeued;
+    assert(present(69));
+    assert(present(105));
+    // No further output: the regular backlog limit still applies.
+    assert(!present(138));
+    ++dequeued;
+    assert(present(171));
 }
 
 void preservesCaptureTimeThroughJitterAndGaps() {
@@ -91,7 +177,7 @@ void blockedEncoderNeverOwnsThePreviewLoop() {
     int previews = 0, dropped = 0;
     for (int i = 0; i <= 60; ++i) {
         const auto captureNs = i * 1'000'000'000LL / 60;
-        if (!clock.advance(15, captureNs)) continue;
+        if (!clock.advance({captureNs, captureNs, captureNs, captureNs})) continue;
         ++previews;
         const auto selected = frames.select(captureNs);
         dropped += selected.dropped;
@@ -117,14 +203,14 @@ void blockedEncoderNeverOwnsThePreviewLoop() {
     encoder.join();
 }
 
-void muxBacklogDropsOnlyRecordingWorkAndReleasesOnProgress() {
+void codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress() {
     evcam::CodecBacklog backlog;
     MosaicClock clock;
     int previews = 0, presented = 0;
     for (int i = 0; i < 60; ++i) {
         const auto ns = i * 1'000'000'000LL / 60;
-        if (clock.advance(15, ns)) ++previews;
-        // A software codec accepts swaps immediately, but only writes one sample in six.
+        if (clock.advance({ns, ns, ns, ns})) ++previews;
+        // A software codec accepts swaps immediately, but only produces one sample in six.
         if (backlog.admit(ns, presented, i / 6)) ++presented;
     }
     assert(previews == 60 && presented == 12);
@@ -134,14 +220,14 @@ void muxBacklogDropsOnlyRecordingWorkAndReleasesOnProgress() {
         ++presented;
     }
     // Stop receiving output again. The counters never roll backwards within a session.
-    const int written = presented - 1;
-    assert(backlog.admit(2'000'000'000, presented, written));
+    const int dequeued = presented - 1;
+    assert(backlog.admit(2'000'000'000, presented, dequeued));
     ++presented;
-    assert(backlog.admit(2'016'666'667, presented, written));
+    assert(backlog.admit(2'016'666'667, presented, dequeued));
     ++presented;
-    assert(!backlog.admit(2'033'333'333, presented, written));
+    assert(!backlog.admit(2'033'333'333, presented, dequeued));
     // Missing output must not permanently starve a codec with internal lookahead.
-    assert(backlog.admit(2'300'000'000, presented, written));
+    assert(backlog.admit(2'300'000'000, presented, dequeued));
 }
 
 void closeWithoutAConsumerPickup() {
@@ -166,8 +252,13 @@ void closeWithoutAConsumerPickup() {
 int main() {
     onlyFreshFramesKeepTheirOwnSlotOnline();
     followsFastestCameraInsteadOfCountingEveryCallback();
+    delayedCallbacksDoNotStartAnotherMosaic();
+    coalescedCallbacksKeepTheLeadingSensorTime();
+    anyPrimedCameraCanContinueAlone();
+    staggeredCamerasKeepOneMosaicPerCapturePeriod();
+    rotationKeepsTheDequeuedSyncFrameOutOfTheCodecQueue();
     preservesCaptureTimeThroughJitterAndGaps();
     blockedEncoderNeverOwnsThePreviewLoop();
-    muxBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();
+    codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();
     closeWithoutAConsumerPickup();
 }

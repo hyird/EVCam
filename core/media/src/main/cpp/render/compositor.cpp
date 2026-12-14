@@ -61,6 +61,7 @@ void Compositor::destroyInput(int slot) {
     }
     invoke([this, slot](Renderer& renderer) {
         renderer.destroyInput(slot);
+        mosaic_.forget(slot);
         counters_.online &= ~(1u << slot);
         return true;
     }, true);
@@ -79,7 +80,7 @@ Metrics Compositor::snapshot() {
     if (writer_) {
         result.recording &= !writer_->failed() && !encoder_->failed();
         result.rendered = encoder_->presented();
-        result.encoded = writer_->encodedSamples();
+        result.encoded = writer_->writtenSamples();
         result.segment = writer_->segmentIndex();
         result.bytes = writer_->bytesWritten();
         result.bitrate = writer_->bitrate();
@@ -243,32 +244,30 @@ bool Compositor::dispatch(Renderer& renderer) {
 }
 
 void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now) {
-    unsigned changed = 0, online = 0;
-    int64_t captureNs = 0;
+    MosaicClock::Captures captures{};
+    unsigned online = 0;
     inputDeadline_ = Clock::time_point::max();
     for (int i = 0; i < kCameraCount; ++i) {
         const unsigned bit = 1u << i;
         if (inputs.dirty & bit) {
-            if (auto timestamp = renderer.latch(i, inputs.arrivalNs[i])) {
-                changed |= bit;
-                ++counters_.latched[i];
-                captureNs = std::max(captureNs, *timestamp);
-            }
+            captures[i] = renderer.latch(i, inputs.arrivalNs[i]);
+            if (captures[i]) ++counters_.latched[i];
         }
         const bool expired = renderer.expireInput(i, now);
+        if (expired) mosaic_.forget(i);
         const auto deadline = renderer.inputDeadline(i);
         inputDeadline_ = std::min(inputDeadline_, deadline);
         if (deadline != Clock::time_point::max()) online |= bit;
-        if (((changed & bit) || redraw || expired) && renderer.hasPreview(i) && renderer.renderPreview(i)) {
+        if ((captures[i] || redraw || expired) && renderer.hasPreview(i) && renderer.renderPreview(i)) {
             ++counters_.previews[i];
         }
     }
     const bool lost = (counters_.online & ~online) != 0;
     counters_.online = online;
     if (!online) mosaic_ = {};
-    const bool fresh = mosaic_.advance(changed & online, captureNs);
-    if (renderer.hasComposite() && (redraw || fresh || lost) && renderer.renderComposite() &&
-        (fresh || !counters_.composite)) countPreview(now);
+    const auto captureNs = mosaic_.advance(captures);
+    if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
+        (captureNs || !counters_.composite)) countPreview(now);
 
     if (!counters_.recording) return;
     if (writer_->failed() || encoder_->failed()) {
@@ -277,11 +276,11 @@ void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clo
     }
     if (!online) return;
     std::optional<int64_t> input;
-    if (fresh && captureNs >= startNs_) {
-        input = captureNs - startNs_;
+    if (captureNs && *captureNs >= startNs_) {
+        input = *captureNs - startNs_;
         ++counters_.requested;
     }
-    if (!encoder_->offer(renderer, input, writer_->encodedSamples(), counters_.dropped)) {
+    if (!encoder_->offer(renderer, input, writer_->dequeuedSamples(), counters_.dropped)) {
         ++counters_.dropped;
         counters_.recording = false;
     }

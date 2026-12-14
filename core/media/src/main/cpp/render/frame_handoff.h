@@ -13,16 +13,16 @@ namespace evcam {
 // progresses. Allow probes for codecs that buffer or discard inputs internally.
 class CodecBacklog {
 public:
-    bool admit(int64_t ptsNs, int64_t presented, int64_t written) {
-        if (presented - written >= 3 && written == lastWritten_ && ptsNs - lastNs_ < 250'000'000)
+    bool admit(int64_t ptsNs, int64_t presented, int64_t dequeued) {
+        if (presented - dequeued >= 3 && dequeued == lastDequeued_ && ptsNs - lastNs_ < 250'000'000)
             return false;
-        lastWritten_ = written;
+        lastDequeued_ = dequeued;
         lastNs_ = ptsNs;
         return true;
     }
 
 private:
-    int64_t lastWritten_ = 0, lastNs_ = 0;
+    int64_t lastDequeued_ = 0, lastNs_ = 0;
 };
 
 // One producer, one consumer. The encoder owns a bank until its next wait(),

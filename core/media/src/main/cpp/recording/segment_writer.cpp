@@ -129,7 +129,7 @@ struct SegmentWriter::Impl {
     std::thread worker;
     writer::SegmentFile file;
     std::atomic<int64_t> drainMs{-1};
-    std::atomic<int64_t> samples{0}, bytes{0};
+    std::atomic<int64_t> dequeued{0}, written{0}, bytes{0};
     std::atomic<int> segment{0}, bitrate, requestedBitrate{0};
     std::atomic<bool> failed{false}, storageFailed{false}, interrupted{false};
 
@@ -314,6 +314,9 @@ struct SegmentWriter::Impl {
             setError("Invalid or incomplete video output sample");
             return false;
         }
+        // A sync sample is already out of MediaCodec while we finish, validate and
+        // publish the old segment. Credit it once, even if the timeline skips it.
+        ++dequeued;
         const auto sample = timeline.next(info.presentationTimeUs, info.flags & kSyncSample);
         if (sample.requestSync && syncRequest && drainMs.load() < 0) {
             const auto status = AMediaCodec_setParameters(codec.get(), syncRequest.get());
@@ -341,8 +344,8 @@ struct SegmentWriter::Impl {
                    "AMediaMuxer_writeSampleData")) return storageError();
         segmentBytes += info.size;
         bytes += info.size;
-        if (sample.action == Timeline::Action::Start && samples.load() > 0) ++segment;
-        ++samples;
+        if (sample.action == Timeline::Action::Start && written.load() > 0) ++segment;
+        ++written;
         if (!writer::writeRecoverySample(file.indexFd(), info.presentationTimeUs, info.flags != 0,
                                          data, info.size)) {
             setError("Cannot append recovery index: %s", strerror(errno));
@@ -433,7 +436,7 @@ struct SegmentWriter::Impl {
         if (!check(AMediaCodec_stop(codec.get()), "AMediaCodec_stop")) failed.store(true);
         if (!finishSegment()) failed.store(true);
         file.discard();
-        if (!failed.load() && !samples.load()) {
+        if (!failed.load() && !written.load()) {
             setError("Recording ended without a video sync sample");
             failed.store(true);
         }
@@ -461,7 +464,8 @@ SegmentWriter::SegmentWriter(std::unique_ptr<Impl> impl) : impl_(std::move(impl)
 SegmentWriter::~SegmentWriter() = default;
 
 ANativeWindow* SegmentWriter::window() const { return impl_->surface.get(); }
-int64_t SegmentWriter::encodedSamples() const { return impl_->samples.load(); }
+int64_t SegmentWriter::dequeuedSamples() const { return impl_->dequeued.load(); }
+int64_t SegmentWriter::writtenSamples() const { return impl_->written.load(); }
 int SegmentWriter::segmentIndex() const { return impl_->segment.load(); }
 bool SegmentWriter::failed() const { return impl_->failed.load(); }
 bool SegmentWriter::storageFailed() const { return impl_->storageFailed.load(); }

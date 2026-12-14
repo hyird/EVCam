@@ -81,7 +81,7 @@ void EncoderSurface::releaseInputs() {
     }
 }
 
-bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t written, int64_t& dropped) {
+bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t dequeued, int64_t& dropped) {
     const auto selection = frames_.select(ptsNs);
     if (selection.dropped) ++dropped;
     if (selection.retired) {
@@ -90,7 +90,7 @@ bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, int
         eglDestroySyncKHR(display_, std::exchange(selection.retired->image.fence, EGL_NO_SYNC_KHR));
     }
     if (!selection.write) return true;
-    if (!backlog_.admit(selection.write->ptsNs, presented(), written)) {
+    if (!backlog_.admit(selection.write->ptsNs, presented(), dequeued)) {
         ++dropped;
         return true;
     }

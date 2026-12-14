@@ -35,7 +35,7 @@ public:
     int64_t presented() const { return presented_.load(); }
 
     // Producer only. No GPU/codec waits, no recording draw, no allocation on the CPU.
-    bool offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t written, int64_t& dropped);
+    bool offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t dequeued, int64_t& dropped);
     void releaseInputs(); // Preview context, after stop() has joined.
 
 private:

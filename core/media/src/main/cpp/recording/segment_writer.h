@@ -29,7 +29,8 @@ public:
                                                 bool& storageFailed);
     ~SegmentWriter();
     ANativeWindow* window() const;
-    int64_t encodedSamples() const;
+    int64_t dequeuedSamples() const;
+    int64_t writtenSamples() const;
     int segmentIndex() const;
     bool failed() const;
     bool storageFailed() const;
