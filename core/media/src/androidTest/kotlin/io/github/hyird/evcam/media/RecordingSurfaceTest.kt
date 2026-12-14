@@ -50,9 +50,18 @@ class RecordingSurfaceTest {
         recordAndVerify(dualProfile(RecordingCodec.HEVC))
     }
 
-    private fun dualProfile(codec: RecordingCodec): EncodingProfile {
-        val profile = EncodingProfiles(320, 240, 30, codec).discover().firstOrNull { it.dual }
-        assumeTrue("No dual hardware candidate for $codec at 320×240", profile != null)
+    @Test fun parallelHevcKeepsThirtyFrameGroupsAtRateHint27() {
+        recordAndVerify(dualProfile(RecordingCodec.HEVC, 27))
+    }
+
+    @Test fun parallelAvcKeepsThirtyFrameGroupsAtRateHint29() {
+        recordAndVerify(dualProfile(RecordingCodec.AVC, 29))
+    }
+
+    private fun dualProfile(codec: RecordingCodec, rateHint: Int = 30): EncodingProfile {
+        val profile = EncodingProfiles(320, 240, rateHint, codec).discover()
+            .firstOrNull { it.dual && it.rateHint == rateHint }
+        assumeTrue("No dual hardware candidate for $codec at 320×240 and $rateHint fps", profile != null)
         return requireNotNull(profile)
     }
 

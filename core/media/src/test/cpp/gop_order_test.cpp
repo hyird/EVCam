@@ -14,11 +14,15 @@ constexpr uint8_t avcP[] = {0, 0, 1, 0x41, 0x80};
 constexpr uint8_t hevcIdr[] = {0, 0, 1, 0x40, 1, 0x80, 0, 0, 0, 1, 0x26, 1, 0x80};
 
 void periodicIdrsAlignWithEveryLaneReuse() {
-    for (int rate : {24, 30, 50, 60}) {
+    // Measured rates include 27 (HEVC) and 29 (AVC), where truncation
+    // can shorten the hardware period by one frame.
+    for (int rate = 1; rate <= 240; ++rate) {
         const auto hevc = GopOrder::intervalSeconds("OMX.hantro.video.encoder.hevc", rate);
         const auto avc = GopOrder::intervalSeconds("OMX.hantro.video.encoder.avc", rate);
         assert(static_cast<int>(hevc * rate) + 1 == group);
         assert(static_cast<int>(avc * rate) == group);
+        assert(static_cast<int>(static_cast<double>(hevc) * rate) + 1 == group);
+        assert(static_cast<int>(static_cast<double>(avc) * rate) == group);
         assert(GopOrder::intervalSeconds("other.hevc", rate) == avc);
     }
     // A successful sync request on Hantro can produce TRAIL_R with the key

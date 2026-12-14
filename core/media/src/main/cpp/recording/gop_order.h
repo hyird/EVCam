@@ -2,8 +2,10 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -38,9 +40,14 @@ public:
     // MediaCodec converts seconds to frames using the configured rate hint.
     // Hantro HEVC counts the intervening frames, excluding the IDR itself.
     // Hantro AVC uses the full period. Check the actual output on every reuse.
-    static constexpr float intervalSeconds(std::string_view codecName, int rateHint) {
+    static float intervalSeconds(std::string_view codecName, int rateHint) {
         const int frames = codecName == "OMX.hantro.video.encoder.hevc" ? kFrames - 1 : kFrames;
-        return static_cast<float>(frames) / rateHint;
+        const float seconds = static_cast<float>(frames) / rateHint;
+        // MediaCodec truncates the frame count. Round an undershooting quotient
+        // up by one float step so e.g. (29 / 27) * 27 cannot become 28.
+        if (static_cast<double>(seconds) * rateHint < frames)
+            return std::nextafter(seconds, std::numeric_limits<float>::infinity());
+        return seconds;
     }
 
     // Reuse a lane only after its previous output was fully drained.
