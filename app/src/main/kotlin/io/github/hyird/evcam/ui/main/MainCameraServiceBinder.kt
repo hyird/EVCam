@@ -14,7 +14,7 @@ internal class MainCameraServiceBinder(
     private val activity: Context,
     private val onServiceChanged: (CameraServiceUiApi?) -> Unit,
 ) {
-    // Only callbacks for this exact registration can change the resumed activity's session.
+    // Only callbacks for this exact registration can change the visible activity's session.
     private var connection: ServiceConnection? = null
 
     fun startAndBind() {

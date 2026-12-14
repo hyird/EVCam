@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
         TimeWatermark.applyStyle(binding.tvDatetime)
         binding.tvDatetime.setHorizontallyScrolling(false)
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
                     binding.tvDatetime.text = TimeWatermark.format()
                     delay(TimeWatermark.nextSecondDelayMs())
@@ -121,9 +121,10 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    override fun onPause() {
+    override fun onStop() {
+        // 返回回看页时，暂停后的实时画面仍参与转场。等页面不可见再解绑预览和录制状态。
         serviceBinder.unbind()
-        super.onPause()
+        super.onStop()
     }
 
     override fun onDestroy() {
