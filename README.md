@@ -56,6 +56,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Windows 使用 `gradlew.bat`。Release 产物为 `app/build/outputs/apk/release/app-release.apk`。仓库使用公开测试签名，不能作为生产发布的信任凭据。切换签名前应备份数据，同包名但不同签名的 APK 不能相互覆盖。
 
+推送到 `V2` 或向 `V2` 提交拉取请求时，[构建 APK](https://github.com/hyird/EVCam/actions/workflows/apk.yml) 会自动运行，也可以在该页手动触发。登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载 `EVCam-arm64-v8a.apk`。CI 仅提供测试签名的安装包，不创建正式发布。
+
 应用只识别 [hyird/EVCam 的正式发布](https://github.com/hyird/EVCam/releases)，标签为 `evcam-X.Y.Z`，附件为 `evcam-X.Y.Z.apk`。安装前核对包名、版本、递增的版本编码和签名。`release.bat` 是 Windows 交互式发布工具，确认后会推送标签并创建 GitHub Release；本地构建不需要运行它。
 
 ## 代码结构
