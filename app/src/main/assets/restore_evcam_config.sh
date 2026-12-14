@@ -14,7 +14,7 @@ WHITELIST_FILE="/system/etc/ecarx_str_policies.xml"
 BGMS_FILE="/vendor/etc/bgms_config.xml"
 
 # 备份目录
-BACKUP_DIR="/data/media/11/evcam_backup"
+BACKUP_DIR="/data/media/11/io.github.hyird.evcam/backup"
 
 # ==================== 工具函数 ====================
 

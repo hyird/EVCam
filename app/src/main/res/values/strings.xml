@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">电车记录仪 V2</string>
-    <string name="accessibility_service_description">保活服务：用于提高 EVCam V2 后台运行稳定性，确保预览、录制和车机事件处理正常工作。\n\n本服务不会监控或操作任何用户界面，不会收集任何隐私信息，仅用于保持应用进程活跃。</string>
+    <string name="app_name">电车记录仪</string>
+    <string name="accessibility_service_description">根据前台窗口的应用包名和页面名称识别全景、泊车等避让目标。仅在本机处理，不读取窗口内容，不执行手势。启用开机自启动后，服务连接时也会检查相机服务是否需要恢复。</string>
 </resources>

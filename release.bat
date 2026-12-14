@@ -1,227 +1,91 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0" || exit /b 1
+set "REPO=hyird/EVCam"
+set "OUT=app\build\outputs\apk\release"
+set "GH_HOST=github.com"
 
-REM 设置 JAVA_HOME
-if "%JAVA_HOME%"=="" (
-    for /d %%d in ("C:\Program Files\Eclipse Adoptium\jdk-21*") do (
-        set "JAVA_HOME=%%d"
-    )
-    if "!JAVA_HOME!"=="" for /d %%d in ("C:\Program Files\Eclipse Adoptium\jdk-17*") do (
-        set "JAVA_HOME=%%d"
-    )
-    if "!JAVA_HOME!"=="" if exist "C:\Program Files\Java\jdk-21" set "JAVA_HOME=C:\Program Files\Java\jdk-21"
-    if "!JAVA_HOME!"=="" if exist "C:\Program Files\Java\jdk-17" set "JAVA_HOME=C:\Program Files\Java\jdk-17"
-    if "!JAVA_HOME!"=="" if exist "C:\Program Files\Java\jdk-25.0.2" set "JAVA_HOME=C:\Program Files\Java\jdk-25.0.2"
-    
-    if "!JAVA_HOME!"=="" (
-        echo 错误: 未设置 JAVA_HOME 且未找到 JDK!
-        echo 请安装 JDK 17+ 或手动设置 JAVA_HOME
-        pause
-        exit /b 1
-    )
-    echo [信息] 使用 JAVA_HOME: !JAVA_HOME!
+echo EVCam 发布助手 - %REPO%
+where git >nul 2>&1 || goto tools
+where gh >nul 2>&1 || goto tools
+where powershell.exe >nul 2>&1 || goto tools
+gh auth status --hostname github.com >nul 2>&1 || goto tools
+
+rem 仅允许推送至本项目，且不输出可能含有凭据的远程地址。
+powershell.exe -NoProfile -NonInteractive -Command "$urls = @(git remote get-url --push --all origin); if ($LASTEXITCODE -ne 0 -or $urls.Count -ne 1 -or $urls[0] -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)hyird/EVCam(\.git)?/?$') { exit 1 }"
+if errorlevel 1 (
+    echo [错误] 请将 origin 推送地址设为 https://github.com/%REPO%.git 或对应 SSH 地址。
+    goto failed
 )
-set "PATH=%JAVA_HOME%\bin;%PATH%"
+set "REVISION="
+for /f %%R in ('git rev-parse --verify HEAD') do set "REVISION=%%R"
+if not defined REVISION goto failed
+call :clean_tree || goto failed
 
-echo.
-echo ====================================================
-echo   EVCam 发布助手
-echo ====================================================
-echo.
-echo 此脚本将执行:
-echo   1. 构建 Release APK
-echo   2. 创建 Git Tag 并推送
-echo   3. 创建 GitHub Release 并上传 APK
-echo.
-echo 注意: 请在运行此脚本前手动提交并推送代码
-echo.
+if not defined JAVA_HOME if exist "%ProgramFiles%\Android\Android Studio\jbr\bin\java.exe" set "JAVA_HOME=%ProgramFiles%\Android\Android Studio\jbr"
+if not defined JAVA_HOME for /d %%D in ("%ProgramFiles%\Eclipse Adoptium\jdk-21*" "%ProgramFiles%\Java\jdk-21*" "%ProgramFiles%\Eclipse Adoptium\jdk-17*" "%ProgramFiles%\Java\jdk-17*") do if not defined JAVA_HOME set "JAVA_HOME=%%D"
 
-REM 检查未提交的更改（仅提示，不阻止）
-git diff --quiet
-set HAS_CHANGES=%ERRORLEVEL%
-git diff --cached --quiet
-set HAS_STAGED=%ERRORLEVEL%
+echo [构建] 正在构建 Release APK...
+call gradlew.bat :app:clean :app:assembleRelease
+if errorlevel 1 goto failed
 
-if !HAS_CHANGES! NEQ 0 (
-    echo [提示] 存在未提交的更改
+rem 从实际构建产物读取版本，拒绝其他包名、未签名输出和非正式版本。
+set "VERSION="
+for /f "delims=" %%V in ('powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $m = Get-Content -Raw -Encoding UTF8 '%OUT%\output-metadata.json' | ConvertFrom-Json; $apk = $m.elements[0]; if ($m.applicationId -cne 'io.github.hyird.evcam' -or $m.variantName -cne 'release' -or $m.elements.Count -ne 1 -or $apk.outputFile -cne 'app-release.apk' -or $apk.versionCode -lt 1 -or $apk.versionName -notmatch '\A(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}\z') { exit 1 }; foreach ($n in $apk.versionName.Split('.')) { [void][int]$n }; $apk.versionName"') do set "VERSION=%%V"
+if not defined VERSION goto invalid_apk
+if not exist "%OUT%\app-release.apk" goto invalid_apk
+set "TAG=evcam-%VERSION%"
+set "ASSET=%OUT%\%TAG%.apk"
+
+git show-ref --verify --quiet "refs/tags/%TAG%"
+if not "%ERRORLEVEL%"=="1" goto tag_conflict
+git ls-remote --exit-code --tags origin "refs/tags/%TAG%" >nul
+if not "%ERRORLEVEL%"=="2" goto tag_conflict
+
+echo 仓库: %REPO%
+echo 提交: %REVISION%
+echo 标签: %TAG%
+echo 文件: %ASSET%
+choice /c YN /m "确认推送标签并创建 GitHub Release?"
+if errorlevel 2 goto cancelled
+if not errorlevel 1 goto cancelled
+call :clean_tree || goto failed
+copy /y "%OUT%\app-release.apk" "%ASSET%" >nul || goto failed
+git tag -a "%TAG%" -m "EVCam %VERSION%" "%REVISION%" || goto failed
+git push origin "refs/tags/%TAG%" || goto failed
+gh release create "%TAG%" "%ASSET%" --repo "%REPO%" --verify-tag --title "EVCam %VERSION%" --generate-notes
+if errorlevel 1 (
+    echo [错误] 标签已推送，请检查 GitHub 并使用现有标签和上述 APK 完成发布。
+    goto failed
 )
-if !HAS_STAGED! NEQ 0 (
-    echo [提示] 存在已暂存但未提交的更改
-)
+echo [成功] https://github.com/%REPO%/releases/tag/%TAG%
+goto done
 
-REM 从 build.gradle.kts 读取当前版本号
-set GRADLE_FILE=app\build.gradle.kts
-if not exist "%GRADLE_FILE%" (
-    echo 错误: 未找到 %GRADLE_FILE%!
-    pause
+:clean_tree
+powershell.exe -NoProfile -NonInteractive -Command "$changes = git status --porcelain; if ($LASTEXITCODE -ne 0 -or $changes) { exit 1 }; $head = git rev-parse --verify HEAD; if ($head -ne $env:REVISION) { exit 1 }"
+if errorlevel 1 (
+    echo [错误] 工作目录不干净或提交已更改，请提交代码后重新发布。
     exit /b 1
 )
-
-set CURRENT_VERSION_NAME=unknown
-for /f "tokens=*" %%a in ('findstr /R "versionName" "%GRADLE_FILE%"') do (
-    set "LINE=%%a"
-)
-for /f "tokens=3 delims= " %%b in ("!LINE!") do (
-    set "TEMP=%%~b"
-)
-set CURRENT_VERSION_NAME=!TEMP:"=!
-echo [信息] 当前版本号: !CURRENT_VERSION_NAME!
-
-REM 从版本号生成 Git Tag
-set VERSION=v!CURRENT_VERSION_NAME!
-
-echo.
-echo ====================================================
-echo   发布确认
-echo ====================================================
-echo   版本号:    !CURRENT_VERSION_NAME!
-echo   Git Tag:   !VERSION!
-echo ====================================================
-echo.
-set /p CONFIRM="是否继续? (Y/N): "
-if /i not "!CONFIRM!"=="Y" (
-    echo [取消] 用户取消操作
-    pause
-    exit /b 0
-)
-
-REM 步骤 1: 清理
-echo.
-echo [1/5] 清理旧构建...
-call gradlew.bat clean
-if errorlevel 1 goto build_error
-echo [完成] 清理完成
-echo.
-
-REM 步骤 2: 构建 Release APK
-echo [2/5] 构建 Release APK...
-call gradlew.bat assembleRelease
-if errorlevel 1 goto build_error
-echo [完成] 构建成功
-echo.
-
-REM 检查 APK
-set APK_PATH=app\build\outputs\apk\release\app-release.apk
-if not exist "%APK_PATH%" goto apk_not_found
-
-REM 重命名 APK
-set RENAMED_APK=app\build\outputs\apk\release\EVCam-!VERSION!-release.apk
-copy "%APK_PATH%" "!RENAMED_APK!" > nul
-echo [完成] APK 已重命名为: EVCam-!VERSION!-release.apk
-echo.
-
-REM 步骤 3: 创建 Git Tag
-echo [3/5] 创建 Git Tag...
-
-set "TAG_EXISTS="
-for /f "delims=" %%t in ('git tag -l !VERSION!') do set "TAG_EXISTS=1"
-
-if not defined TAG_EXISTS goto create_new_tag
-
-echo [提示] Tag !VERSION! 已存在
-set /p RETAG="是否删除并重建? (Y/N): "
-if /i not "!RETAG!"=="Y" goto push_tag
-
-git tag -d !VERSION!
-if errorlevel 1 goto tag_create_error
-echo [完成] 本地 Tag 已删除
-
-:create_new_tag
-git tag -a !VERSION! -m "Release !VERSION!"
-if errorlevel 1 goto tag_create_error
-
-:push_tag
-echo [推送] 推送 Tag...
-git push origin !VERSION!
-if not errorlevel 1 goto tag_pushed
-
-echo [提示] 远程 Tag 可能已存在, 强制推送...
-git push origin !VERSION! --force
-if errorlevel 1 goto tag_push_error
-
-:tag_pushed
-echo [完成] Tag 已推送
-echo.
-
-REM 步骤 4: 检查 GitHub CLI
-echo [4/5] 检查 GitHub CLI...
-where gh > nul 2>&1
-if errorlevel 1 goto no_gh
-
-echo [完成] GitHub CLI 可用
-echo.
-
-REM 步骤 5: 发布说明
-echo [5/5] 准备发布说明...
-echo.
-echo [输入] 请输入发布说明 (直接回车跳过)
-set /p RELEASE_NOTES="说明: "
-echo.
-
-REM 创建 GitHub Release
-echo 正在创建 GitHub Release...
-if "!RELEASE_NOTES!"=="" (
-    gh release create !VERSION! "!RENAMED_APK!" --title "EVCam !VERSION!" --notes ""
-) else (
-    gh release create !VERSION! "!RENAMED_APK!" --title "EVCam !VERSION!" --notes "!RELEASE_NOTES!"
-)
-if errorlevel 1 goto release_error
-
-echo.
-echo ====================================================
-echo [成功] 发布完成!
-echo ====================================================
-echo.
-echo 版本: !VERSION!
-echo APK: !RENAMED_APK!
-echo.
-echo 查看: gh release view !VERSION! --web
-echo.
-pause
 exit /b 0
 
-REM 错误处理
-:build_error
-echo [错误] 构建失败
+:tools
+echo [错误] 需要 Git、Windows PowerShell 和已登录 github.com 的 GitHub CLI。
+goto failed
+:invalid_apk
+echo [错误] 请检查签名、包名、版本号和 Release APK 输出。
+goto failed
+:tag_conflict
+echo [错误] 标签 %TAG% 已存在或无法检查，不会覆盖任何标签。
+:failed
+echo 发布失败。
+popd
 pause
 exit /b 1
 
-:apk_not_found
-echo [错误] 未找到 APK: %APK_PATH%
-pause
-exit /b 1
-
-:tag_create_error
-echo [错误] 创建 Tag 失败
-echo   - 运行 git tag -d !VERSION! 删除本地 tag
-pause
-exit /b 1
-
-:tag_push_error
-echo [错误] 推送 Tag 失败
-echo   - Tag 可能已存在于远程
-echo   - 网络问题
-echo   - 权限不足
-pause
-exit /b 1
-
-:no_gh
-echo [警告] 未找到 GitHub CLI
-echo.
-echo 请手动创建 Release:
-echo   1. https://github.com/suyunkai/EVCam/releases/new
-echo   2. Tag: !VERSION!
-echo   3. 上传: !RENAMED_APK!
-echo.
-echo APK 位置: !RENAMED_APK!
-echo.
+:cancelled
+echo 已取消发布。
+:done
+popd
 pause
 exit /b 0
-
-:release_error
-echo [错误] 创建 Release 失败
-echo   - 运行 gh auth login 登录
-echo   - 检查权限
-echo   - Tag 可能已有 Release
-pause
-exit /b 1

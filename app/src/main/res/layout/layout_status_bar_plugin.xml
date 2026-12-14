@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/status_bar_plugin_bg"
+    android:orientation="vertical">
+
+    <RelativeLayout
+        android:id="@+id/header_status_bar_recording"
+        android:layout_width="match_parent"
+        android:layout_height="@dimen/status_bar_dvr_h"
+        android:clickable="true"
+        android:focusable="true">
+
+        <TextView
+            android:id="@+id/tv_status_bar_recording_label"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="行车记录仪"
+            android:textColor="#E5000000"
+            android:fontFamily="sans-serif-medium"
+            android:textSize="@dimen/status_bar_title_text"
+            android:textStyle="bold"
+            android:layout_alignParentStart="true"
+            android:layout_alignParentTop="true" />
+
+        <TextView
+            android:id="@+id/tv_status_bar_recording_state"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="未录制"
+            android:textColor="#66000000"
+            android:textSize="@dimen/status_bar_body_text"
+            android:layout_alignStart="@id/tv_status_bar_recording_label"
+            android:layout_alignParentBottom="true" />
+
+        <CheckedTextView
+            android:id="@+id/switch_status_bar_recording"
+            android:layout_width="@dimen/status_bar_switch_w"
+            android:layout_height="@dimen/status_bar_switch_h"
+            android:background="@drawable/status_bar_switch_bg"
+            android:clickable="true"
+            android:focusable="false"
+            android:gravity="center"
+            android:layout_alignParentEnd="true"
+            android:layout_centerVertical="true" />
+    </RelativeLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="@dimen/status_bar_divider_gap"
+        android:background="#1A000000" />
+
+    <Button
+        android:id="@+id/btn_status_bar_open"
+        android:layout_width="match_parent"
+        android:layout_height="@dimen/status_bar_btn_h"
+        android:layout_marginTop="@dimen/status_bar_divider_gap"
+        android:background="@drawable/status_bar_button_bg"
+        android:gravity="center"
+        android:includeFontPadding="false"
+        android:stateListAnimator="@null"
+        android:textAlignment="center"
+        android:text="打开主界面"
+        android:textAllCaps="false"
+        android:textColor="#E5000000"
+        android:fontFamily="sans-serif-medium"
+        android:textSize="@dimen/status_bar_body_text"
+        android:textStyle="bold" />
+</LinearLayout>

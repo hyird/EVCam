@@ -1,320 +1,97 @@
 # EVCam
 
-EVCam 是面向吉利银河车机的 V2 行车记录仪应用。当前主线是 Kotlin V2 架构，通过前台服务驱动多路车载摄像头预览、录制、补盲小窗、鱼眼矫正、避让、开机自启和保活。
+EVCam 是面向吉利银河车机的四路行车记录仪。前台服务管理摄像头、合成预览、H.264 / H.265 分段录像、转向补盲、鱼眼校正、前台应用避让和屏幕休眠恢复。支持紧急锁定、回放、截图、循环清理、开机启动、自定义按键和 Flyme Auto 状态栏控制。
 
-## 当前状态
+**这是一次全新安装。** 包名和命名空间为 `io.github.hyird.evcam`，版本从 `1.0.0`（`versionCode = 1`）开始。新包不会覆盖旧包，也不迁移旧设置、授权、广播命令或回放索引。请先停止旧版录制和自启，以免争用摄像头。卸载旧版前先备份它的应用专属目录，Android 卸载时可能一并删除其中的录像。
 
-- App namespace: `com.kooo.evcam`
-- 安装包名: `com.kooo.evcam.v2`
-- 模块: `:app`、`:core:model`
-- 当前版本: `2.0.0-test-05091630`
-- 最低 SDK: 28
-- target / compile SDK: 36
-- Native ABI: `arm64-v8a`
-- Release 签名: 使用 `keystore/release.jks` 中已配置的测试签名
+## 使用
 
-## 功能
+要求 Android 11（API 30）或更高版本、`arm64-v8a`、可用的 Camera2 输入和支持 Surface 输入的 AVC 或 HEVC 编码器。转向信号、车辆按键、系统小窗和状态栏插件依赖车机支持。首次运行授予相机权限；悬浮窗、使用情况访问、通知、存储等按实际使用的功能授权。
 
-- 四路摄像头合成预览和 H.264 分段录制。
-- Zig native GLES 合成器，负责 EGL/OES 输入、预览 worker、编码器 Surface 渲染和 native 分段写入。
-- 主预览、鱼眼预览、补盲预览 Surface 所有权管理，支持优先级抢占。
-- 预览/录制鱼眼参数与补盲鱼眼参数独立配置。
-- 转向灯 VHAL 事件驱动补盲小窗。
-- 补盲画面二级校正，支持缩放、平移、旋转调节。
-- 前台应用避让：隐藏 UI、停止/恢复录制、隐藏补盲、自动录制恢复。
-- 屏幕关闭/点亮处理：释放/重连摄像头，延迟恢复录制。
-- 前台服务、开机广播、保活 worker/provider/receiver、唤醒锁、无障碍保活。
-- Flyme Auto 状态栏插件和自定义按键 VHAL 控制。
-- 视频回放缓存和存储清理。
-- 设置页支持车型、权限、启动、录制、存储清理、自定义按键、避让、鱼眼、补盲。
+从主屏进入回放，点击设置。默认车型是银河 A7（带智驾）。至少一路有有效画面即可录制。单路断流后显示离线标记并独立重连；全部离线时结束当前分段，有画面后按录制意图恢复。
 
-## 支持车型预设
-
-当前车型预设位于 `V2VehicleModelSettings`：
-
-| 预设 | 前 | 后 | 左 | 右 |
+| 车型 | 前 | 后 | 左 | 右 |
 | --- | --- | --- | --- | --- |
-| `银河E5` | `2` | `1` | `3` | `0` |
-| `26款星舰7` | `3` | `2` | `4` | `1` |
-| `银河A7(带智驾)` | `2` | `1` | `3` | `0` |
-| `自定义` | 用户自定义 | 用户自定义 | 用户自定义 | 用户自定义 |
+| 银河 E5 | 2 | 1 | 3 | 0 |
+| 26 款星舰 7 | 3 | 2 | 4 | 1 |
+| 银河 A7（带智驾） | 2 | 1 | 3 | 0 |
+| 自定义（初始值） | 0 | 1 | 2 | 3 |
 
-默认预设是 `银河A7(带智驾)`。支持自定义摄像头映射，用户可在设置中为前后左右分别指定摄像头 ID。
+星舰 7 仅枚举到四路且缺少 ID `4` 时，左侧使用设备枚举的首个 ID。自定义车型可以分别指定四个 ID。主预览和录像共用一组鱼眼参数，补盲使用独立参数，还可做缩放、平移、镜像和旋转校正。
 
-## 构建环境
+### 录制控制与设置
 
-- JDK 17+
-- Android Gradle Plugin 9.0.0
-- Gradle wrapper 9.1.0
-- Android SDK / build tools for compile SDK 36
-- Android NDK `28.2.13676358`
-- CMake `3.22.1`
-- `zig` 需要在 `PATH` 中可用
+- 手动开始或停止优先于本次行程的自动录制设置。熄屏会释放相机，泊车避让按配置暂停录制；亮屏或避让结束只恢复仍然需要的录制。手动退出会停止后台服务并阻止该次开机内自动拉起，直至手动重新打开。
+- 鱼眼和补盲校正随画面更新；自动录制和避让策略立即重新判断。修改车型只重连映射发生变化的镜头，修改分辨率会先结束当前分段再重建媒体管线。分段时长和存储位置在下一分段生效。
+- 「启动中」不等于已经写入录像。主屏只在有有效编码样本写入后显示「录制中」，并提示断流、存储降级、写入停滞和重试。
 
-`:app` 必须构建 native 部分。CMake 会在 `app/src/main/zig` 下调用 `zig build`。
+### 预览与录制画质
 
-## 构建命令
+- 每路摄像头在当前输入分辨率下请求设备公布的最高可用帧率，同上限优先固定档。预览按实际到帧渲染，不等慢镜头，也不受录制定时器限制。开启录制不重配相机会话。
+- **录制设置只保留分辨率和分段时长。** 所选尺寸同时用于每路相机输入和整幅四宫格录像。无法提供该尺寸的镜头显示离线，不用小图放大替代。优先硬件编码；故障时只切换到支持同一尺寸和最低目标码率的编码器，没有合适的编码器则提示失败并重试。
+- **帧率自动。** 编码或写盘跟不上时，只丢录制帧，不降分辨率、不补帧。MP4 保留采集时间差，回放不会加速。预览 FPS 统计合成面提交，「实录」统计实际写入的样本。两者可以不同，仍受曝光、共享 GPU 带宽、屏幕刷新率和温度影响。
+- **码率自动。** 按整幅像素数、实录帧率和编码器能力动态调整，不等切段。1280×720 及以下的 H.264 / H.265 目标下限分别为 2 / 1.4 Mbps；更高分辨率按像素数等比例提高，例如 1920×1080 为 4.5 / 3.15 Mbps。设置页显示对应下限，主屏区分编码目标和实写码率。可变码率编码在静止画面下可能写得更少；不支持运行时调码的编码器保留上次接受的目标。
 
-macOS / Linux:
+### 录像与存储
 
-```bash
+可以选择应用内部目录、U 盘或公共 DCIM。U 盘未挂载、被拔出或写入失败时回退到应用目录；重新可用后在下一分段切回。新录像写入所选位置的 `EVCam_Video/recordings/`，文件名如 `20250318_150407.mp4`，同秒重名时追加 `_001` 等序号。
+
+分段从关键帧开始，写入期间使用 `.recording` 后缀并保留恢复索引。服务启动或存储重新挂载时检查中断的录像，只抢救能验证的完整样本；掉电或拔盘前未落盘的画面无法保证恢复。封装结束、校验通过后才进入回放。回放不重命名或删除旧库，截图保存在应用图片目录的 `EVCam_Photo/`。
+
+录制时点锁定按钮保护**当前分段**，在回放中解锁后才能删除。循环清理按设置的预留空间和下一段预计用量检查容量，只清理当前 `recordings/` 目录内最早的未锁定成片及对应缩略图，跳过刚发布的受保护分段。预留设为 `0` 会关闭循环清理，但仍检查能否写完下一段。
+
+## 构建与安装
+
+车机安装和运行 APK 不需要 JDK。构建时 Gradle 和 Kotlin 需要 JDK，可用 Android Studio 自带的 JBR，或在命令行用 `mise exec java@temurin-17 -- ./gradlew :app:assembleDebug`。只运行主机 C++ 测试不需要 JDK。
+
+项目使用 Gradle Wrapper 9.8.1、Android Gradle Plugin 9.4.1 和 Kotlin 2.5.0，按 [Kotlin 官方兼容表](https://kotlinlang.org/docs/gradle-configure-project.html)选择工具版本。安装 Android SDK Platform 37.2、Build Tools 37.0.0、NDK `30.0.16248370` 和 CMake `4.1.2`，设置 `ANDROID_HOME` 或在本机 `local.properties` 中指定 `sdk.dir`。应用以 API 37.2 编译，目标 API 36。Android 模块共用的最低版本、编译工具和库版本见 [版本目录](gradle/libs.versions.toml)。
+
+```sh
 ./gradlew :app:assembleDebug
-./gradlew :app:assembleRelease
-./gradlew :app:compileDebugKotlin
-./gradlew :app:testDebugUnitTest :app:assembleDebug
-```
-
-Windows:
-
-```bat
-gradlew.bat :app:assembleDebug
-gradlew.bat :app:assembleRelease
-gradlew.bat :app:testDebugUnitTest
-```
-
-APK 输出位置：
-
-```text
-app/build/outputs/apk/debug/app-debug.apk
-app/build/outputs/apk/release/app-release.apk
-```
-
-`release.bat` 是 Windows 专用交互式发布脚本，会执行 clean release 构建、重命名 APK、创建并推送 `v<versionName>` 标签，再通过 GitHub CLI 创建 release。只有明确要走发布流程时再运行。
-
-## 安装与调试
-
-安装 debug APK：
-
-```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleRelease
 ```
 
-安装 release APK：
+Windows 使用 `gradlew.bat`。Release 产物为 `app/build/outputs/apk/release/app-release.apk`。仓库使用公开测试签名，不能作为生产发布的信任凭据。切换签名前应备份数据，同包名但不同签名的 APK 不能相互覆盖。
 
-```bash
-adb install -r app/build/outputs/apk/release/app-release.apk
-```
+应用只识别 [hyird/EVCam 的正式发布](https://github.com/hyird/EVCam/releases)，标签为 `evcam-X.Y.Z`，附件为 `evcam-X.Y.Z.apk`。安装前核对包名、版本、递增的版本编码和签名。`release.bat` 是 Windows 交互式发布工具，确认后会推送标签并创建 GitHub Release；本地构建不需要运行它。
 
-常用日志：
+## 代码结构
 
-```bash
-adb logcat -v time -s V2MainActivity:D V2CameraService:D V2AppLog:D AndroidRuntime:E
-```
+| 模块 | 主要职责 |
+| --- | --- |
+| `:app` | Android 组件、UI、前台服务策略、Flyme 插件、权限和更新 |
+| `:core:domain` | 纯 Kotlin/JVM 的服务命令、状态、车型映射、设置和回放数据 |
+| `:core:platform` | 设置持久化、日志、存储路径、车辆事件及厂商 VHAL 绑定 |
+| `:core:media` | 相机、预览、自动帧率录制、回放索引、JNI 与 NDK C++ |
 
-查看摄像头硬件信息：
-
-```bash
-adb shell dumpsys media.camera
-```
-
-查看已安装版本：
-
-```bash
-adb shell dumpsys package com.kooo.evcam.v2 | grep versionName
-```
-
-## 运行时架构
-
-当前应用以 Service 为中心。UI 只绑定窄接口；相机、预览、录制、屏幕电源、设置、保活、VHAL、避让、状态上报由 runtime graph 组合。
+`CameraForegroundService` 创建 `CameraServiceRuntime`。主界面和补盲窗口通过各自的 Binder 接口访问服务，显式命令由 `CameraCommand` 解码。主线程处理策略和 UI，`PreviewLeaseManager` 管理补盲与鱼眼预览的抢占。媒体控制按顺序执行，独立镜头的硬件操作和回放解码按可用核心数限制并发。车辆信号、系统查询和后台 I/O 使用共享协程调度器，不参与逐帧渲染。
 
 ```mermaid
-flowchart TD
-    UI["V2MainActivity / 设置页 / 补盲小窗"] --> Binder["LocalBinder 窄接口"]
-    Binder --> Service["V2CameraForegroundService"]
-    Service --> Runtime["V2CameraServiceRuntime"]
-    Runtime --> Actions["V2CameraServiceActionParser / Router"]
-    Runtime --> Queue["V2ServiceCommandQueue"]
-    Runtime --> Graph["V2CameraServiceRuntimeGraph"]
-    Graph --> Modules["runtime/module 安装器"]
-    Modules --> Engine["V2CameraEngine"]
-    Engine --> EngineEnv["V2CameraEngineEnvironment"]
-    EngineEnv --> EngineGraph["V2CameraEngineComponentGraph"]
-    EngineGraph --> NativeBridge["V2NativeCompositor / GlesNative"]
-    NativeBridge --> Zig["Zig GLES 合成器 + native camera + writer"]
+flowchart LR
+    A[Camera2 四路输入] --> B[SurfaceTexture / OES]
+    B --> C[EVCamRender 采集与预览]
+    C --> D[主预览 / 补盲 / 副屏]
+    C -->|双缓冲原始纹理与采集时间戳| E[FrameHandoff / GPU Fence]
+    E --> F[EVCamEncode 独立 EGL 合成与水印]
+    F --> G[MediaCodec]
+    G --> H[EVCamMux 排空与分段封装]
+    H --> I[已校验的 MP4]
+    I --> J[回放索引和缩略图]
 ```
 
-关键边界：
-
-- `V2CameraForegroundService`: Android 前台服务外壳和 Binder 入口。
-- `V2CameraServiceApi`: UI 面向的窄接口，包括录制、可见性、主预览、补盲预览。
-- `V2CameraServiceContract` / `V2CameraServiceActionParser`: Service action/extra 契约和 Intent 到业务 action 的解析层。
-- `V2CameraServiceRuntime`: Service 操作入口，负责把操作派发到 runtime graph。
-- `V2ServiceCommandQueue`: 串行化相机、录制、屏幕电源、设置等状态迁移。
-- `V2CameraServiceRuntimeGraph`: Service 组件注册表，由 `service/runtime/module/*` 负责安装。
-- `V2CameraEngine`: 相机 slots、native 合成器、预览 Surface、录制控制、状态的门面。
-- `V2CameraEngineEnvironment`: 相机规格、线程、录制配置和 native compositor 的初始化环境。
-- `V2NativeCompositor` / `GlesNative`: Kotlin 到 Zig 合成器和录制 worker 的 JNI 桥。
-- `V2StartupLaunchCoordinator`: 开机、保活、worker 的启动策略和 foreground-service fallback 入口。
-- `V2FisheyeSettingsController`: 鱼眼设置页的参数保存、导入、重置和服务刷新业务层。
-
-## 预览与录制链路
-
-主预览：
-
-```text
-V2MainActivity
-  -> V2MainPreviewBinder
-  -> V2CameraServiceUiApi.attachCompositePreviewSurface
-  -> V2CameraServiceRuntime
-  -> V2CameraServicePreviewFacade
-  -> V2CameraEngine
-  -> V2NativeCompositor.attachCompositePreview
-  -> Zig GLES composite preview worker
-```
-
-补盲预览：
-
-```text
-VHAL 转向灯事件
-  -> V2BlindSpotController
-  -> V2BlindSpotWindowCoordinator
-  -> V2BlindSpotSmallWindowActivity
-  -> V2BlindSpotSmallWindowServiceBinder / Intents / RevealController
-  -> V2BlindSpotPreviewServiceApi.attachBlindSpotPreviewSurface
-  -> V2PreviewLeaseManager owner=BLIND_SPOT
-  -> native preview surface 使用补盲鱼眼参数
-  -> V2BlindSpotTransform 二级画面校正
-```
-
-录制：
-
-```text
-V2RecordingOrchestrator
-  -> V2CameraRecordingController
-  -> V2RecordingPipelineFactory
-  -> V2CompositeRecorder
-  -> V2NativeRecordingBridge.startManagedRecording
-  -> Zig GLES 渲染到 encoder surface
-  -> AMediaCodec
-  -> AMediaMuxer
-  -> 分段 MP4 文件
-```
-
-当前代码没有 app 侧 Vulkan 路径。实际渲染/录制链路是 EGL + GLESv2 + OES 纹理 + Android NDK media API。
-
-## 源码目录
-
-```text
-app/src/main/kotlin/com/kooo/evcam/v2/
-  service/
-    V2CameraForegroundService.kt
-    V2CameraServiceApi.kt
-    runtime/
-    runtime/module/
-    camera/
-    commands/
-    recording/
-    preview/
-    display/
-    keepalive/
-    avoidance/
-    settings/
-    status/
-    vhal/
-  ui/
-    main/
-    settings/
-    blindspot/
-    fisheye/
-    playback/
-  nativebridge/
-  recording/
-  storage/
-  plugin/
-  permissions/
-  update/
-
-core/model/src/main/kotlin/com/kooo/evcam/v2/
-  service/
-  settings/
-  recording/
-  storage/
-
-app/src/main/zig/
-  evcam_gles_compositor.zig
-  evcam_writer.zig
-  evcam_types.zig
-  evcam_storage.zig
-  evcam_playback_cache.zig
-```
-
-## 设置项
-
-V2 设置页由 `V2SettingsActivity` 和 `ui/settings` 下的 section 类实现。
-
-当前设置组：
-
-- 通用：版本、保活状态、车型、权限、日志、开机启动、启动自动录制。
-- 录制：分辨率、码率、帧率、分段时长。
-- 存储清理：保留空间和清理策略。
-- 自定义按键：车辆按键 VHAL 属性。
-- 避让：前台目标检测和行为掩码。
-- 鱼眼：预览/录制鱼眼参数、补盲鱼眼参数。
-- 补盲：转向灯属性、补盲画面校正、小窗行为。
-
-设置变化通过 `V2CameraServiceCommands` 发送，由运行中的 `V2SettingsRuntimeCoordinator` 应用。
-
-鱼眼设置页的业务动作集中在 `V2FisheyeSettingsController`，UI section 只负责控件创建和事件绑定。补盲小窗的 Service 绑定、Intent 目标解析、窗口 reveal、Flyme 小窗 task 清理和变换读取分别由 `V2BlindSpotSmallWindowServiceBinder`、`V2BlindSpotSmallWindowIntents`、`V2BlindSpotSmallWindowRevealController`、`V2BlindSpotSmallWindowTaskCleaner`、`V2BlindSpotSmallWindowTransformStore` 承担。
-
-## 权限与系统集成
-
-应用使用相机、媒体/存储、前台服务、唤醒锁、开机广播、通知、悬浮窗、使用情况访问、任务访问、无障碍保活、蓝牙状态、Flyme Auto 插件、车辆/屏幕广播等能力。
-
-修改 `AndroidManifest.xml` 时要谨慎，以下组件都与车机运行行为有关：
-
-- `V2CameraForegroundService`
-- `V2BootReceiver`
-- `V2KeepAliveReceiver`
-- `V2KeepAliveProvider`
-- `V2KeepAliveAccessibilityService`
-- `V2DisplayPowerReceiver`
-- `V2StatusBarPlugin`
-- `V2StatusBarPluginReceiver`
-- `V2BlindSpotSmallWindowActivity`
-
-## 开发规则
-
-- 不把业务逻辑放进 `V2MainActivity`，应放到 service/runtime/UI helper 中。
-- Android app 逻辑留在 `:app`；共享 DTO/settings model 放到 `:core:model`。
-- 代码变更后更新 `app/build.gradle.kts` 的 `versionName`，格式为 `-test-MMddHHmm`。
-- UI 与 Service 通信优先使用 `V2CameraServiceApi` 中的窄接口。
-- Kotlin 侧跨 JNI 前先把 native bridge 参数结构化。
-- 代码变更至少运行：
-
-```bash
-./gradlew :app:compileDebugKotlin
-./gradlew :app:testDebugUnitTest :app:assembleDebug
-```
+原生代码位于 `core/media/src/main/cpp/`，按 `camera/`、`render/`、`recording/`、`playback/` 分组。厂商预编译的 `libvhal_decoder.so` 按 JNI 名称查找 `com.kooo.evcam.VhalNative`，因此该绑定保留厂商指定的类名，不是应用包名。开发和验证入口见 [AGENTS.md](AGENTS.md)。
 
 ## 排障
 
-摄像头无法启动：
+```sh
+adb shell dumpsys package io.github.hyird.evcam | grep versionName
+adb shell dumpsys media.camera
+adb logcat -v time -s CameraEngine CameraSlot CameraRecording EVCamMedia CameraService AndroidRuntime
+```
 
-- 检查 `adb shell dumpsys media.camera`。
-- 确认当前车型摄像头映射。
-- 检查 `V2CameraEngine` 和 native compositor 日志。
-- 确认屏幕电源状态没有释放摄像头。
-
-录制失败：
-
-- 确认所有预期 camera slot 已打开。
-- 检查存储路径和剩余空间。
-- 检查 `V2NativeCompositor.lastError()` 的 native 错误。
-- 查看 `V2CompositeRecorder` 和 `EVCamGLES` 日志。
-
-补盲预览不显示：
-
-- 确认设置中已启用补盲。
-- 确认转向灯 VHAL 属性和值。
-- 检查避让行为；避让激活时可能抑制补盲小窗。
-- 查看 `V2BlindSpotSmallWindow` 和 `V2CameraService` 日志。
-
-鱼眼变化不生效：
-
-- 确认改的是正确参数组：预览/录制鱼眼，还是补盲鱼眼。
-- 设置变化应通过 `ACTION_SETTINGS_CHANGED` 和 `V2SettingsRuntimeCoordinator` 生效。
-- 补盲预览会先使用补盲鱼眼数组，再执行 UI 层补盲画面校正。
+预览异常时，先对照相机 ID、输入尺寸、曝光帧率范围和实际到帧计数。录制失败时，检查是否有有效输入、编码器支持的分辨率、输出目录权限、剩余空间和锁定录像占用。补盲未出现时，检查转向灯属性、悬浮窗授权和前台避让策略。
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+GPL-3.0，见 [LICENSE](LICENSE)。

@@ -1,0 +1,275 @@
+package io.github.hyird.evcam.media.camera
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraManager
+import android.os.SystemClock
+import android.util.Size
+import android.view.Surface
+import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
+import io.github.hyird.evcam.domain.camera.CameraSpec
+import io.github.hyird.evcam.domain.camera.CameraStatus
+import io.github.hyird.evcam.domain.camera.RecordingPhase
+import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import io.github.hyird.evcam.media.jni.NativeCompositor
+import io.github.hyird.evcam.platform.concurrent.MediaParallelism
+import io.github.hyird.evcam.platform.log.AppLog
+import io.github.hyird.evcam.platform.settings.RecordingConfig
+import io.github.hyird.evcam.platform.settings.SettingsRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+
+/** The service owns the main scope. Only the control coroutine and its slot jobs borrow the JNI owner. */
+class CameraEngine(
+    context: Context,
+    private val scope: CoroutineScope,
+    private val onStatus: (CameraStatus) -> Unit,
+) : AutoCloseable {
+    private val app = context.applicationContext
+    private val mailbox = CameraMailbox()
+    @Volatile private var preview: PreviewSnapshot? = null
+
+    private val manager by lazy(LazyThreadSafetyMode.NONE) { requireNotNull(app.getSystemService(CameraManager::class.java)) }
+    private val outputs = PreviewOutputs()
+    private var pipeline: Pipeline? = null
+    private var allowed = false
+    private var requested = false
+    private var lastStatus: CameraStatus? = null
+    private var nextPoll = Long.MAX_VALUE
+    private enum class Change { LENSES, CAMERAS, RECORDING, STORAGE, VISIBILITY }
+
+    // Service recreation may race a previous generation's asynchronous drain. Don't open a
+    // second HAL session or initialize a new EGL display before that generation has retired.
+    private val worker = scope.launch(Dispatchers.IO.limitedParallelism(1)) {
+        devices.withPermit {
+            try {
+                while (isActive) {
+                    val wait = if (nextPoll == Long.MAX_VALUE) Long.MAX_VALUE else nextPoll - SystemClock.elapsedRealtime()
+                    if (wait > 0) mailbox.receive(wait)
+                    ensureActive()
+                    if (SystemClock.elapsedRealtime() >= nextPoll) reconcile(this)
+                }
+            } finally {
+                releasePipeline()
+            }
+        }
+    }
+
+    private fun enqueue(key: Any? = null, action: suspend () -> Unit): Boolean {
+        if (!worker.isActive) return false
+        mailbox.send(key, action)
+        return true
+    }
+
+    fun setCameraAccessAllowed(value: Boolean) {
+        enqueue {
+            allowed = value
+            if (!value) releasePipeline()
+            nextPoll = 0
+        }
+    }
+
+    fun setRecordingRequested(value: Boolean) {
+        enqueue {
+            if (requested == value) return@enqueue
+            requested = value
+            if (!value) pipeline?.recorder?.stop()
+            nextPoll = 0
+        }
+    }
+
+    fun lockRecording(onResult: (Boolean) -> Unit) {
+        enqueue {
+            val success = pipeline?.recorder?.lock() == true
+            nextPoll = 0
+            scope.launch { if (worker.isActive) onResult(success) }
+        }
+    }
+
+    fun applyFisheyeSettings(configuration: SettingsSnapshot.Fisheye? = null) {
+        enqueue(Change.LENSES) { pipeline?.configureLenses(configuration ?: SettingsRepository.fisheyeConfig(app)) }
+    }
+
+    fun reloadCameras() {
+        enqueue(Change.CAMERAS) {
+            pipeline?.remap()
+            nextPoll = 0
+        }
+    }
+
+    fun reloadRecording() {
+        enqueue(Change.RECORDING) {
+            val current = pipeline ?: return@enqueue
+            val next = SettingsRepository.recordingConfig(app)
+            if (current.config.size != next.size) {
+                releasePipeline()
+                openPipeline(next)
+            } else {
+                current.config = next
+                current.recorder.settingsChanged()
+            }
+            nextPoll = 0
+        }
+    }
+
+    fun reloadStorage(ejectedRoot: String? = null) {
+        // A later mount/settings refresh must never suppress an earlier eject.
+        enqueue(if (ejectedRoot == null) Change.STORAGE else null) {
+            pipeline?.recorder?.storageChanged(ejectedRoot)
+            nextPoll = 0
+        }
+    }
+
+    fun setMainPreviewVisible(visible: Boolean) { enqueue(Change.VISIBILITY) { outputs.setVisible(visible) } }
+    fun attachCompositePreviewSurface(surface: Surface) { enqueue { outputs.attachMain(surface) } }
+    fun detachCompositePreviewSurface(surface: Surface) { enqueue { outputs.detachMain(surface) } }
+
+    // Acceptance transfers a lease, not the Surface. Recheck validity at EGL binding time.
+    fun attachPreviewSurface(index: Int, surface: Surface, blindSpot: Boolean): Boolean =
+        index in 0 until CAMERA_SLOT_COUNT && surface.isValid && enqueue { outputs.set(index, surface, blindSpot) }
+
+    fun detachPreviewSurface(index: Int) { enqueue { outputs.set(index, null) } }
+
+    fun attachSecondaryPreviewSurface(index: Int, surface: Surface, rotation: Int): Boolean =
+        index in 0 until CAMERA_SLOT_COUNT && surface.isValid &&
+            enqueue { outputs.set(index, surface, blindSpot = true, secondary = true, rotation = rotation) }
+
+    fun detachSecondaryPreviewSurface(index: Int): Boolean = enqueue { outputs.set(index, null, secondary = true) }
+    fun setSecondaryPreviewCorrection(index: Int, value: BlindSpotCorrection): Boolean =
+        enqueue(index) { outputs.correct(index, value) }
+
+    fun previewIndexForPosition(position: String): Int? = cameraPositions.indexOf(position).takeIf { it >= 0 }
+    fun previewDescription(index: Int): String = preview?.descriptions?.getOrNull(index) ?: "未知镜头"
+    fun previewInputSize(index: Int): Size? = if (index in 0 until CAMERA_SLOT_COUNT) preview?.size else null
+    fun previewRenderedFrames(index: Int): Long = preview?.frames?.getOrNull(index) ?: 0L
+    fun compositePreviewSizeLabel(): String = preview?.sizeLabel ?: "--×--"
+    fun compositePreviewRenderedFrames(): Long = preview?.composite ?: 0L
+    fun compositePreviewFpsMilli(): Long = preview?.fpsMilli ?: 0L
+
+    private fun publish(status: CameraStatus) {
+        if (lastStatus == status) return
+        lastStatus = status
+        scope.launch { if (worker.isActive) onStatus(status) }
+    }
+
+    private suspend fun openPipeline(config: RecordingConfig? = null) = coroutineScope {
+        // Hardware capabilities, mapping and EGL setup are independent cold-start work.
+        val settings = if (config == null) async(Dispatchers.IO) { SettingsRepository.recordingConfig(app) } else null
+        val specs = async(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
+        val native = NativeCompositor()
+        try {
+            if (native.isAvailable) {
+                pipeline = Pipeline(config ?: requireNotNull(settings).await(), native, specs.await())
+            } else AppLog.e(TAG, "Cannot initialize compositor: ${native.lastError()}")
+        } finally {
+            if (pipeline == null) native.close()
+        }
+    }
+
+    private suspend fun reconcile(control: CoroutineScope) {
+        if (!allowed) {
+            nextPoll = Long.MAX_VALUE
+            publish(CameraStatus("屏幕已关闭，摄像头已释放"))
+            return
+        }
+        val granted = app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!granted) releasePipeline()
+        else if (pipeline == null) openPipeline()
+        val current = pipeline
+        val interval = if (current == null) {
+            val reason = if (granted) "画面合成初始化失败，正在重试" else "请授予相机权限"
+            publish(CameraStatus(reason, if (requested) RecordingPhase.FAILED else RecordingPhase.IDLE, notice = reason))
+            3_000L
+        } else {
+            current.poll(control)
+            if (requested) 250L else 500L
+        }
+        nextPoll = SystemClock.elapsedRealtime() + interval
+    }
+
+    private suspend fun releasePipeline() {
+        val current = pipeline ?: return
+        preview = null
+        pipeline = null
+        outputs.bind(null)
+        withContext(NonCancellable) {
+            current.recorder.stop()
+            coroutineScope { for (slot in current.slots) launch { slot.close() } }
+            current.native.close()
+        }
+    }
+
+    override fun close() = worker.cancel()
+
+    private inner class Pipeline(var config: RecordingConfig, val native: NativeCompositor, specs: List<CameraSpec>) {
+        val recorder = CameraRecordingController(app, native)
+        val slots = specs.mapIndexedTo(ArrayList()) { i, spec -> CameraSlot(i, spec, native) }
+        private val sizeLabel = "${config.size.width}×${config.size.height}"
+        private var descriptions = descriptions()
+        private var nextReport = 0L
+        private var liveMask = 0
+        private var lastNotice = ""
+
+        init {
+            configureLenses(SettingsRepository.fisheyeConfig(app))
+            outputs.bind(native)
+        }
+
+        private fun descriptions() = Array(slots.size) { i -> slots[i].spec.let { "${it.label}/${it.cameraId}" } }
+
+        fun configureLenses(lenses: SettingsSnapshot.Fisheye) {
+            if (!native.configure(lenses)) AppLog.e(TAG, "Lens configuration failed: ${native.lastError()}")
+        }
+
+        suspend fun remap() {
+            // Retire every changed ID before opening any replacement (including a two-way swap).
+            val next = withContext(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
+            coroutineScope {
+                for (i in slots.indices) if (slots[i].spec != next[i]) launch {
+                    slots[i].close()
+                    slots[i] = CameraSlot(i, next[i], native)
+                }
+            }
+            descriptions = descriptions()
+            nextReport = 0
+        }
+
+        suspend fun poll(control: CoroutineScope) {
+            val metrics = native.metrics()
+            val now = SystemClock.elapsedRealtime()
+            for (slot in slots) slot.poll(control, manager, config.size, metrics, now)
+            preview = PreviewSnapshot(sizeLabel, descriptions, config.size, LongArray(slots.size) { metrics.previewFrames(it) },
+                metrics.compositeFrames, metrics.compositeFpsMilli)
+            if (requested) recorder.poll(config, slots, metrics, now)
+            val previous = lastStatus
+            if (now >= nextReport || metrics.onlineMask != liveMask || previous?.phase != recorder.phase ||
+                previous.locked != recorder.locked || lastNotice != recorder.notice) {
+                liveMask = metrics.onlineMask
+                lastNotice = recorder.notice
+                nextReport = now + 1_000L
+                publish(cameraStatus(slots, recorder, now))
+            }
+        }
+    }
+
+    private class PreviewSnapshot(
+        val sizeLabel: String, val descriptions: Array<String>, val size: Size, val frames: LongArray,
+        val composite: Long, val fpsMilli: Long,
+    )
+
+    private companion object {
+        const val TAG = "CameraEngine"
+        val devices = Semaphore(1)
+    }
+}

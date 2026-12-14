@@ -1,15 +1,15 @@
 #!/system/bin/sh
 #
 # EVCam 保活配置添加脚本（内置版）
-# 用途：将 com.kooo.evcam.v2 添加到车机系统的服务启动列表和后台白名单
+# 用途：将 EVCam 添加到车机系统的服务启动列表和后台白名单
 # 从应用内通过 su 执行
 #
 # 基于 E5车友 原始脚本 v2.0
 #
 
 # ==================== 配置区域 ====================
-PACKAGE_NAME="com.kooo.evcam.v2"
-ACTION_NAME="com.kooo.evcam.v2.action.KEEP_ALIVE"
+PACKAGE_NAME="io.github.hyird.evcam"
+ACTION_NAME="${PACKAGE_NAME}.action.KEEP_ALIVE"
 EXPECTED_DEVICE="e245"
 
 # 文件路径
@@ -19,7 +19,7 @@ BGMS_FILE="/vendor/etc/bgms_config.xml"
 
 # 备份目录：E245 使用用户 11，ADB shell 下 /sdcard/ 指向用户 0
 # 使用 /data/media/11/ 确保备份文件对用户 11 可见
-BACKUP_DIR="/data/media/11/evcam_backup"
+BACKUP_DIR="/data/media/11/${PACKAGE_NAME}/backup"
 
 # ==================== 工具函数 ====================
 
@@ -271,11 +271,11 @@ modify_files() {
         
         TEMP_FILE="${LIFECTL_FILE}.tmp"
         
-        awk '
+        awk -v pkg="$PACKAGE_NAME" -v action="$ACTION_NAME" '
         /<\/services>/ {
             print "    <!-- EVCam 保活配置 -->"
-            print "    <service name=\"com.kooo.evcam.v2\">"
-            print "        <action>com.kooo.evcam.v2.action.KEEP_ALIVE</action>"
+            print "    <service name=\"" pkg "\">"
+            print "        <action>" action "</action>"
             print "        <stage>2</stage>"
             print "        <user>10</user>"
             print "        <sticky>true</sticky>"
@@ -316,10 +316,10 @@ modify_files() {
         
         TEMP_FILE="${WHITELIST_FILE}.tmp"
         
-        awk '
+        awk -v pkg="$PACKAGE_NAME" '
         /<\/whitelist>/ {
             print "            <!-- EVCam 保活配置 -->"
-            print "            <item package=\"com.kooo.evcam.v2\" />"
+            print "            <item package=\"" pkg "\" />"
         }
         { print }
         ' "$WHITELIST_FILE" > "$TEMP_FILE"
@@ -380,7 +380,7 @@ modify_files() {
             TEMP_FILE2="${TEMP_FILE}.2"
             sed "${CLOSE_LINE}i\\
     <!-- EVCam 保活配置 -->\\
-    <pkg>com.kooo.evcam.v2</pkg>" "$TEMP_FILE" > "$TEMP_FILE2"
+    <pkg>${PACKAGE_NAME}</pkg>" "$TEMP_FILE" > "$TEMP_FILE2"
 
             if [ $? -ne 0 ] || [ ! -s "$TEMP_FILE2" ]; then
                 print_error "sed 插入 ${ARRAY_NAME} 失败"

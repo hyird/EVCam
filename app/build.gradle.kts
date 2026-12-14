@@ -3,17 +3,14 @@ plugins {
 }
 
 android {
-    namespace = "com.kooo.evcam"
-    compileSdk = 36
-    buildToolsVersion = "36.0.0"
-    ndkVersion = "28.2.13676358"
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+    namespace = "io.github.hyird.evcam"
+    compileSdk {
+        version = release(libs.versions.androidCompileSdk.get().toInt()) {
+            minorApiLevel = libs.versions.androidCompileSdkMinor.get().toInt()
         }
     }
+    buildToolsVersion = libs.versions.androidBuildTools.get()
+    ndkVersion = libs.versions.ndk.get()
 
     // 签名配置 (使用 AOSP 公共测试签名)
     signingConfigs {
@@ -26,23 +23,15 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.kooo.evcam.v2"
-        minSdk = 28
+        applicationId = "io.github.hyird.evcam"
+        minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = 36
-        versionCode = 80
-        versionName = "2.0.0-test-05151352"
+        versionCode = 1
+        versionName = "1.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
-
-        externalNativeBuild {
-            cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
-            }
-        }
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
@@ -66,27 +55,23 @@ android {
         viewBinding = true
         aidl = true
     }
-
 }
 
 dependencies {
-    implementation(project(":core:model"))
+    implementation(project(":core:domain"))
+    implementation(project(":core:platform"))
+    implementation(project(":core:media"))
 
     implementation(libs.appcompat)
     implementation(libs.material)
     implementation(libs.activity)
+    implementation(libs.lifecycle.runtime)
     implementation(libs.constraintlayout)
     implementation(libs.recyclerview)
-    implementation(libs.cardview)
-    implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
-    // WorkManager 定时任务（用于保活）
-    implementation("androidx.work:work-runtime:2.9.0")
-
-    // gRPC (VHAL 信号监听)
-    implementation("io.grpc:grpc-okhttp:1.62.2")
-    implementation("io.grpc:grpc-stub:1.62.2")
+    implementation(libs.swiperefreshlayout)
+    implementation(libs.work.runtime)
+    implementation(libs.coroutines.android)
 
     testImplementation(libs.junit)
-    androidTestImplementation(libs.ext.junit)
-    androidTestImplementation(libs.espresso.core)
+    testImplementation(libs.coroutines.test)
 }

@@ -1,0 +1,237 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/main"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/home_background">
+
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:id="@+id/control_panel"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:background="@color/home_side_panel_background"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintWidth_max="240dp"
+        app:layout_constraintWidth_min="104dp"
+        app:layout_constraintWidth_percent="0.14">
+
+        <ImageButton
+            android:id="@+id/btn_exit"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:background="@drawable/home_dvr_back"
+            android:contentDescription="视频回看"
+            app:layout_constraintBottom_toTopOf="@id/record_control"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintHeight_max="80dp"
+            app:layout_constraintHeight_min="48dp"
+            app:layout_constraintHeight_percent="0.15"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintVertical_bias="0.25" />
+
+        <FrameLayout
+            android:id="@+id/record_control"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintVertical_bias="0.44"
+            app:layout_constraintWidth_max="128dp"
+            app:layout_constraintWidth_percent="0.66">
+
+            <CheckedTextView
+                android:id="@+id/btn_start_record"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@drawable/home_selector_recording"
+                android:clickable="true"
+                android:contentDescription="开始录制"
+                android:focusable="true"
+                android:saveEnabled="false" />
+
+            <ImageView
+                android:id="@+id/normal_recording_progress"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@drawable/home_normal_recording_checked"
+                android:importantForAccessibility="no"
+                android:visibility="gone" />
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/record_action"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginHorizontal="6dp"
+            android:autoSizeMaxTextSize="26sp"
+            android:autoSizeMinTextSize="12sp"
+            android:autoSizeStepGranularity="1sp"
+            android:autoSizeTextType="uniform"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="开始录制"
+            android:textColor="@color/home_text_primary"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintHeight_max="64dp"
+            app:layout_constraintHeight_percent="0.12"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/record_control" />
+
+        <ImageButton
+            android:id="@+id/btn_close"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:background="@drawable/home_dvr_close"
+            android:contentDescription="关闭"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintHeight_max="80dp"
+            app:layout_constraintHeight_min="48dp"
+            app:layout_constraintHeight_percent="0.15"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/record_action"
+            app:layout_constraintVertical_bias="0.75" />
+    </androidx.constraintlayout.widget.ConstraintLayout>
+
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:background="@color/home_preview_background"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toEndOf="@id/control_panel">
+
+        <io.github.hyird.evcam.ui.widgets.AutoFitSurfaceView
+            android:id="@+id/texture_front"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent" />
+
+        <View
+            android:id="@+id/preview_warmup_front"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/home_preview_background" />
+
+        <TextView
+            android:id="@+id/preview_placeholder_front"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/home_placeholder_background"
+            android:gravity="center"
+            android:text="预览已停止"
+            android:textColor="@color/home_placeholder_text"
+            android:textSize="26sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_margin="12dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent">
+
+            <LinearLayout
+                android:id="@+id/tv_recording_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:background="@drawable/home_dark_button_bg"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp">
+
+                <View
+                    android:id="@+id/recording_dot"
+                    android:layout_width="12dp"
+                    android:layout_height="12dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/home_recording_dot"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tv_recording_state_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:accessibilityLiveRegion="polite"
+                    android:text="连接中"
+                    android:textColor="@color/white"
+                    android:textSize="19sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tv_datetime"
+                android:layout_width="0dp"
+                android:layout_height="56dp"
+                android:layout_marginHorizontal="12dp"
+                android:layout_weight="1"
+                android:autoSizeMaxTextSize="36sp"
+                android:autoSizeMinTextSize="10sp"
+                android:autoSizeStepGranularity="1sp"
+                android:autoSizeTextType="uniform"
+                android:maxLines="1"
+                android:textColor="@color/home_overlay_text" />
+
+            <TextView
+                android:id="@+id/btn_lock_recording"
+                android:layout_width="wrap_content"
+                android:layout_height="52dp"
+                android:background="@drawable/home_emergency_lock"
+                android:clickable="true"
+                android:focusable="true"
+                android:foreground="?android:attr/selectableItemBackground"
+                android:gravity="center"
+                android:minWidth="100dp"
+                android:paddingHorizontal="14dp"
+                android:text="紧急锁定"
+                android:textColor="@color/white"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_margin="12dp"
+            android:background="@drawable/home_dark_button_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="10dp"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent">
+
+            <TextView
+                android:id="@+id/fps_front"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="14dp"
+                android:gravity="center"
+                android:text="--×--"
+                android:textColor="@color/playback_video_text"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/tv_recording_stats"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:maxLines="5"
+                android:scrollbars="vertical"
+                android:textColor="@color/white"
+                android:textSize="15sp" />
+        </LinearLayout>
+    </androidx.constraintlayout.widget.ConstraintLayout>
+</androidx.constraintlayout.widget.ConstraintLayout>

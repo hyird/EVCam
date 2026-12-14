@@ -7,8 +7,6 @@
     <uses-permission android:name="android.permission.READ_LOGS" />
 
     <!-- 存储权限 -->
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <!-- Android 13+ 媒体权限 -->
@@ -21,15 +19,12 @@
         tools:ignore="ScopedStorage" />
     <!-- 网络权限（用于版本检查、更新下载和本地网络能力） -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- 前台服务权限（Android 9+） -->
+    <!-- 相机前台服务 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <!-- 前台服务类型：摄像头（Android 10+） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
-    <!-- 前台服务类型：数据同步（Android 10+，保留给更新/文件同步等后台任务） -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <!-- CPU唤醒锁（保持CPU运行，不亮屏，用于息屏状态下录制和保活） -->
+    <!-- 仅在开启自启且屏幕工作时持有，休眠和退出时释放。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 悬浮窗权限（绕过后台启动Activity限制，需要用户手动授权） -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -47,9 +42,6 @@
         tools:ignore="Deprecated" />
     <uses-permission android:name="android.permission.REAL_GET_TASKS"
         tools:ignore="ProtectedPermissions" />
-    <!-- 蓝牙权限（用于监听蓝牙状态变化，车机启动会自动连蓝牙） -->
-    <uses-permission android:name="android.permission.BLUETOOTH" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- Flyme Auto SystemUI 状态栏插件权限 -->
     <uses-permission
         android:name="com.android.systemui.permission.PLUGIN"
@@ -60,10 +52,8 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <application
-        android:name="com.kooo.evcam.v2.V2EVCamApplication"
-        android:allowBackup="true"
-        android:dataExtractionRules="@xml/data_extraction_rules"
-        android:fullBackupContent="@xml/backup_rules"
+        android:name="io.github.hyird.evcam.EVCamApplication"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -88,7 +78,7 @@
                 tools:node="remove" />
         </provider>
 
-        <!-- FileProvider for sharing video files -->
+        <!-- Only validated updates are shared with the package installer. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -99,14 +89,8 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <provider
-            android:name="com.kooo.evcam.v2.service.keepalive.V2KeepAliveProvider"
-            android:authorities="${applicationId}.keepalive"
-            android:exported="false"
-            android:initOrder="2147483647" />
-
         <activity
-            android:name="com.kooo.evcam.v2.ui.main.V2MainActivity"
+            android:name="io.github.hyird.evcam.ui.main.MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="false">
@@ -117,7 +101,7 @@
         </activity>
 
         <activity
-            android:name="com.kooo.evcam.v2.ui.main.V2TransparentBootActivity"
+            android:name="io.github.hyird.evcam.ui.main.TransparentBootActivity"
             android:excludeFromRecents="true"
             android:exported="false"
             android:noHistory="true"
@@ -125,7 +109,7 @@
             android:theme="@style/Theme.Cam.Transparent" />
 
         <activity
-            android:name="com.kooo.evcam.v2.ui.blindspot.V2BlindSpotSmallWindowActivity"
+            android:name="io.github.hyird.evcam.ui.blindspot.BlindSpotSmallWindowActivity"
             android:configChanges="keyboardHidden|orientation|screenLayout|uiMode|screenSize"
             android:excludeFromRecents="true"
             android:exported="false"
@@ -135,20 +119,20 @@
             android:windowSoftInputMode="stateAlwaysHidden" />
 
         <activity
-            android:name="com.kooo.evcam.v2.ui.playback.V2VideoPlaybackActivity"
+            android:name="io.github.hyird.evcam.ui.playback.VideoPlaybackActivity"
             android:exported="false" />
 
         <activity
-            android:name="com.kooo.evcam.v2.ui.settings.V2SettingsActivity"
+            android:name="io.github.hyird.evcam.ui.settings.SettingsActivity"
             android:exported="false" />
 
         <service
-            android:name="com.kooo.evcam.v2.service.V2CameraForegroundService"
+            android:name="io.github.hyird.evcam.service.CameraForegroundService"
             android:exported="false"
             android:foregroundServiceType="camera" />
 
         <service
-            android:name="com.kooo.evcam.v2.plugin.V2StatusBarPlugin"
+            android:name="io.github.hyird.evcam.plugin.FlymeStatusBarPlugin"
             android:exported="true"
             android:label="EVCam status bar plugin">
             <intent-filter>
@@ -157,16 +141,15 @@
         </service>
 
         <receiver
-            android:name="com.kooo.evcam.v2.plugin.V2StatusBarPluginReceiver"
+            android:name="io.github.hyird.evcam.plugin.StatusBarPluginReceiver"
             android:exported="true">
             <intent-filter>
-                <action android:name="com.kooo.evcam.v2.action.PLUGIN_TOGGLE_RECORDING" />
-                <action android:name="com.kooo.evcam.v2.action.PLUGIN_START_EMERGENCY" />
+                <action android:name="io.github.hyird.evcam.action.PLUGIN_TOGGLE_RECORDING" />
             </intent-filter>
         </receiver>
 
         <service
-            android:name="com.kooo.evcam.v2.service.keepalive.V2KeepAliveAccessibilityService"
+            android:name="io.github.hyird.evcam.service.keepalive.KeepAliveAccessibilityService"
             android:exported="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -178,68 +161,25 @@
         </service>
 
         <receiver
-            android:name="com.kooo.evcam.v2.service.keepalive.V2BootReceiver"
+            android:name="io.github.hyird.evcam.service.keepalive.BootReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 
         <receiver
-            android:name="com.kooo.evcam.v2.service.display.V2DisplayPowerReceiver"
+            android:name="io.github.hyird.evcam.service.display.DisplayPowerReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="ecarx.intent.action.DISPLAY_OFF" />
                 <action android:name="ecarx.intent.action.DISPLAY_ON" />
                 <action android:name="android.intent.action.ACTION_SHUTDOWN" />
-            </intent-filter>
-        </receiver>
-
-        <receiver
-            android:name="com.kooo.evcam.v2.service.keepalive.V2KeepAliveReceiver"
-            android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.SCREEN_OFF" />
-                <action android:name="android.intent.action.USER_PRESENT" />
-                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
-                <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
-                <action android:name="android.intent.action.BATTERY_LOW" />
-                <action android:name="android.intent.action.BATTERY_OKAY" />
-                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
-                <action android:name="android.intent.action.TIME_SET" />
-                <action android:name="android.intent.action.DATE_CHANGED" />
-                <action android:name="android.intent.action.LOCALE_CHANGED" />
-                <action android:name="android.intent.action.AIRPLANE_MODE" />
-                <action android:name="android.intent.action.HEADSET_PLUG" />
-                <action android:name="android.bluetooth.adapter.action.STATE_CHANGED" />
-                <action android:name="android.bluetooth.adapter.action.CONNECTION_STATE_CHANGED" />
-                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
-                <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
-                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
-                <action android:name="android.hardware.usb.action.USB_DEVICE_DETACHED" />
-                <action android:name="android.net.conn.CONNECTIVITY_CHANGE" />
-                <action android:name="android.net.wifi.STATE_CHANGE" />
-                <action android:name="android.net.wifi.SCAN_RESULTS" />
-                <action android:name="android.media.AUDIO_BECOMING_NOISY" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.kooo.evcam.v2.action.KEEP_ALIVE" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.MEDIA_MOUNTED" />
-                <action android:name="android.intent.action.MEDIA_UNMOUNTED" />
-                <action android:name="android.intent.action.MEDIA_REMOVED" />
-                <action android:name="android.intent.action.MEDIA_EJECT" />
-                <data android:scheme="file" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.PACKAGE_ADDED" />
-                <action android:name="android.intent.action.PACKAGE_REPLACED" />
-                <data android:scheme="package" />
             </intent-filter>
         </receiver>
     </application>

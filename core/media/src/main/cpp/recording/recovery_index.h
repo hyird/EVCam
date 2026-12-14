@@ -1,0 +1,140 @@
+#pragma once
+
+#include <bit>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <unistd.h>
+#include <vector>
+
+namespace evcam::writer {
+
+// The index contains no frame payload. A torn tail cannot make earlier records
+// unreadable. The MP4 writer replaces four-byte Annex B prefixes with lengths;
+// verify each reconstructed access unit against the actual encoder output.
+struct RecoveryHeader {
+    bool hevc;
+    int width, height;
+    std::vector<uint8_t> csd0, csd1;
+};
+
+struct RecoverySample {
+    int64_t ptsUs;
+    bool sync;
+    uint32_t size, fingerprint;
+};
+
+namespace index {
+
+static_assert(std::endian::native == std::endian::little);
+constexpr uint32_t kMagic = 0x31435645;  // EVC1
+constexpr size_t kMaxCsd = 1 << 20;
+constexpr size_t kMaxSample = 64 << 20;
+constexpr uint8_t kStart[] = {0, 0, 0, 1};
+
+inline bool validFormat(bool hevc, int width, int height, size_t len0, size_t len1) {
+    return width > 0 && height > 0 && width <= 16384 && height <= 16384 &&
+           len0 > 0 && len0 <= kMaxCsd && (hevc ? len1 == 0 : len1 > 0 && len1 <= kMaxCsd);
+}
+
+inline bool writeAll(int fd, const void* data, size_t size) {
+    auto* bytes = static_cast<const uint8_t*>(data);
+    while (size) {
+        const ssize_t count = TEMP_FAILURE_RETRY(write(fd, bytes, size));
+        if (count < 0) return false;
+        if (!count) {
+            errno = EIO;
+            return false;
+        }
+        bytes += count;
+        size -= count;
+    }
+    return true;
+}
+
+inline bool readAll(int fd, void* data, size_t size) {
+    auto* bytes = static_cast<uint8_t*>(data);
+    while (size) {
+        const ssize_t count = TEMP_FAILURE_RETRY(read(fd, bytes, size));
+        if (count <= 0) return false;
+        bytes += count;
+        size -= count;
+    }
+    return true;
+}
+
+inline uint32_t fingerprint(const uint8_t* data, size_t size, uint32_t hash = 2166136261u) {
+    for (size_t i = 0; i < size; ++i) hash = (hash ^ data[i]) * 16777619u;
+    return hash;
+}
+
+}  // namespace index
+
+inline bool writeRecoveryHeader(int fd, bool hevc, int width, int height,
+                                const void* csd0, size_t len0, const void* csd1, size_t len1) {
+    if (!index::validFormat(hevc, width, height, len0, len1)) {
+        errno = EINVAL;
+        return false;
+    }
+    const uint32_t header[] = {index::kMagic, hevc, static_cast<uint32_t>(width),
+                               static_cast<uint32_t>(height), static_cast<uint32_t>(len0),
+                               static_cast<uint32_t>(len1)};
+    return index::writeAll(fd, header, sizeof(header)) && index::writeAll(fd, csd0, len0) &&
+           index::writeAll(fd, csd1, len1);
+}
+
+inline bool readRecoveryHeader(int fd, RecoveryHeader& result) {
+    uint32_t header[6];
+    if (!index::readAll(fd, header, sizeof(header)) || header[0] != index::kMagic ||
+        header[1] > 1 || !index::validFormat(header[1], header[2], header[3], header[4], header[5]))
+        return false;
+    result.hevc = header[1];
+    result.width = header[2];
+    result.height = header[3];
+    result.csd0.resize(header[4]);
+    result.csd1.resize(header[5]);
+    return index::readAll(fd, result.csd0.data(), result.csd0.size()) &&
+           index::readAll(fd, result.csd1.data(), result.csd1.size());
+}
+
+inline bool writeRecoverySample(int fd, int64_t ptsUs, bool sync, const uint8_t* data, size_t size) {
+    if (!size || size > index::kMaxSample || ptsUs < 0) {
+        errno = EINVAL;
+        return false;
+    }
+    // MPEG4Writer adds a length even for buffers without a leading start code.
+    const bool prefix = size >= 4 && std::memcmp(data, index::kStart, 4) == 0;
+    const size_t length = prefix ? size : size + 4;
+    if (length > index::kMaxSample || length <= 4) {
+        errno = EINVAL;
+        return false;
+    }
+    const auto hash = prefix ? index::fingerprint(data, size) :
+                      index::fingerprint(data, size, index::fingerprint(index::kStart, 4));
+    const uint32_t sample[] = {static_cast<uint32_t>(ptsUs), static_cast<uint32_t>(ptsUs >> 32),
+                               sync, static_cast<uint32_t>(length), hash};
+    return index::writeAll(fd, sample, sizeof(sample));
+}
+
+inline bool readRecoverySample(int fd, RecoverySample& result) {
+    uint32_t sample[5];
+    if (!index::readAll(fd, sample, sizeof(sample)) || sample[1] > INT32_MAX || sample[2] > 1 ||
+        sample[3] <= 4 || sample[3] > index::kMaxSample) return false;
+    result = {(static_cast<int64_t>(sample[1]) << 32) | sample[0], sample[2] != 0, sample[3], sample[4]};
+    return true;
+}
+
+inline bool toAnnexB(uint8_t* data, const RecoverySample& sample) {
+    uint32_t pos = 0;
+    while (pos < sample.size) {
+        if (sample.size - pos <= 4) return false;
+        auto* nal = data + pos;
+        const uint32_t length = (uint32_t{nal[0]} << 24) | (nal[1] << 16) | (nal[2] << 8) | nal[3];
+        if (!length || length > sample.size - pos - 4) return false;
+        std::memcpy(nal, index::kStart, 4);
+        pos += 4 + length;
+    }
+    return index::fingerprint(data, sample.size) == sample.fingerprint;
+}
+
+}  // namespace evcam::writer

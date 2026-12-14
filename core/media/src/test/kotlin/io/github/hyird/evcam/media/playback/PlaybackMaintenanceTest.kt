@@ -1,0 +1,109 @@
+package io.github.hyird.evcam.media.playback
+
+import io.github.hyird.evcam.media.playback.PlaybackMaintenance.Refresh
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+
+class PlaybackMaintenanceTest {
+    @Test fun closingDuringSaveDetachesResultsButPreservesAcceptedDeleteAndEditOrder() = runTest {
+        val queue = PlaybackRequests(this, StandardTestDispatcher(testScheduler), 4) { throw it }
+        val operations = mutableListOf<String>()
+        lateinit var save: Job
+        lateinit var delete: Job
+        save = launch(start = CoroutineStart.UNDISPATCHED) {
+            queue.edit {
+                save.cancel()
+                delete.cancel()
+                operations.add("saved")
+            }
+            operations.add("save callback")
+        }
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            queue.read { operations.add("scan") }
+            operations.add("scan callback")
+        }.cancel()
+        delete = launch(start = CoroutineStart.UNDISPATCHED) {
+            queue.edit { operations.add("deleted") }
+            operations.add("delete callback")
+        }
+        val reopened = queue.read { operations.last() }
+        save.join()
+        delete.join()
+        assertEquals("deleted", reopened)
+        assertEquals(listOf("saved", "deleted"), operations)
+    }
+
+    @Test fun saturationRejectsBeforeMutationAndStorageFailureReleasesCapacity() = runTest {
+        val errors = mutableListOf<Exception>()
+        val queue = PlaybackRequests(this, StandardTestDispatcher(testScheduler), 1) { errors.add(it) }
+        val fault = IOException("unmounted")
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            assertFalse(queue.edit { throw fault })
+        }
+        assertFalse(queue.edit { error("rejected delete must not run") })
+        first.join()
+        assertTrue(queue.edit { true })
+        assertEquals(listOf(fault), errors)
+    }
+
+    @Test fun recoveryUpgradesPendingRefreshAndAMountDuringRepairGetsOneMorePass() {
+        val state = PlaybackMaintenance()
+        assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
+        assertTrue(state.requestRecovery())
+        assertFalse(state.requestRecovery())
+        state.beginRecovery()
+        assertTrue(state.requestRecovery())
+        assertFalse(state.requestRecovery())
+        state.recordingActive = true
+        state.finishRecovery()
+        assertFalse(state.requestRefresh(Refresh.RECOVERY, 2))
+        assertEquals(Refresh.RECOVERY, state.beginRefresh(3))
+        state.beginRecovery()
+        state.finishRecovery()
+        assertTrue(state.requestRefresh(Refresh.RECOVERY, 4))
+        state.finishRefresh()
+        assertEquals(Refresh.RECOVERY, state.beginRefresh(5))
+    }
+
+    @Test fun periodicRefreshRechecksRecordingAndRecentForegroundScanAtExecution() {
+        val state = PlaybackMaintenance()
+        assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
+        state.recordingActive = true
+        assertNull(state.beginRefresh(2))
+        state.recordingActive = false
+        assertTrue(state.requestRefresh(Refresh.PERIODIC, 3))
+        state.scanned(4)
+        assertNull(state.beginRefresh(5))
+        assertFalse(state.requestRefresh(Refresh.PERIODIC, 60_003))
+        assertTrue(state.requestRefresh(Refresh.PERIODIC, 60_004))
+        assertEquals(Refresh.PERIODIC, state.beginRefresh(60_005))
+        assertFalse(state.requestRefresh(Refresh.PERIODIC, 60_006))
+        state.finishRefresh() // A failed scan does not start another cooldown.
+        assertTrue(state.requestRefresh(Refresh.PERIODIC, 60_007))
+    }
+
+    @Test fun repeatedSegmentEventsDrainOnceAndOverflowRequiresReconciliation() {
+        val queue = PendingSegments()
+        assertTrue(queue.offer("first"))
+        repeat(500) { assertFalse(queue.offer("first")) }
+        val repeated = queue.drain()
+        assertFalse(repeated.rescan)
+        assertEquals(listOf("first"), repeated.paths.toList())
+        assertTrue(queue.offer("another"))
+        repeat(500) { assertFalse(queue.offer("segment-$it")) }
+        assertTrue(queue.drain().rescan)
+        assertTrue(queue.offer("last"))
+        val next = queue.drain()
+        assertFalse(next.rescan)
+        assertEquals(listOf("last"), next.paths.toList())
+    }
+}

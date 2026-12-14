@@ -2,13 +2,12 @@
 .idea/
 *.iml
 .gradle/
+.kotlin/
 build/
 */build/
 local.properties
 .cxx/
 .externalNativeBuild/
-.zig-cache/
-**/.zig-cache/
 *.log
 captures/
 .trae/
@@ -16,4 +15,3 @@ captures/
 .cursor/
 tmp/
 *.mp4
-AGENTS.md
