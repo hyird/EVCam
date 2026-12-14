@@ -53,31 +53,5 @@ internal object AdbTcpConnectionHelper {
         return hosts
     }
 
-    fun waitForAdbd(maxWaitMs: Long) {
-        val deadline = System.currentTimeMillis() + maxWaitMs
-        var delay = 500L
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                Thread.sleep(delay)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return
-            }
-            var probe: Socket? = null
-            try {
-                probe = Socket().apply { connect(InetSocketAddress(ADB_HOST, ADB_PORT), 1500) }
-                probe.close()
-                return
-            } catch (_: Exception) {
-                delay = minOf(delay * 2, 2000L)
-            } finally {
-                try {
-                    probe?.close()
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
     private const val TAG = "AdbTcpClient"
 }

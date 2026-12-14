@@ -136,7 +136,7 @@ internal class PermissionSettingsSection(
         restoreButton.setOnClickListener {
             MaterialAlertDialogBuilder(activity)
                 .setTitle("恢复确认")
-                .setMessage("将从备份恢复系统白名单。恢复后请重启车机。")
+                .setMessage("将从备份恢复系统白名单。$ROOT_NOTICE\n\n恢复后请重启车机。")
                 .setPositiveButton("确认恢复") { _, _ -> runWhitelist(restoreButton, restoreLog, restore = true) }
                 .setNegativeButton("取消", null)
                 .show()
@@ -144,7 +144,7 @@ internal class PermissionSettingsSection(
         return cards.cardContainer().apply {
             addView(cards.cardTexts(
                 "银河E5（E245）系统白名单",
-                "将 EVCam 添加到车机系统启动列表和后台白名单，防止深度睡眠后被杀",
+                "将 EVCam 添加到车机系统启动列表和后台白名单。配置和恢复时会检查 ADB shell 权限，必要时尝试切换到 root。",
                 useWeight = false,
             ))
             addView(LinearLayout(activity).apply {
@@ -203,7 +203,7 @@ internal class PermissionSettingsSection(
             setTextAppearance(R.style.MaterialAlertDialog_Cam_Body)
             text = "此操作将修改车机系统分区配置文件，请仔细确认：\n\n" +
                 "1. 仅适用于银河E5（E245）车机\n" +
-                "2. 需要设备已打开USB调试\n" +
+                "2. 需要开启 USB 调试。$ROOT_NOTICE\n" +
                 "3. 将修改 system/vendor 分区配置文件\n" +
                 "4. 修改前会自动备份原文件\n" +
                 "5. 修改完成后需要重启车机才能生效\n" +
@@ -254,6 +254,9 @@ internal class PermissionSettingsSection(
     }
 
     private companion object {
+        const val ROOT_NOTICE = "若 ADB shell 不是 root，将尝试设置 root 属性并重启 adbd，必要时再尝试一次 adb root。" +
+            "这会中断 ADB 连接，调试服务可能保持 root 权限。仅在确认 UID 为 0 后继续。"
+
         // Preserve click order from preparation through cleanup, even across page replacement.
         val actions = Mutex()
     }

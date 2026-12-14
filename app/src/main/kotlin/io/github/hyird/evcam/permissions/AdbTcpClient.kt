@@ -21,7 +21,7 @@ import java.net.Socket
 internal class AdbTcpClient(
     private val keyStore: AdbKeyStore,
     private val isCancelled: () -> Boolean,
-) {
+) : AdbScriptConnection {
     private var socket: Socket? = null
     private var socketIn: InputStream? = null
     private var socketOut: OutputStream? = null
@@ -71,10 +71,6 @@ internal class AdbTcpClient(
         return false
     }
 
-    fun connectLocal(readTimeoutMs: Int = ADB_READ_TIMEOUT_MS) {
-        connect(host = ADB_HOST, connectTimeoutMs = ADB_CONNECT_TIMEOUT_MS, readTimeoutMs = readTimeoutMs)
-    }
-
     fun performHandshake(log: (String) -> Unit): Boolean {
         sendMessage(A_CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
         val message = readMessage()
@@ -122,11 +118,13 @@ internal class AdbTcpClient(
         return false
     }
 
-    fun executeShellCommand(command: String): String = executeStream("shell:$command")
+    override fun executeShellCommand(command: String): String = executeStream("shell:$command")
 
-    fun executeService(serviceName: String): String = executeStream(serviceName).trim()
+    override fun requestRoot(): String = executeStream("root:").trim()
 
-    fun executeShellCommandStreaming(command: String, log: (String) -> Unit): Boolean {
+    override fun remount(): String = executeStream("remount:").trim()
+
+    override fun executeShellCommandStreaming(command: String, log: (String) -> Unit): Boolean {
         val lineBuffer = StringBuilder()
         var hasError = false
         executeStream("shell:$command") { chunk ->
@@ -148,11 +146,11 @@ internal class AdbTcpClient(
         return !hasError
     }
 
-    fun setReadTimeout(timeoutMs: Int) {
+    override fun setReadTimeout(timeoutMs: Int) {
         socket?.soTimeout = timeoutMs
     }
 
-    fun close() {
+    override fun close() {
         try {
             socket?.close()
         } catch (_: Exception) {
@@ -160,10 +158,6 @@ internal class AdbTcpClient(
         socket = null
         socketIn = null
         socketOut = null
-    }
-
-    fun waitForAdbd(maxWaitMs: Long) {
-        AdbTcpConnectionHelper.waitForAdbd(maxWaitMs)
     }
 
     private fun executeStream(serviceName: String): String {

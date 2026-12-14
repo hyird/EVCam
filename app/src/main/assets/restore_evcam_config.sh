@@ -2,7 +2,7 @@
 #
 # EVCam 白名单配置恢复脚本
 # 用途：从备份恢复车机系统的白名单配置文件
-# 从应用内通过 su 执行
+# 仅允许 UID 为 0 的 ADB shell 执行
 #
 
 # ==================== 配置区域 ====================
@@ -71,13 +71,11 @@ check_device_model() {
 check_write_permission() {
     print_step "步骤 2/5：检查 system 和 vendor 分区写入权限"
 
-    CURRENT_USER=$(id -u 2>/dev/null)
-    if [ "$CURRENT_USER" != "0" ]; then
-        print_error "当前不具有系统写入权限 (uid=$CURRENT_USER)"
-        print_error "请确保设备已开启 USB 调试"
+    if ! SHELL_UID=$(id -u 2>/dev/null) || [ "$SHELL_UID" != "0" ]; then
+        print_error "需要 ADB shell 具有 root 权限（UID 0），当前 UID 为 ${SHELL_UID:-未知}"
         return 1
     fi
-    print_success "已获取系统权限 (uid=0)"
+    print_success "已确认 ADB shell 具有 root 权限（UID 0）"
 
     # 将 SELinux 设为宽容模式，避免 "inaccessible or not found" 错误
     SELINUX_STATUS=$(getenforce 2>/dev/null)
