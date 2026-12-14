@@ -139,6 +139,57 @@ check_write_permission() {
     return 0
 }
 
+# 只读扫描，按行号倒序输出缺项，方便 sed 插入时保持前面的行号不变。
+# 部分固件没有 active_throttle_whitelist，沿用原先的可选处理。
+bgms_missing() {
+    awk -v pkg="$PACKAGE_NAME" '
+        {
+            prefix = ""
+            line = $0
+            while (comment || index(line, "<!--")) {
+                if (!comment) {
+                    prefix = prefix substr(line, 1, index(line, "<!--") - 1)
+                    line = substr(line, index(line, "<!--") + 4)
+                    comment = 1
+                }
+                endpos = index(line, "-->")
+                if (!endpos) { line = ""; break }
+                line = substr(line, endpos + 3)
+                comment = 0
+            }
+            line = prefix line
+            gsub(/[[:space:]]/, "", line)
+            if (line ~ /^<arrayname="(whitelist|active_throttle_whitelist|strwhitelist)">$/) {
+                if (name != "") exit 1
+                split(line, parts, "\"")
+                name = parts[2]
+                if (++seen[name] > 1) exit 1
+                content = ""
+            } else if (name != "") {
+                if (line == "</array>") {
+                    if (!index(content, "<pkg>" pkg "</pkg>")) missing = NR ":" name " " missing
+                    name = ""
+                } else if (line ~ /<array|<\/array>/) {
+                    exit 1
+                } else {
+                    content = content line
+                }
+            }
+        }
+        END {
+            if (comment || name != "" || !seen["whitelist"] || !seen["strwhitelist"]) exit 1
+            print missing
+        }
+    ' "$1"
+}
+
+verify_bgms() {
+    if ! pending=$(bgms_missing "$1") || [ -n "$pending" ]; then
+        print_error "BGMS 数组格式异常或仍缺少 $PACKAGE_NAME $pending"
+        return 1
+    fi
+}
+
 # ==================== 步骤 3：检查文件格式 ====================
 
 check_file_format() {
@@ -208,25 +259,17 @@ check_file_format() {
         return 1
     fi
     
-    if ! grep -q '<array name="whitelist">' "$BGMS_FILE"; then
-        print_error "文件格式异常：未找到 whitelist 数组"
+    if ! BGMS_MISSING=$(bgms_missing "$BGMS_FILE"); then
+        print_error "BGMS 白名单数组缺失或格式异常"
         return 1
     fi
-    
-    if ! grep -q '<array name="strwhitelist">' "$BGMS_FILE"; then
-        print_error "文件格式异常：未找到 strwhitelist 数组"
-        return 1
-    fi
-    
-    if grep -q "$PACKAGE_NAME" "$BGMS_FILE"; then
-        print_warning "[$BGMS_FILE] 已包含 $PACKAGE_NAME，将跳过"
-        BGMS_ALREADY_EXISTS=1
+    if [ -z "$BGMS_MISSING" ]; then
+        print_info "BGMS 各白名单均已包含 $PACKAGE_NAME，跳过"
     else
-        print_success "[$BGMS_FILE] 格式正确，可以添加"
-        BGMS_ALREADY_EXISTS=0
+        print_info "BGMS 待补充（行号及数组名） $BGMS_MISSING"
         ALL_EXIST=0
     fi
-    
+
     if [ "$ALL_EXIST" = "1" ]; then
         print_warning "所有文件都已包含 $PACKAGE_NAME 配置"
         print_warning "无需修改，脚本将退出"
@@ -339,7 +382,7 @@ modify_files() {
     fi
     
     # ========== 修改 bgms_config.xml ==========
-    if [ "$BGMS_ALREADY_EXISTS" = "0" ]; then
+    if [ -n "$BGMS_MISSING" ]; then
         print_info "备份 $BGMS_FILE ..."
         BGMS_BACKUP="${BACKUP_DIR}/bgms_config.xml.bak.${TIMESTAMP}"
         cp "$BGMS_FILE" "$BGMS_BACKUP"
@@ -350,30 +393,18 @@ modify_files() {
         fi
         print_success "已备份到 $BGMS_BACKUP"
 
-        print_info "添加 EVCam 到 BGMS 白名单（3个位置）..."
-
-        # 使用 cp + 逐个 sed 行号插入，避免 toybox awk 多 flag 状态追踪导致输出异常
         TEMP_FILE="${BGMS_FILE}.tmp"
-        cp "$BGMS_FILE" "$TEMP_FILE"
+        cp "$BGMS_FILE" "$TEMP_FILE" || return 1
         BGMS_MODIFY_OK=1
 
-        for ARRAY_NAME in "whitelist" "active_throttle_whitelist" "strwhitelist"; do
-            # 找到 <array name="ARRAYNAME"> 的行号
-            OPEN_LINE=$(grep -n "<array name=\"${ARRAY_NAME}\">" "$TEMP_FILE" | head -1 | cut -d: -f1)
-            if [ -z "$OPEN_LINE" ]; then
-                print_warning "未找到 <array name=\"${ARRAY_NAME}\">，跳过"
-                continue
-            fi
-
-            # 找到该开标签之后的第一个 </array> 行号
-            CLOSE_LINE=$(tail -n +"$OPEN_LINE" "$TEMP_FILE" | grep -n '</array>' | head -1 | cut -d: -f1)
-            if [ -z "$CLOSE_LINE" ]; then
-                print_warning "未找到 ${ARRAY_NAME} 的 </array>，跳过"
-                continue
-            fi
-            # CLOSE_LINE 是相对于 OPEN_LINE 的偏移，转为绝对行号
-            CLOSE_LINE=$((OPEN_LINE + CLOSE_LINE - 1))
-
+        # 使用实际待修改的副本重新检查，避免沿用预检时的行号。
+        if ! BGMS_MISSING=$(bgms_missing "$TEMP_FILE"); then
+            rm -f "$TEMP_FILE"
+            return 1
+        fi
+        for entry in $BGMS_MISSING; do
+            CLOSE_LINE=${entry%%:*}
+            ARRAY_NAME=${entry#*:}
             # 在 </array> 行之前插入 EVCam 条目
             TEMP_FILE2="${TEMP_FILE}.2"
             sed "${CLOSE_LINE}i\\
@@ -408,11 +439,7 @@ modify_files() {
                 print_error "关键条目 com.geely.avm_app 丢失！中止操作以保护全景影像功能"
                 BGMS_MODIFY_OK=0
             fi
-            # 验证 EVCam 条目已添加
-            EVCAM_COUNT=$(grep -c "$PACKAGE_NAME" "$TEMP_FILE")
-            if [ "$EVCAM_COUNT" -lt 3 ]; then
-                print_warning "EVCam 条目仅添加了 ${EVCAM_COUNT} 处（预期 3 处）"
-            fi
+            verify_bgms "$TEMP_FILE" || BGMS_MODIFY_OK=0
             # 验证文件大小合理（修改后应比原文件大）
             ORIG_SIZE=$(wc -c < "$BGMS_FILE" | tr -d ' ')
             NEW_SIZE=$(wc -c < "$TEMP_FILE" | tr -d ' ')
@@ -496,16 +523,12 @@ verify_modifications() {
     # ========== 验证 bgms_config.xml ==========
     print_info "验证 $BGMS_FILE ..."
     
-    BGMS_COUNT=$(grep -c "$PACKAGE_NAME" "$BGMS_FILE")
-    if [ "$BGMS_COUNT" -ge 3 ]; then
-        print_success "已确认包含 $PACKAGE_NAME（$BGMS_COUNT 处）"
-    elif [ "$BGMS_COUNT" -ge 1 ]; then
-        print_warning "找到 $PACKAGE_NAME，但只有 $BGMS_COUNT 处（预期 3 处）"
+    if verify_bgms "$BGMS_FILE"; then
+        print_success "BGMS 各白名单均已包含 $PACKAGE_NAME"
     else
-        print_error "未找到 $PACKAGE_NAME，添加可能失败"
         VERIFY_FAILED=1
     fi
-    
+
     echo ""
     
     if [ "$VERIFY_FAILED" = "1" ]; then
@@ -575,7 +598,7 @@ main() {
     print_info "已修改的文件："
     print_info "  1. $LIFECTL_FILE"
     print_info "  2. $WHITELIST_FILE"
-    print_info "  3. $BGMS_FILE (3个白名单位置)"
+    print_info "  3. $BGMS_FILE (BGMS 白名单)"
     echo ""
     print_info "备份文件位置：$BACKUP_DIR/"
     print_info "请重启车机使配置生效"
