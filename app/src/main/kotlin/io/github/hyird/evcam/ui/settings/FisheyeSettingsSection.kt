@@ -20,37 +20,25 @@ class FisheyeSettingsSection(
 
     fun create(): View {
         val row = cards.cardContainer()
-        val header = cards.cardTexts(
-            "鱼眼矫正",
-            controller.previewSubtitle(),
-            0,
-            useWeight = false
-        )
-        val summaryText = header.getChildAt(1) as TextView
-        row.addView(header)
+        row.addView(cards.cardTitle("鱼眼矫正"))
 
         val previewContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (controller.isPreviewEnabled()) View.VISIBLE else View.GONE
         }
 
-        fun updateSummary() {
-            summaryText.text = controller.previewSubtitle()
-        }
-
         fun rebuildPreviewParams() {
             previewContainer.removeAllViews()
             previewContainer.addView(importPreviewAvmButton { rebuildPreviewParams() })
             previewContainer.addView(resetPreviewButton { rebuildPreviewParams() })
-            controller.previewIndices.forEach { index -> previewContainer.addView(previewParamRow(index) { updateSummary() }) }
-            updateSummary()
+            controller.previewIndices.forEach { index -> previewContainer.addView(previewParamRow(index)) }
         }
 
         row.addView(enableRow(
             label = "启用预览/录制鱼眼矫正",
             checked = controller.isPreviewEnabled(),
             paramsContainer = previewContainer,
-            onEnabled = { enabled -> controller.setPreviewEnabled(enabled) },
+            onEnabled = controller::setPreviewEnabled,
             toastText = { enabled -> if (enabled) "预览/录制鱼眼已开启" else "预览/录制鱼眼已关闭" },
         ))
         row.addView(previewContainer)
@@ -63,39 +51,24 @@ class FisheyeSettingsSection(
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(12), 0, 0)
         }
-        val header = cards.cardTexts(
-            "补盲鱼眼矫正",
-            controller.blindSpotSubtitle(),
-            0,
-            useWeight = false
-        )
-        val summaryText = header.getChildAt(1) as TextView
+        section.addView(cards.cardTitle("补盲鱼眼矫正"))
         val blindSpotContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (controller.isBlindSpotEnabled()) View.VISIBLE else View.GONE
-        }
-
-        fun updateSummary() {
-            summaryText.text = controller.blindSpotSubtitle()
         }
 
         fun rebuildBlindSpotParams() {
             blindSpotContainer.removeAllViews()
             blindSpotContainer.addView(importBlindSpotAvmButton { rebuildBlindSpotParams() })
             blindSpotContainer.addView(resetBlindSpotButton { rebuildBlindSpotParams() })
-            controller.blindSpotIndices.forEach { index -> blindSpotContainer.addView(blindSpotParamRow(index) { updateSummary() }) }
-            updateSummary()
+            controller.blindSpotIndices.forEach { index -> blindSpotContainer.addView(blindSpotParamRow(index)) }
         }
 
-        section.addView(header)
         section.addView(enableRow(
             label = "启用补盲鱼眼矫正",
             checked = controller.isBlindSpotEnabled(),
             paramsContainer = blindSpotContainer,
-            onEnabled = { enabled ->
-                controller.setBlindSpotEnabled(enabled)
-                updateSummary()
-            },
+            onEnabled = controller::setBlindSpotEnabled,
             toastText = { enabled -> if (enabled) "补盲鱼眼已开启" else "补盲鱼眼已关闭" },
         ))
         section.addView(blindSpotContainer)
@@ -156,23 +129,21 @@ class FisheyeSettingsSection(
             }
         }
 
-    private fun previewParamRow(index: Int, onChanged: () -> Unit): View {
+    private fun previewParamRow(index: Int): View {
         val params = controller.previewParams(index)
         return paramRow(
             params = params,
             onPreview = { controller.showPreview(index) },
             onSave = { updated -> controller.savePreviewParams(index, updated) },
-            onChanged = onChanged,
         )
     }
 
-    private fun blindSpotParamRow(index: Int, onChanged: () -> Unit): View {
+    private fun blindSpotParamRow(index: Int): View {
         val params = controller.blindSpotParams(index)
         return paramRow(
             params = params,
             onPreview = { controller.showBlindSpotPreview(index) },
             onSave = { updated -> controller.saveBlindSpotParams(index, updated) },
-            onChanged = onChanged,
         )
     }
 
@@ -180,7 +151,6 @@ class FisheyeSettingsSection(
         params: FisheyeParams,
         onPreview: () -> Unit,
         onSave: (FisheyeParams) -> Unit,
-        onChanged: () -> Unit,
     ): View {
         val line = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -206,13 +176,13 @@ class FisheyeSettingsSection(
             onSave(next)
         }
 
-        line.addView(sliderRow("k1", -1.20f, 1.50f, params.k1, onChanged) { save(current.copy(k1 = it)) })
-        line.addView(sliderRow("k2", -0.80f, 0.80f, params.k2, onChanged) { save(current.copy(k2 = it)) })
-        line.addView(sliderRow("k3", -0.80f, 0.80f, params.k3, onChanged) { save(current.copy(k3 = it)) })
-        line.addView(sliderRow("k4", -0.80f, 0.80f, params.k4, onChanged) { save(current.copy(k4 = it)) })
-        line.addView(sliderRow("zoom", 0.80f, 2.00f, params.zoom, onChanged) { save(current.copy(zoom = it)) })
-        line.addView(sliderRow("centerX", 0.35f, 0.65f, params.centerX, onChanged) { save(current.copy(centerX = it)) })
-        line.addView(sliderRow("centerY", 0.35f, 0.65f, params.centerY, onChanged) { save(current.copy(centerY = it)) })
+        line.addView(sliderRow("k1", -1.20f, 1.50f, params.k1) { save(current.copy(k1 = it)) })
+        line.addView(sliderRow("k2", -0.80f, 0.80f, params.k2) { save(current.copy(k2 = it)) })
+        line.addView(sliderRow("k3", -0.80f, 0.80f, params.k3) { save(current.copy(k3 = it)) })
+        line.addView(sliderRow("k4", -0.80f, 0.80f, params.k4) { save(current.copy(k4 = it)) })
+        line.addView(sliderRow("zoom", 0.80f, 2.00f, params.zoom) { save(current.copy(zoom = it)) })
+        line.addView(sliderRow("centerX", 0.35f, 0.65f, params.centerX) { save(current.copy(centerX = it)) })
+        line.addView(sliderRow("centerY", 0.35f, 0.65f, params.centerY) { save(current.copy(centerY = it)) })
         return line
     }
 
@@ -221,7 +191,6 @@ class FisheyeSettingsSection(
         min: Float,
         rangeMax: Float,
         value: Float,
-        updateSummary: () -> Unit,
         onChanged: (Float) -> Unit,
     ): View {
         val row = LinearLayout(activity).apply {
@@ -240,8 +209,6 @@ class FisheyeSettingsSection(
             max = 1000
             progress = (((value - min) / (rangeMax - min)) * max).toInt().coerceIn(0, max)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                private var dragging = false
-
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     val next = formatParam(min + (rangeMax - min) * progress / 1000f)
@@ -249,17 +216,10 @@ class FisheyeSettingsSection(
                     displayValue = next
                     valueText.text = "$label $next"
                     onChanged(next.toFloat())
-                    if (!dragging) updateSummary()
                 }
 
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                    dragging = true
-                }
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    dragging = false
-                    updateSummary()
-                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
             })
         })
         row.addView(valueText, LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT).apply {

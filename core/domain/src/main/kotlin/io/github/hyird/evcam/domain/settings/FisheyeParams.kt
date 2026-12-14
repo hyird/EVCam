@@ -63,9 +63,5 @@ data class FisheyeParams(
         fun avm960ForIndex(index: Int): FisheyeParams = AVM_960_PARAMS.getOrElse(index) { AVM_960_PARAMS.first() }
 
         fun defaultForIndex(index: Int): FisheyeParams = DEFAULT_PARAMS.getOrElse(index) { DEFAULT_PARAMS.first() }
-
-        fun summary(params: List<FisheyeParams>): String = params.joinToString("；") { param ->
-            "${param.label}:k1=${param.k1},k2=${param.k2},k3=${param.k3},k4=${param.k4},zoom=${param.zoom},center=${param.centerX}/${param.centerY},fx=${param.fx},fy=${param.fy},size=${param.sourceWidth}x${param.sourceHeight}"
-        }
     }
 }

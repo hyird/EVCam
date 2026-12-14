@@ -32,10 +32,6 @@ object FisheyeSettings {
     fun blindSpotParamsForIndex(context: Context, index: Int): FisheyeParams =
         blindSpot.cameras[index].read(Preferences.open(context)::getFloat)
 
-    fun previewParams(context: Context) = preview.params(Preferences.open(context))
-
-    fun blindSpotParams(context: Context) = blindSpot.params(Preferences.open(context))
-
     private fun FisheyeProfile.params(prefs: SharedPreferences) = cameras.map { it.read(prefs::getFloat) }
 
     internal fun config(context: Context): SettingsSnapshot.Fisheye {

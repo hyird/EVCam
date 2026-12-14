@@ -68,17 +68,6 @@ internal class FisheyeSettingsController(
         CameraServiceCommands.showBlindSpotPreview(activity, blindSpotSideForIndex(index))
     }
 
-    fun previewSubtitle(): String {
-        return "调整后，主预览和录像从下一帧起应用鱼眼矫正。\n" +
-            FisheyeParams.summary(FisheyeSettings.previewParams(activity))
-    }
-
-    fun blindSpotSubtitle(): String {
-        val enabled = if (isBlindSpotEnabled()) "开" else "关"
-        return "补盲画面先做鱼眼矫正，再做画面矫正。调整后从下一帧起同步到副屏。\n" +
-            "$enabled；${FisheyeParams.summary(FisheyeSettings.blindSpotParams(activity))}"
-    }
-
     private fun refreshFisheye() {
         CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.FISHEYE)
     }
