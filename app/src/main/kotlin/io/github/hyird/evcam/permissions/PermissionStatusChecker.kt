@@ -1,4 +1,4 @@
-package io.github.hyird.evcam.ui.settings
+package io.github.hyird.evcam.permissions
 
 import android.Manifest
 import android.app.AppOpsManager
@@ -9,8 +9,20 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import io.github.hyird.evcam.service.keepalive.KeepAliveAccessibilityService
 
 internal object PermissionStatusChecker {
+    fun missing(context: Context): Set<AppPermission> = buildSet {
+        if (!hasCameraPermission(context)) add(AppPermission.CAMERA)
+        if (!hasNotificationPermission(context)) add(AppPermission.NOTIFICATIONS)
+        if (!hasMediaPermissions(context)) add(AppPermission.MEDIA)
+        if (!hasAllFilesAccess()) add(AppPermission.ALL_FILES)
+        if (!canDrawOverlays(context)) add(AppPermission.OVERLAY)
+        if (!hasUsageStatsPermission(context)) add(AppPermission.USAGE_STATS)
+        if (!isIgnoringBatteryOptimizations(context)) add(AppPermission.BATTERY)
+        if (!isAccessibilityEnabled(context)) add(AppPermission.ACCESSIBILITY)
+    }
+
     fun hasCameraPermission(context: Context): Boolean =
         hasPermission(context, Manifest.permission.CAMERA)
 
@@ -55,7 +67,7 @@ internal object PermissionStatusChecker {
         val enabled = Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
         if (!enabled) return false
         val services = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
-        return services.split(':').any { it.contains(context.packageName, ignoreCase = true) }
+        return hasAccessibilityService(services, context.packageName, KeepAliveAccessibilityService::class.java.name)
     }
 
     private fun hasPermission(context: Context, permission: String): Boolean =

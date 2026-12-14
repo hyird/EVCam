@@ -20,6 +20,7 @@ import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.permissions.AdbPermissionHelper
+import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.permissions.SystemWhitelistHelper
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch

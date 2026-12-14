@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.domain.settings.SettingsCategory
+import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.settings.StorageCleanupSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import io.github.hyird.evcam.platform.storage.StoragePathHelper.StorageLocation

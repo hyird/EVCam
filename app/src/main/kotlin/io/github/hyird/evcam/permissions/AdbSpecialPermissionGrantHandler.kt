@@ -1,44 +1,59 @@
 package io.github.hyird.evcam.permissions
 
-import io.github.hyird.evcam.service.keepalive.KeepAliveAccessibilityService
+internal fun hasAccessibilityService(services: String, pkg: String, serviceClass: String): Boolean =
+    services.split(':').any {
+        it == "$pkg/$serviceClass" || (serviceClass.startsWith("$pkg.") && it == "$pkg/${serviceClass.removePrefix(pkg)}")
+    }
 
 internal class AdbSpecialPermissionGrantHandler(
     private val packageName: String,
-    private val adbClient: AdbTcpClient,
+    private val adbClient: AdbShellConnection,
+    private val serviceClass: String,
     private val log: (String) -> Unit,
     private val markSuccess: (String) -> Unit,
     private val markFailure: (String) -> Unit,
     private val isErrorResult: (String) -> Boolean,
 ) {
-    fun handleAccessibilityService() {
-        val serviceName = "$packageName/${KeepAliveAccessibilityService::class.java.name}"
+    fun handleAccessibilityService(userId: Int? = null) {
+        val settings = if (userId == null) "settings" else "settings --user $userId"
         log("[无障碍服务]")
         try {
-            log("  $ settings get secure enabled_accessibility_services")
-            val current = adbClient.executeShellCommand("settings get secure enabled_accessibility_services").trim()
-            log("  → 当前: ${if (current.isEmpty() || current == "null") "(无)" else current}")
-            if (current.contains(packageName)) {
+            val response = adbClient.executeShellCommand("$settings get secure enabled_accessibility_services")
+            val current = response.trim()
+            val emptyList = current == "null" || response == "\n" || response == "\r\n"
+            // 只接受明确的空列表或组件列表，读取异常时保留原设置。
+            if (!emptyList && !current.split(':').all { component.matches(it) }) {
+                markFailure("  ✗ 无法读取无障碍服务列表")
+                return
+            }
+            if (!hasAccessibilityService(current, packageName, serviceClass)) {
+                val service = "$packageName/$serviceClass"
+                val updated = if (emptyList) service else "$current:$service"
+                val result = adbClient.executeShellCommand(
+                    "$settings put secure enabled_accessibility_services '$updated'",
+                ).trim()
+                if (result.isNotEmpty()) {
+                    markFailure("  ✗ $result")
+                    return
+                }
+            }
+            val enabled = adbClient.executeShellCommand("$settings get secure accessibility_enabled").trim()
+            if (enabled == "1") {
                 markSuccess("  ✓ 已启用")
                 return
             }
-
-            val newValue = if (current.isEmpty() || current == "null") serviceName else "$current:$serviceName"
-            val putCommand = "settings put secure enabled_accessibility_services $newValue"
-            log("  $ $putCommand")
-            val result = adbClient.executeShellCommand(putCommand).trim()
-            if (result.isNotEmpty() && isErrorResult(result)) {
-                markFailure("  ✗ $result")
+            if (enabled != "0" && enabled != "null") {
+                markFailure("  ✗ 无法读取无障碍开关")
                 return
             }
-
-            val enableCommand = "settings put secure accessibility_enabled 1"
-            log("  $ $enableCommand")
-            adbClient.executeShellCommand(enableCommand)
-            markSuccess("  ✓ 成功")
+            val result = adbClient.executeShellCommand("$settings put secure accessibility_enabled 1").trim()
+            if (result.isEmpty()) markSuccess("  ✓ 成功") else markFailure("  ✗ $result")
         } catch (error: Exception) {
             markFailure("  ✗ ${error.message}")
         }
     }
+
+    private val component = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+")
 
     fun handleBatteryWhitelist() {
         log("[电池优化白名单]")

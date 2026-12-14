@@ -7,6 +7,7 @@ import io.github.hyird.evcam.domain.camera.CameraCommand
 import io.github.hyird.evcam.domain.camera.RecordingIntentPolicy
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.camera.CameraEngine
+import io.github.hyird.evcam.permissions.AdbPermissionHelper
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.SettingsRepository
 import io.github.hyird.evcam.platform.vehicle.VehicleSignals
@@ -95,6 +96,11 @@ internal class CameraServiceRuntime(
         saveLog = AppLog::saveToPersistentLog,
     )
     private val keepAlive = KeepAliveOrchestrator(service, display::isOn)
+    private val permissions = PermissionPatrol(
+        scope = scope,
+        inspect = { AdbPermissionHelper(service).inspectPermissions() },
+        checkRoot = { AdbPermissionHelper(service).checkAdbRoot() },
+    )
     private val settings = SettingsRuntimeCoordinator(service, engine, blindSpot, signals, avoidance, keepAlive) {
         if (recording.automatic != it) {
             recording.automatic = it
@@ -110,6 +116,7 @@ internal class CameraServiceRuntime(
         settings.refreshVehicleSignals()
         signals.setActive(display.isOn())
         keepAlive.start()
+        if (display.isOn()) permissions.start()
     }
 
     fun execute(command: CameraCommand, coldStart: Boolean = false) {
@@ -127,6 +134,7 @@ internal class CameraServiceRuntime(
 
     private fun displayOff(action: String?) {
         if (closed) return
+        permissions.stop()
         signals.setActive(false)
         powerPolicy.handleDisplayOff(action)
         keepAlive.refresh()
@@ -137,6 +145,7 @@ internal class CameraServiceRuntime(
         powerPolicy.handleDisplayOn(action)
         keepAlive.refresh()
         signals.setActive(true)
+        permissions.start()
     }
 
     private fun startupPolicy() = SettingsRepository.startupPolicy(service)
@@ -197,6 +206,7 @@ internal class CameraServiceRuntime(
     override fun close() {
         if (closed) return
         closed = true
+        permissions.stop()
         storage.close()
         display.unregister()
         avoidance.stop()

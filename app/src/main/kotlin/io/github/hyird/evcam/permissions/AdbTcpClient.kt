@@ -2,16 +2,11 @@ package io.github.hyird.evcam.permissions
 
 import android.util.Log
 import io.github.hyird.evcam.permissions.AdbProtocol.ADB_AUTH_RSAPUBLICKEY
-import io.github.hyird.evcam.permissions.AdbProtocol.ADB_AUTH_SIGNATURE
-import io.github.hyird.evcam.permissions.AdbProtocol.ADB_AUTH_TOKEN
 import io.github.hyird.evcam.permissions.AdbProtocol.A_AUTH
 import io.github.hyird.evcam.permissions.AdbProtocol.A_CLSE
-import io.github.hyird.evcam.permissions.AdbProtocol.A_CNXN
 import io.github.hyird.evcam.permissions.AdbProtocol.A_OKAY
 import io.github.hyird.evcam.permissions.AdbProtocol.A_OPEN
-import io.github.hyird.evcam.permissions.AdbProtocol.A_VERSION
 import io.github.hyird.evcam.permissions.AdbProtocol.A_WRTE
-import io.github.hyird.evcam.permissions.AdbProtocol.MAX_PAYLOAD
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -22,10 +17,9 @@ internal class AdbTcpClient(
     private val keyStore: AdbKeyStore,
     private val isCancelled: () -> Boolean,
 ) : AdbScriptConnection {
-    private var socket: Socket? = null
+    @Volatile private var socket: Socket? = null
     private var socketIn: InputStream? = null
     private var socketOut: OutputStream? = null
-    private var serverMaxData = MAX_PAYLOAD
     private var localIdCounter = 1
 
     val isConnected: Boolean
@@ -33,7 +27,6 @@ internal class AdbTcpClient(
 
     fun resetSession() {
         localIdCounter = 1
-        serverMaxData = MAX_PAYLOAD
         close()
     }
 
@@ -71,50 +64,51 @@ internal class AdbTcpClient(
         return false
     }
 
-    fun performHandshake(log: (String) -> Unit): Boolean {
-        sendMessage(A_CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
-        val message = readMessage()
-        if (message.command == A_CNXN) {
-            serverMaxData = message.arg1
-            logDeviceInfo(message.data, log)
-            return true
+    fun connectLocalForPatrol(): AdbHandshake {
+        resetSession()
+        connect(ADB_HOST, ADB_CONNECT_TIMEOUT_MS, ADB_READ_TIMEOUT_MS)
+        return AdbProtocol.handshake(requireNotNull(socketIn), requireNotNull(socketOut)) { token ->
+            if (keyStore.loadExisting()) keyStore.signToken(token) else null
         }
+    }
 
-        if (message.command == A_AUTH && message.arg0 == ADB_AUTH_TOKEN) {
+    fun performHandshake(log: (String) -> Unit): Boolean {
+        val result = AdbProtocol.handshake(requireNotNull(socketIn), requireNotNull(socketOut)) { token ->
             log("ADB 需要认证...")
-            sendMessage(A_AUTH, ADB_AUTH_SIGNATURE, 0, keyStore.signToken(requireNotNull(message.data)))
-            var next = readMessage()
-            if (next.command == A_CNXN) {
-                serverMaxData = next.arg1
-                logDeviceInfo(next.data, log)
+            keyStore.loadOrGenerate()
+            keyStore.signToken(token)
+        }
+        when (result) {
+            AdbHandshake.DIRECT -> {
+                log("✓ ADB 已直连，无需密钥认证")
+                return true
+            }
+            AdbHandshake.AUTHENTICATED -> {
                 log("✓ 认证成功（已知密钥）")
                 return true
             }
-
-            if (next.command == A_AUTH) {
-                log("发送公钥，请在设备上确认 USB 调试授权...")
-                sendMessage(A_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, keyStore.adbPublicKeyBytes())
-                val previousTimeout = socket?.soTimeout ?: ADB_READ_TIMEOUT_MS
-                setReadTimeout(ADB_AUTH_ACCEPT_TIMEOUT_MS)
-                try {
-                    next = readMessage()
-                } finally {
-                    setReadTimeout(previousTimeout)
-                }
-                if (next.command == A_CNXN) {
-                    serverMaxData = next.arg1
-                    logDeviceInfo(next.data, log)
-                    log("✓ 认证成功（用户已授权）")
-                    return true
-                }
+            AdbHandshake.UNEXPECTED -> {
+                log("✗ ADB 握手响应异常")
+                return false
             }
-
-            log("✗ 认证失败")
-            log("  请在设备上允许 USB 调试，或检查 ADB 安全设置")
-            return false
+            AdbHandshake.AUTH_REQUIRED -> Unit
         }
 
-        log("✗ 未知响应: 0x${message.command.toString(16)}")
+        // 只有从前台发起的连接才会提交新公钥并等待用户确认。
+        log("发送公钥，请在设备上确认 USB 调试授权...")
+        sendMessage(A_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, keyStore.adbPublicKeyBytes())
+        val previousTimeout = socket?.soTimeout ?: ADB_READ_TIMEOUT_MS
+        setReadTimeout(ADB_AUTH_ACCEPT_TIMEOUT_MS)
+        val reply = try {
+            readMessage()
+        } finally {
+            setReadTimeout(previousTimeout)
+        }
+        if (reply.command == AdbProtocol.A_CNXN) {
+            log("✓ 认证成功（用户已授权）")
+            return true
+        }
+        log("✗ 认证失败，请在设备上允许 USB 调试，或检查 ADB 安全设置")
         return false
     }
 
@@ -167,6 +161,7 @@ internal class AdbTcpClient(
     }
 
     private fun executeStream(serviceName: String, onChunk: (String) -> Unit) {
+        if (isCancelled() || Thread.currentThread().isInterrupted) throw InterruptedException()
         val localId = localIdCounter++
         sendMessage(A_OPEN, localId, 0, (serviceName + "\u0000").toByteArray(Charsets.UTF_8))
         var streamOpen = true
@@ -189,12 +184,17 @@ internal class AdbTcpClient(
 
     private fun connect(host: String, connectTimeoutMs: Int, readTimeoutMs: Int) {
         close()
-        socket = Socket().apply {
-            connect(InetSocketAddress(host, ADB_PORT), connectTimeoutMs)
-            soTimeout = readTimeoutMs
+        val connection = Socket()
+        socket = connection
+        try {
+            connection.connect(InetSocketAddress(host, ADB_PORT), connectTimeoutMs)
+            connection.soTimeout = readTimeoutMs
+            socketIn = connection.getInputStream()
+            socketOut = connection.getOutputStream()
+        } catch (error: IOException) {
+            close()
+            throw error
         }
-        socketIn = socket!!.getInputStream()
-        socketOut = socket!!.getOutputStream()
     }
 
     private fun sendMessage(command: Int, arg0: Int, arg1: Int, data: ByteArray?) {
@@ -203,12 +203,6 @@ internal class AdbTcpClient(
 
     private fun readMessage(): AdbMessage {
         return AdbProtocol.read(requireNotNull(socketIn))
-    }
-
-    private fun logDeviceInfo(data: ByteArray?, log: (String) -> Unit) {
-        if (data == null || data.isEmpty()) return
-        val info = String(data).replace("\u0000", "").trim()
-        if (info.isNotEmpty()) log("设备: $info")
     }
 
     companion object {

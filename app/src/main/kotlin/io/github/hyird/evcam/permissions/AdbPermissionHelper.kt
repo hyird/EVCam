@@ -1,7 +1,11 @@
 package io.github.hyird.evcam.permissions
 
 import android.content.Context
+import android.os.Build
+import android.os.Process
 import android.util.Log
+import io.github.hyird.evcam.platform.log.AppLog
+import io.github.hyird.evcam.service.keepalive.KeepAliveAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -26,6 +30,30 @@ class AdbPermissionHelper(context: Context) {
 
     suspend fun grantAllPermissions(onLog: (String) -> Unit): Boolean =
         execute(onLog, ::doGrantAll)
+
+    internal suspend fun inspectPermissions(): Boolean {
+        val needed = withContext(Dispatchers.IO) { PermissionStatusChecker.missing(context) }
+        if (needed.isEmpty()) return true
+        return execute({}) { patrol(it).check(needed) }
+    }
+
+    internal suspend fun checkAdbRoot(): Boolean = execute({}) { patrol(it).checkRoot() }
+
+    private fun patrol(callback: Callback) =
+        AdbPermissionPatrol(
+            client = adbClient,
+            connect = {
+                if (cancelled) throw InterruptedException()
+                adbClient.connectLocalForPatrol()
+            },
+            packageName = packageName,
+            appUid = Process.myUid(),
+            sdk = Build.VERSION.SDK_INT,
+            missing = { PermissionStatusChecker.missing(context) },
+            grant = { command -> executePermissionCommand(command, callback) },
+            special = specialGrantHandler(callback),
+            log = { AppLog.i("PermissionPatrol", it) },
+        )
 
     suspend fun installApk(apkPath: String, onLog: (String) -> Unit): Boolean =
         execute(onLog) { doInstallApk(apkPath, it) }
@@ -57,7 +85,7 @@ class AdbPermissionHelper(context: Context) {
 
             log(callback, "✓ ADB 连接成功")
             log(callback, "")
-            for (command in buildCommandList()) {
+            for (command in AdbPermissionGrantPlan.build(packageName, Build.VERSION.SDK_INT)) {
                 if (cancelled || !adbClient.isConnected) {
                     log(callback, "已取消")
                     break
@@ -108,7 +136,6 @@ class AdbPermissionHelper(context: Context) {
     private fun connectAdb(callback: Callback): Boolean {
         adbClient.resetSession()
         adbClient.resetConnection { log(callback, it) }
-        keyStore.loadOrGenerate()
         if (!adbClient.connectWithCandidates { log(callback, it) }) return false
         if (adbClient.performHandshake { log(callback, it) }) return true
         log(callback, "\n✗ ADB 连接握手失败")
@@ -134,14 +161,12 @@ class AdbPermissionHelper(context: Context) {
         AdbSpecialPermissionGrantHandler(
             packageName = packageName,
             adbClient = adbClient,
+            serviceClass = KeepAliveAccessibilityService::class.java.name,
             log = { message -> log(callback, message) },
             markSuccess = { message -> markSuccess(callback, message) },
             markFailure = { message -> markFailure(callback, message) },
             isErrorResult = ::isErrorResult,
         )
-
-    private fun buildCommandList(): List<AdbPermissionCommand> =
-        AdbPermissionGrantPlan.build(packageName, android.os.Build.VERSION.SDK_INT)
 
     private fun resetState() {
         cancelled = false

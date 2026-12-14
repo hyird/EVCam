@@ -7,6 +7,7 @@ import android.text.InputType
 import android.widget.Toast
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.domain.settings.SettingsCategory
+import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import io.github.hyird.evcam.service.CameraServiceCommands

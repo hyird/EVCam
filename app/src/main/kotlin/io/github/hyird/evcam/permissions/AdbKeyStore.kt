@@ -20,14 +20,18 @@ internal class AdbKeyStore(context: Context) {
     private val filesDir = context.applicationContext.filesDir
     private var keyPair: KeyPair? = null
 
-    fun loadOrGenerate() {
+    fun loadExisting(): Boolean {
+        if (keyPair != null) return true
         val privateFile = File(filesDir, PRIVATE_KEY_FILE)
         val publicFile = File(filesDir, PUBLIC_KEY_FILE)
-        keyPair = if (privateFile.exists() && publicFile.exists()) {
-            runCatching { loadKeyPair(privateFile, publicFile) }
-                .getOrElse { regenerateKeyPair(privateFile, publicFile) }
-        } else {
-            regenerateKeyPair(privateFile, publicFile)
+        if (!privateFile.isFile || !publicFile.isFile) return false
+        keyPair = loadKeyPair(privateFile, publicFile)
+        return true
+    }
+
+    fun loadOrGenerate() {
+        if (!runCatching { loadExisting() }.getOrDefault(false)) {
+            keyPair = regenerateKeyPair(File(filesDir, PRIVATE_KEY_FILE), File(filesDir, PUBLIC_KEY_FILE))
         }
     }
 

@@ -13,6 +13,8 @@ internal data class AdbMessage(
     var data: ByteArray? = null,
 )
 
+internal enum class AdbHandshake { DIRECT, AUTHENTICATED, AUTH_REQUIRED, UNEXPECTED }
+
 internal object AdbProtocol {
     const val A_CNXN = 0x4e584e43
     const val A_AUTH = 0x48545541
@@ -25,6 +27,25 @@ internal object AdbProtocol {
     const val ADB_AUTH_RSAPUBLICKEY = 3
     const val A_VERSION = 0x01000000
     const val MAX_PAYLOAD = 4096
+
+    /** 先读取 adbd 的答复。直连设备不会发送 AUTH，也不需要创建或读取密钥。 */
+    fun handshake(input: InputStream, output: OutputStream, sign: (ByteArray) -> ByteArray?): AdbHandshake {
+        write(output, A_CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
+        val first = read(input)
+        if (first.command == A_CNXN) return AdbHandshake.DIRECT
+        if (!first.isChallenge()) return AdbHandshake.UNEXPECTED
+        val signature = sign(requireNotNull(first.data)) ?: return AdbHandshake.AUTH_REQUIRED
+        write(output, A_AUTH, ADB_AUTH_SIGNATURE, 0, signature)
+        val reply = read(input)
+        return when {
+            reply.command == A_CNXN -> AdbHandshake.AUTHENTICATED
+            reply.isChallenge() -> AdbHandshake.AUTH_REQUIRED
+            else -> AdbHandshake.UNEXPECTED
+        }
+    }
+
+    private fun AdbMessage.isChallenge() =
+        command == A_AUTH && arg0 == ADB_AUTH_TOKEN && data?.size == 20
 
     fun write(output: OutputStream, command: Int, arg0: Int, arg1: Int, data: ByteArray?) {
         val header = ByteBuffer.allocate(HEADER_LENGTH).order(ByteOrder.LITTLE_ENDIAN)
