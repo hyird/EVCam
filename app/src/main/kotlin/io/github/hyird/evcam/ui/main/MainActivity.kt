@@ -62,7 +62,6 @@ class MainActivity : AppCompatActivity() {
         recordingUi.render(null)
         TimeWatermark.applyStyle(binding.tvDatetime)
         binding.tvDatetime.setHorizontallyScrolling(false)
-        binding.tvDatetime.setShadowLayer(4f, 0f, 1f, android.graphics.Color.BLACK)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
@@ -76,7 +75,6 @@ class MainActivity : AppCompatActivity() {
             if (!hasCameraPermission()) requestCamera.launch(Manifest.permission.CAMERA)
             else service?.toggleRecording() ?: Toast.makeText(this, "相机服务启动中", Toast.LENGTH_SHORT).show()
         }
-        binding.btnLockRecording.setOnClickListener { service?.lockRecording() }
         binding.btnExit.setOnClickListener { startActivity(Intent(this, VideoPlaybackActivity::class.java)) }
         binding.btnClose.setOnClickListener {
             service?.shutdownFromUi() ?: CameraServiceCommands.stop(this)

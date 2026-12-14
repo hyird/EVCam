@@ -89,14 +89,6 @@ class CameraEngine(
         }
     }
 
-    fun lockRecording(onResult: (Boolean) -> Unit) {
-        enqueue {
-            val success = pipeline?.recorder?.lock() == true
-            nextPoll = 0
-            scope.launch { if (worker.isActive) onResult(success) }
-        }
-    }
-
     fun applyFisheyeSettings(configuration: SettingsSnapshot.Fisheye? = null) {
         enqueue(Change.LENSES) { pipeline?.configureLenses(configuration ?: SettingsRepository.fisheyeConfig(app)) }
     }
@@ -252,9 +244,8 @@ class CameraEngine(
             preview = PreviewSnapshot(sizeLabel, descriptions, config.size, LongArray(slots.size) { metrics.previewFrames(it) },
                 metrics.compositeFrames, metrics.compositeFpsMilli)
             if (requested) recorder.poll(config, slots, metrics, now)
-            val previous = lastStatus
-            if (now >= nextReport || metrics.onlineMask != liveMask || previous?.phase != recorder.phase ||
-                previous.locked != recorder.locked || lastNotice != recorder.notice) {
+            if (now >= nextReport || metrics.onlineMask != liveMask || lastStatus?.phase != recorder.phase ||
+                lastNotice != recorder.notice) {
                 liveMask = metrics.onlineMask
                 lastNotice = recorder.notice
                 nextReport = now + 1_000L

@@ -121,20 +121,11 @@ bool protectedVideo(int fd, const char* name) {
     return !absent(fd, (std::string(name) + ".lock").c_str());
 }
 
-Directory videoDirectory(const std::string& path) {
-    const auto slash = path.rfind('/');
-    if (slash == std::string::npos || path.find('\0') != std::string::npos ||
-        !validName(View(path).substr(slash + 1), false)) return {};
-    const auto root = path.substr(0, slash);
-    if (!root.ends_with(kRecordingDirectory)) return {};
-    return openDirectory(root);
-}
-
-bool changeMarker(int fd, const std::string& name, bool locked, bool exclusive = false) {
-    const auto marker = name + ".lock";
+bool changeMarker(int fd, const char* name, bool locked) {
+    const auto marker = std::string(name) + ".lock";
     struct stat existing;
     if (regular(fd, marker.c_str(), existing)) {
-        if (existing.st_size != 0 || exclusive) return false;
+        if (existing.st_size != 0) return false;
         if (locked) return true;
         if (unlinkat(fd, marker.c_str(), 0) != 0) return false;
     } else {
@@ -148,22 +139,6 @@ bool changeMarker(int fd, const std::string& name, bool locked, bool exclusive =
     // Directory fsync is not supported by every emulated/FAT mount.
     TEMP_FAILURE_RETRY(fsync(fd));
     return true;
-}
-
-bool changeVideoLock(const std::string& path, bool locked, bool requireFinal) {
-    auto dir = videoDirectory(path);
-    if (!dir) return false;
-    const int fd = dirfd(dir.get());
-    const auto name = path.substr(path.rfind('/') + 1);
-    const auto staging = name + ".recording";
-    std::lock_guard guard(mutationGuard);
-    struct stat info;
-    if (readable(fd, name.c_str(), info)) {
-        if (!absent(fd, staging.c_str())) return false;
-    } else if (requireFinal || !absent(fd, name.c_str()) || !regular(fd, staging.c_str(), info)) {
-        return false;
-    }
-    return changeMarker(fd, name, locked);
 }
 
 void appendFile(std::vector<PlaybackFile>& files, const std::string& root, int fd,
@@ -219,25 +194,6 @@ std::mutex& stagingMutex() { return stagingGuard; }
 void activateStaging(const std::string& path) { activeStaging.push_back(path); }
 
 void retireStaging(const std::string& path) { std::erase(activeStaging, path); }
-
-bool isVideoLocked(const std::string& path) {
-    auto dir = videoDirectory(path);
-    return dir && protectedVideo(dirfd(dir.get()), path.c_str() + path.rfind('/') + 1);
-}
-
-bool setVideoLocked(const std::string& path, bool locked) {
-    return changeVideoLock(path, locked, false);
-}
-
-bool createVideoLock(const std::string& path) {
-    auto dir = videoDirectory(path);
-    if (!dir) return false;
-    const int fd = dirfd(dir.get());
-    const auto name = path.substr(path.rfind('/') + 1);
-    std::lock_guard guard(mutationGuard);
-    const bool active = std::find(activeStaging.begin(), activeStaging.end(), path) != activeStaging.end();
-    return (active || absent(fd, name.c_str())) && changeMarker(fd, name, true, true);
-}
 
 void visitStaging(const std::vector<std::string>& directories, void (*visit)(const StagedVideo&)) {
     for (const auto& root : directories) {
@@ -327,8 +283,16 @@ bool deletePlaybackVideo(const std::vector<std::string>& directories, const std:
 
 bool lockPlaybackVideo(const std::vector<std::string>& directories, const std::string& path, bool locked) {
     for (const auto& root : directories) {
-        if (root.ends_with(kRecordingDirectory) && childName(root, path))
-            return changeVideoLock(path, locked, true);
+        if (!root.ends_with(kRecordingDirectory)) continue;
+        const auto* name = childName(root, path);
+        if (!name || !validName(name, false)) continue;
+        auto dir = openDirectory(root);
+        if (!dir) return false;
+        const int fd = dirfd(dir.get());
+        std::lock_guard guard(mutationGuard);
+        struct stat info;
+        return readable(fd, name, info) && absent(fd, (std::string(name) + ".recording").c_str()) &&
+               changeMarker(fd, name, locked);
     }
     return false;
 }

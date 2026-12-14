@@ -16,7 +16,6 @@ namespace fs = std::filesystem;
 using evcam::cleanupStorage;
 using evcam::deletePlaybackVideo;
 using evcam::lockPlaybackVideo;
-using evcam::setVideoLocked;
 using evcam::scanPlayback;
 
 namespace {
@@ -91,11 +90,11 @@ void testPlayback(const fs::path& root, const fs::path& recordings) {
     assert(!deletePlaybackVideo(dirs, recordings / "20240430_123000.mp4"));
     assert(fs::exists(recordings / "20240430_123000.jpg"));
     assert(!lockPlaybackVideo({root}, video, true));
-    assert(lockPlaybackVideo(dirs, video, true) && evcam::isVideoLocked(video));
+    assert(lockPlaybackVideo(dirs, video, true) && fs::exists(video.string() + ".lock"));
     assert(!deletePlaybackVideo(dirs, video) && fs::exists(video) && fs::exists(sidecar));
     const std::vector<std::string> one{video};
     assert(scanPlayback(dirs, false, &one).front().locked);
-    assert(lockPlaybackVideo(dirs, video, false) && !evcam::isVideoLocked(video));
+    assert(lockPlaybackVideo(dirs, video, false) && !fs::exists(video.string() + ".lock"));
     assert(!scanPlayback(dirs, false, &one).front().locked);
     assert(deletePlaybackVideo(dirs, video));
     assert(!fs::exists(video) && !fs::exists(sidecar));
@@ -134,7 +133,7 @@ void testCleanup(const fs::path& root, const fs::path& recordings) {
     put(newer, std::string(2 * megabyte, 'v'));
     put(later, std::string(2 * megabyte, 'v'));
     put(locked, std::string(3 * megabyte, 'v'));
-    assert(setVideoLocked(locked, true));
+    assert(lockPlaybackVideo({recordings}, locked, true));
     const auto initial = cleanupStorage(recordings, 0);
     assert(initial.count == 0 && initial.available > 0);
     assert(cleanupStorage(recordings, 1).count == 0);
@@ -149,10 +148,10 @@ void testCleanup(const fs::path& root, const fs::path& recordings) {
     assert(first.count == 1 && first.bytes == 4 * megabyte + 5);
     assert(first.available >= initial.available + megabyte);
     assert(!fs::exists(oldest) && !fs::exists(thumb) && fs::exists(newer) && fs::exists(later));
-    assert(fs::exists(locked) && evcam::isVideoLocked(locked));
+    assert(fs::exists(locked) && fs::exists(locked.string() + ".lock"));
     assert(cleanupStorage(recordings, high, protectedFile).count == 0);
     // Cold start: the latest valid video is protected even without a callback path.
-    assert(setVideoLocked(protectedFile, true));
+    assert(lockPlaybackVideo({recordings}, protectedFile, true));
     const auto available = cleanupStorage(recordings, 0).available;
     assert(cleanupStorage(recordings, available + 3 * megabyte).count == 0);
     const auto rest = cleanupStorage(recordings, available + megabyte);
@@ -238,7 +237,9 @@ void testStaging(const fs::path& scratch) {
         evcam::activateStaging(target);
     }
     assert(!lockPlaybackVideo(dirs, target, true));
-    assert(setVideoLocked(target, true) && fs::exists(target.string() + ".lock"));
+    const auto marker = target.string() + ".lock";
+    assert(!fs::exists(marker));
+    put(marker, "");  // A prior installation protected this unfinished clip.
     evcam::visitStaging(dirs, [](const auto&) { assert(false); });
     {
         std::lock_guard guard(evcam::stagingMutex());
@@ -253,7 +254,7 @@ void testStaging(const fs::path& scratch) {
         assert(!file.publish(file.source));
     });
     assert(fs::file_size(target) == 3 && fs::file_size(stage) == 6);
-    assert(!setVideoLocked(target, false) && evcam::isVideoLocked(target));
+    assert(!lockPlaybackVideo(dirs, target, false) && fs::exists(marker));
     evcam::visitStaging(dirs, [](const auto&) { assert(false); });
     fs::remove(target);
     evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
@@ -265,7 +266,7 @@ void testStaging(const fs::path& scratch) {
     });
     assert(!fs::exists(target) && fs::file_size(stage) == 7);
     evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) { assert(file.publish(file.source)); });
-    assert(fs::file_size(target) == 7 && !fs::exists(stage) && evcam::isVideoLocked(target));
+    assert(fs::file_size(target) == 7 && !fs::exists(stage) && fs::exists(marker));
     assert(!deletePlaybackVideo(dirs, target) && fs::exists(target));
     assert(lockPlaybackVideo(dirs, target, false) && deletePlaybackVideo(dirs, target));
     assert(fs::file_size(unrelated) == 5 && fs::is_symlink(recordings / "20260228_120002.mp4.recording"));

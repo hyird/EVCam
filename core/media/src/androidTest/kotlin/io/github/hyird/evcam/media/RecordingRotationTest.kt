@@ -23,7 +23,7 @@ import java.nio.file.Files
 
 @RunWith(AndroidJUnit4::class)
 class RecordingRotationTest {
-    @Test fun bitrateChangesLiveWhileStorageAndProtectionWaitForTheNextSegment() {
+    @Test fun bitrateChangesLiveWhileStorageWaitsForTheNextSegment() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = Files.createTempDirectory(context.cacheDir.toPath(), "rotate-").toFile()
         fun directory(name: String) = File(root, "$name/EVCam_Video/recordings").apply { check(mkdirs()) }
@@ -63,7 +63,8 @@ class RecordingRotationTest {
                 } while (!done())
             }
             feedUntil { metrics.recording().encodedSamples > 0 }
-            assertTrue(GlesNative.lockRecording(handle))
+            val live = first.listFiles()!!.single { it.name.endsWith(".mp4.recording") }
+            assertFalse(NativePlayback.setLocked(arrayOf(first.path), live.path.removeSuffix(".recording"), true))
             GlesNative.requestBitrate(handle, 2_000_000)
             feedUntil { metrics.recording().bitrate == 2_000_000 }
             assertEquals(0, metrics.recording().segmentIndex)
@@ -76,7 +77,7 @@ class RecordingRotationTest {
             check(GlesNative.stopRecording(handle, 2_000)) { GlesNative.getLastError() }
             for (directory in listOf(first, second)) {
                 val segment = NativePlayback.scan(arrayOf(directory.path), photos = false).single()
-                assertEquals(directory == first, segment.locked)
+                assertFalse(segment.locked)
                 val extractor = MediaExtractor()
                 try {
                     extractor.setDataSource(segment.path)

@@ -83,7 +83,6 @@ Metrics Compositor::snapshot() {
         result.segment = writer_->segmentIndex();
         result.bytes = writer_->bytesWritten();
         result.bitrate = writer_->bitrate();
-        result.locked = writer_->locked();
         result.storageFailed = writer_->storageFailed();
     }
     return result;
@@ -99,10 +98,6 @@ void Compositor::configureNext(SegmentOptions options) {
 
 bool Compositor::usingDirectory(const std::string& directory) const {
     return writer_ && writer_->usingDirectory(directory);
-}
-
-bool Compositor::lockRecording() {
-    return writer_ && writer_->lockCurrent();
 }
 
 bool Compositor::setComposite(ANativeWindow* window) {

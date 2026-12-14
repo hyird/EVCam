@@ -5,7 +5,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** One consumer, even across suspension. Replace slider/settings updates, not lease or lock operations. */
+/** One consumer, even across suspension. Replace slider/settings updates, not leases or storage ejects. */
 internal class CameraMailbox {
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var pending = linkedMapOf<Any, suspend () -> Unit>()

@@ -2,7 +2,6 @@
 
 #include "playback/storage.h"
 
-#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -39,8 +38,7 @@ inline bool install(int dirfd, const char* staging, const char* target) {
     return installed;
 }
 
-// The drain thread owns both descriptors. Only lockCurrent() runs concurrently;
-// it shares the short path transition with recovery, deletion and publication.
+// The drain thread owns both descriptors. Recovery skips registered staging paths.
 class SegmentFile {
 public:
     SegmentFile() = default;
@@ -51,20 +49,10 @@ public:
     int fd() const { return fd_; }
     int indexFd() const { return indexFd_; }
     const std::string& path() const { return path_; }
-    bool locked() const { return locked_.load(); }
 
     bool checkpoint() const {
         return matches(staging_, identity_) && TEMP_FAILURE_RETRY(fdatasync(fd_)) == 0 &&
                TEMP_FAILURE_RETRY(fdatasync(indexFd_)) == 0;
-    }
-
-    bool lockCurrent() {
-        std::scoped_lock guard(stagingMutex());
-        if (path_.empty() || !matches(active_ ? staging_ : path_, identity_)) return false;
-        if (locked_) return true;
-        if (!(active_ ? createVideoLock(path_) : setVideoLocked(path_, true))) return false;
-        locked_ = true;
-        return true;
     }
 
     bool create(const std::string& directory, int64_t wallMs) {
@@ -109,8 +97,6 @@ public:
             staging_ = std::move(staging);
             index_ = std::move(index);
             identity_ = identity;
-            locked_ = false;
-            active_ = true;
             activateStaging(path_);
             return true;
         }
@@ -136,7 +122,6 @@ public:
                 error = errno;
             }
             retireStaging(path_);
-            active_ = false;
             if (installed) {
                 path_ = std::move(target);
                 removeIndex();
@@ -188,15 +173,11 @@ private:
         for (int suffix = suffix_; suffix <= 999; ++suffix) {
             const bool moved = suffix != suffix_;
             target = name(suffix);
-            if (!absent(target) || (moved && (!absent(target + ".recording") ||
-                                              !absent(target + ".recording.idx"))) ||
-                ((moved || !locked_) && !absent(target + ".lock"))) {
+            if (!absent(target) || !absent(target + ".lock") ||
+                (moved && (!absent(target + ".recording") || !absent(target + ".recording.idx")))) {
                 if (errno == EEXIST) continue;
                 return false;
             }
-            // Reserve protection *before* a new filename becomes visible. A
-            // collision may belong to someone else, so leave its marker alone.
-            if (moved && locked_ && !createVideoLock(target)) return false;
             if (install(AT_FDCWD, staging_.c_str(), target.c_str())) return true;
             if (errno != EEXIST) return false;
         }
@@ -217,7 +198,6 @@ private:
             if (!retain && matches(staging_, identity_) && unlink(staging_.c_str()) == 0)
                 removeIndex();
             retireStaging(path_);
-            active_ = false;
             path_.clear();
         }
         close(std::exchange(indexFd_, -1));
@@ -226,8 +206,6 @@ private:
     int fd_ = -1, indexFd_ = -1, suffix_ = 0;
     struct stat identity_{};
     std::string stem_, staging_, index_, path_;
-    std::atomic<bool> locked_{false};
-    bool active_ = false;
 };
 
 }  // namespace evcam::writer

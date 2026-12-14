@@ -2,7 +2,6 @@ package io.github.hyird.evcam.ui.main
 
 import android.view.Surface
 import android.view.SurfaceHolder
-import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.view.isVisible
 import io.github.hyird.evcam.databinding.ActivityMainBinding
 import io.github.hyird.evcam.service.MainPreviewServiceApi
@@ -17,7 +16,6 @@ internal class MainPreviewBinder(
     private val service: () -> MainPreviewServiceApi?,
 ) : SurfaceHolder.Callback {
     private var attachedSurface: Surface? = null
-    private var previewSizeLabel: String? = null
     private var fpsPoller: Job? = null
 
     fun bind() {
@@ -89,16 +87,8 @@ internal class MainPreviewBinder(
     }
 
     private fun updateSizeAndFps(camera: MainPreviewServiceApi, ready: Boolean) {
-        val label = camera.compositePreviewSizeLabel()
-        if (previewSizeLabel != label && label.firstOrNull()?.isDigit() == true) {
-            previewSizeLabel = label
-            val view = binding.textureFront
-            val params = view.layoutParams as ConstraintLayout.LayoutParams
-            params.dimensionRatio = label.replace('×', ':')
-            view.layoutParams = params
-        }
         val fps = if (ready) formatFps(camera.compositePreviewFpsMilli()) else "-- fps"
-        binding.fpsFront.text = "$label\n$fps"
+        binding.fpsFront.text = "${camera.compositePreviewSizeLabel()}\n$fps"
     }
 
     private fun formatFps(fpsMilli: Long): String {

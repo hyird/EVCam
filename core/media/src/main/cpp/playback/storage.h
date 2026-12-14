@@ -12,13 +12,6 @@ std::mutex& stagingMutex();
 void activateStaging(const std::string& path);
 void retireStaging(const std::string& path);
 
-// Path is the final .mp4 even while its .recording file is active.
-bool setVideoLocked(const std::string& path, bool locked);
-bool isVideoLocked(const std::string& path);
-// Exclusive reservation for a locked writer moving to a collision suffix.
-// Caller holds stagingMutex when resolving ownership of a late collision.
-bool createVideoLock(const std::string& path);
-
 struct CleanupResult {
     int64_t count = 0, bytes = 0, available = 0;
 };

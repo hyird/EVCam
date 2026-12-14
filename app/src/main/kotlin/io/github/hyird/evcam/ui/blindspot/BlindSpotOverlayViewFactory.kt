@@ -33,7 +33,6 @@ internal class BlindSpotOverlayViewFactory(
         surfaceTextureListener: TextureView.SurfaceTextureListener,
     ): BlindSpotOverlayViews {
         val texture = TextureView(context).apply {
-            isOpaque = false
             this.surfaceTextureListener = surfaceTextureListener
         }
         val dragHandle = dragHandle(dragHandleTouchListener)
@@ -58,7 +57,7 @@ internal class BlindSpotOverlayViewFactory(
             elevation = overlayStyle.dp(18f).toFloat()
             clipToOutline = true
             setOnTouchListener(rootTouchListener)
-            addView(texture, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(texture, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
             addView(dragHandle, FrameLayout.LayoutParams(overlayStyle.dp(56f), overlayStyle.dp(4f), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 topMargin = overlayStyle.dp(10f)
             })

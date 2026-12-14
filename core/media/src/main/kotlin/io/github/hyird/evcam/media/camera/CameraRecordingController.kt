@@ -37,16 +37,12 @@ internal class CameraRecordingController(
         private set
     var notice = ""
         private set
-    var locked = false
-        private set
     val progress get() = session?.progress
     val profile get() = session?.profile
     val segment get() = session?.segment ?: 0
     val bitrate get() = session?.bitrate ?: 0
     val location get() = session?.current?.location
     val fallingBack get() = route.preferred == StorageLocation.USB && location == StorageLocation.INTERNAL
-
-    fun lock(): Boolean = phase == RecordingPhase.RECORDING && native.lockRecording()
 
     fun settingsChanged() {
         changePending = true
@@ -101,7 +97,6 @@ internal class CameraRecordingController(
         val stats = metrics.recording()
         current.segment = stats.segmentIndex + 1
         current.bitrate = stats.bitrate
-        locked = metrics.locked
         if (current.progress.update(now, stats) == RecordingProgress.Action.RESTART) {
             val saved = finish()
             if (!saved && native.metrics().storageFailed) storageFailure(current.current)
@@ -183,7 +178,6 @@ internal class CameraRecordingController(
     private fun finish(): Boolean {
         if (session == null) return true
         session = null
-        locked = false
         return native.stopRecording().also { if (!it) AppLog.e(TAG, "Recording drain failed: ${native.lastError()}") }
     }
 

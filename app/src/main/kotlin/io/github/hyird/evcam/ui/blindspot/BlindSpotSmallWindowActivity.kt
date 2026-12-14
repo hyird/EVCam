@@ -152,7 +152,6 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
             setBackgroundColor(Color.BLACK)
         }
         textureView = TextureView(this).apply {
-            isOpaque = false
             surfaceTextureListener = this@BlindSpotSmallWindowActivity
         }
         root.addView(

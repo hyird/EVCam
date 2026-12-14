@@ -53,7 +53,7 @@ internal class CameraNotificationHelper(private val service: CameraForegroundSer
 
     private fun build(status: RecordingUiState, hidden: Boolean): Notification {
         val camera = status.camera
-        val summary = status.summary
+        val summary = status.label
         val details = if (camera.notice.isBlank() || camera.text.contains(camera.notice)) camera.text
             else "${camera.notice}\n${camera.text}"
         return NotificationCompat.Builder(service, CHANNEL_ID)

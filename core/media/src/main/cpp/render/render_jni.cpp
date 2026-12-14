@@ -227,18 +227,13 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_usingDirectory(JNIEnv* env, jobj
     return matches;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_lockRecording(JNIEnv*, jobject, jlong handle) {
-    return owner(handle).lockRecording();
-}
-
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_readMetrics(JNIEnv* env, jobject, jlong handle, jlongArray destination) {
     const auto stats = owner(handle).snapshot();
-    constexpr int header = 13;
+    constexpr int header = 12;
     std::array<jlong, header + 2 * kCameraCount> fields{
         stats.composite, stats.fpsMilli, stats.requested, stats.rendered, stats.encoded, stats.dropped, stats.segment,
-        stats.bytes, stats.bitrate, stats.recording, stats.storageFailed, stats.locked, stats.online};
+        stats.bytes, stats.bitrate, stats.recording, stats.storageFailed, stats.online};
     for (int i = 0; i < kCameraCount; ++i) {
         fields[header + 2 * i] = stats.latched[i];
         fields[header + 2 * i + 1] = stats.previews[i];

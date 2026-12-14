@@ -8,21 +8,11 @@ data class RecordingUiState(
     val camera: CameraStatus,
     val wanted: Boolean = false,
     val suspended: Boolean = false,
-    val locking: Boolean = false,
 ) {
-    val canLock: Boolean get() = camera.recording && wanted && !suspended && !camera.locked && !locking
-
     /** The text contains live counters; everything else changes the meaning of the controls. */
     internal fun sameTransition(other: RecordingUiState): Boolean =
-        wanted == other.wanted && suspended == other.suspended && locking == other.locking &&
-            camera.phase == other.camera.phase && camera.locked == other.camera.locked &&
-            camera.notice == other.camera.notice
-
-    internal val summary: String get() = when {
-        camera.recording && camera.locked -> "$label · 已锁定"
-        camera.recording && locking -> "$label · 锁定中"
-        else -> label
-    }
+        wanted == other.wanted && suspended == other.suspended &&
+            camera.phase == other.camera.phase && camera.notice == other.camera.notice
 
     val label: String get() = when {
         suspended -> "录制暂停"

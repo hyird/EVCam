@@ -57,24 +57,18 @@ class StatusDeliveryTest {
         advanceTimeBy(2_000)
         assertEquals(states, seen)
         assertEquals("停止中", stopping.label)
-        assertFalse(stopping.canLock)
         assertFalse(recovering.camera.recording)
-        assertTrue(active.canLock)
+        assertTrue(active.camera.recording)
     }
 
     @Test
-    fun lockSuspensionAndNoticeDoNotWaitForMetricsEvenWithoutPhaseChanges() = runTest {
+    fun suspensionAndNoticeDoNotWaitForMetricsEvenWithoutPhaseChanges() = runTest {
         val delivery = createDelivery()
-        val locking = active.copy(locking = true)
-        val locked = locking.copy(camera = active.camera.copy(locked = true))
-        val settled = locked.copy(locking = false)
-        val warning = settled.copy(camera = settled.camera.copy(notice = "存储空间不足"))
+        val warning = active.copy(camera = active.camera.copy(notice = "存储空间不足"))
         val paused = warning.copy(suspended = true)
-        val states = listOf(locking, locked, settled, warning, paused, warning, settled)
+        val states = listOf(warning, paused, warning, active)
         states.forEach(delivery::offer)
         assertEquals(states, seen)
-        assertFalse(locking.canLock)
-        assertFalse(settled.canLock)
         assertEquals("录制暂停", paused.label)
     }
 

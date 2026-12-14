@@ -46,7 +46,7 @@ class StatusBarFeedTest {
         feed.observe { seen.add(it) }
         val interval = StatusBarContract.METRICS_INTERVAL_MS
         advanceTimeBy(interval)
-        val fresh = StatusBarSnapshot(active.postedNs + interval * 1_000_000L, true, true, "录制中 · 已锁定", "")
+        val fresh = StatusBarSnapshot(active.postedNs + interval * 1_000_000L, true, true, "录制中", "已改用内部存储")
         feed.accept(fresh)
         runCurrent()
         advanceTimeBy(fresh.remainingMs(fresh.postedNs))
@@ -64,7 +64,7 @@ class StatusBarFeedTest {
         val feed = createFeed()
         feed.accept(active)
         feed.observe { seen.add(it) }
-        feed.accept(StatusBarSnapshot(2_000L, true, true, "录制中 · 已锁定", ""))
+        feed.accept(StatusBarSnapshot(2_000L, true, true, "录制中", "已改用内部存储"))
         feed.observe(null)
         advanceTimeBy(active.remainingMs(active.postedNs) + 1_000L)
         assertEquals(listOf(active), seen)

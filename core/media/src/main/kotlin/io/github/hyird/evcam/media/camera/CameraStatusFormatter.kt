@@ -28,7 +28,6 @@ internal fun cameraStatus(slots: List<CameraSlot>, recorder: CameraRecordingCont
             RecordingPhase.RECORDING -> {
                 val seconds = (now - requireNotNull(progress).startedAt).coerceAtLeast(0) / 1_000
                 append(String.format(Locale.US, "录制中 %02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
-                if (recorder.locked) append(" · 已锁定")
             }
             RecordingPhase.RECOVERING -> append("恢复中")
             RecordingPhase.FAILED -> append("录制失败")
@@ -55,5 +54,5 @@ internal fun cameraStatus(slots: List<CameraSlot>, recorder: CameraRecordingCont
             else append(String.format(Locale.US, "%.1f fps", slot.fps))
         }
     }
-    return CameraStatus(text, recorder.phase, recorder.locked, notice)
+    return CameraStatus(text, recorder.phase, notice)
 }

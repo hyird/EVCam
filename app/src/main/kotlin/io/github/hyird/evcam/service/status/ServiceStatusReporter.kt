@@ -49,18 +49,6 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
         if (!closed && next != current.camera) update(current.copy(camera = next))
     }
 
-    fun beginLock(): Boolean {
-        if (closed || !current.canLock) return false
-        update(current.copy(locking = true))
-        return true
-    }
-
-    fun finishLock(success: Boolean) {
-        if (closed || !current.locking) return
-        update(current.copy(locking = false))
-        showToast(if (success) "该段录像已锁定，不会被循环覆盖" else "锁定失败，请检查录制状态和存储设备")
-    }
-
     private fun delivery(intervalMs: Long, emit: (RecordingUiState) -> Unit) = StatusDelivery(
         scope, current, intervalMs, SystemClock::uptimeMillis, emit,
     )

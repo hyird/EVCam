@@ -162,32 +162,30 @@ struct RecordingDirectory {
 
 constexpr int64_t kWallMs = 1742300000000;
 
-void collisionKeepsEmergencyProtection() {
+void collisionSkipsProtectedAndUnfinishedFiles() {
     RecordingDirectory storage;
     SegmentFile file;
-    assert(!file.lockCurrent());
     assert(file.create(storage.directory, kWallMs));
     const auto first = file.path();
     const auto stem = first.substr(0, first.size() - 4);
     assert(write(file.fd(), "V", 1) == 1);
-    assert(file.lockCurrent() && file.lockCurrent() && evcam::isVideoLocked(first));
     createMarker(first, 'A');
+    createMarker(first + ".lock", 'L');
     createMarker(stem + "_001.mp4.lock", 'B');
     createMarker(stem + "_002.mp4.recording", 'C');
     createMarker(stem + "_003.mp4.recording.idx", 'D');
     assert(file.publish());
     const auto published = file.path();
     assert(published == stem + "_004.mp4");
-    assert(file.locked() && evcam::isVideoLocked(published) && evcam::isVideoLocked(first));
+    assert(access((published + ".lock").c_str(), F_OK) != 0);
     // A later segment in the same wall second must skip every orphan marker.
     assert(file.create(storage.directory, kWallMs));
     const auto next = file.path();
-    assert(next == stem + "_005.mp4" && !file.locked() && !evcam::isVideoLocked(next));
+    assert(next == stem + "_005.mp4");
     assert(write(file.fd(), "N", 1) == 1 && file.publish());
-    // A control request can also land between publish and the next create.
-    assert(file.lockCurrent() && evcam::isVideoLocked(next));
-    for (const auto& path : {first, published, next}) assert(evcam::setVideoLocked(path, false));
+    assert(access((next + ".lock").c_str(), F_OK) != 0);
     checkMarkerAndRemove(first, 'A');
+    checkMarkerAndRemove(first + ".lock", 'L');
     checkMarkerAndRemove(stem + "_001.mp4.lock", 'B');
     checkMarkerAndRemove(stem + "_002.mp4.recording", 'C');
     checkMarkerAndRemove(stem + "_003.mp4.recording.idx", 'D');
@@ -195,23 +193,15 @@ void collisionKeepsEmergencyProtection() {
     checkMarkerAndRemove(next, 'N');
 }
 
-void lockAfterCollisionAndOrphanAtPublish() {
+void lateOrphanMarkerCannotBeInherited() {
     RecordingDirectory storage;
     SegmentFile file;
     assert(file.create(storage.directory, kWallMs));
     const auto first = file.path();
-    assert(write(file.fd(), "V", 1) == 1);
-    createMarker(first, 'A');
-    assert(file.lockCurrent());
-    assert(file.publish() && file.path() != first && evcam::isVideoLocked(file.path()));
-    assert(evcam::setVideoLocked(first, false) && evcam::setVideoLocked(file.path(), false));
-    checkMarkerAndRemove(first, 'A');
-    checkMarkerAndRemove(file.path(), 'V');
-
-    assert(file.create(storage.directory, kWallMs));
     assert(write(file.fd(), "N", 1) == 1);
     createMarker(first + ".lock", 'L');
-    assert(file.publish() && file.path() != first && !evcam::isVideoLocked(file.path()));
+    assert(file.publish() && file.path() != first);
+    assert(access((file.path() + ".lock").c_str(), F_OK) != 0);
     checkMarkerAndRemove(first + ".lock", 'L');
     checkMarkerAndRemove(file.path(), 'N');
 }
@@ -294,8 +284,8 @@ int main() {
     durationChangesFromTheOpeningSync();
     budgetsActualRateWithoutExtrapolatingOneKeyframe();
     preservesPriorAndConcurrentRecordings();
-    collisionKeepsEmergencyProtection();
-    lockAfterCollisionAndOrphanAtPublish();
+    collisionSkipsProtectedAndUnfinishedFiles();
+    lateOrphanMarkerCannotBeInherited();
     failedStageRemainsRecoverableButNeverLive();
     indexRecoversOnlyMatchingCompleteAccessUnits();
 }

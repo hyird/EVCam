@@ -6,7 +6,6 @@ import io.github.hyird.evcam.service.status.RecordingUiState
 
 interface RecordingControlApi {
     fun toggleRecording()
-    fun lockRecording()
 }
 
 interface UiVisibilityControlApi {

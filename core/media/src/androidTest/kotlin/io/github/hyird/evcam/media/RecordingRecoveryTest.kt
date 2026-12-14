@@ -55,7 +55,6 @@ class RecordingRecoveryTest {
                 metrics.read(handle)
                 check(SystemClock.elapsedRealtime() < deadline && metrics.active) { GlesNative.getLastError() }
             } while (metrics.recording().encodedSamples < 4)
-            assertTrue(GlesNative.lockRecording(handle))
             val live = directory.listFiles()!!.single { it.name.endsWith(".mp4.recording") }
             val final = File(live.path.removeSuffix(".recording"))
             NativePlayback.recover(roots)
@@ -70,6 +69,8 @@ class RecordingRecoveryTest {
             val samples = timestamps(final)
             assertTrue(samples.size >= 4)
             val complete = final.readBytes()
+            // Simulate a previously protected recording interrupted before publication.
+            assertTrue(NativePlayback.setLocked(roots, final.path, true))
             check(final.renameTo(live))
             val broken = File(directory, "20240201_000001.mp4.recording")
             val corrupt = File(directory, "20240201_000002.mp4.recording")

@@ -11,7 +11,9 @@ object BlindSpotTransform {
         correction: BlindSpotCorrection,
     ) {
         if (texture == null || texture.width <= 0 || texture.height <= 0) return
-        texture.setTransform(matrix(texture, correction))
+        val transform = matrix(texture, correction)
+        texture.isOpaque = transform.isIdentity
+        texture.setTransform(transform)
     }
 
     private fun matrix(

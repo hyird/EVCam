@@ -6,6 +6,7 @@ import android.view.View
 import android.view.animation.LinearInterpolator
 import androidx.core.view.isVisible
 import io.github.hyird.evcam.databinding.ActivityMainBinding
+import io.github.hyird.evcam.domain.camera.RecordingPhase
 import io.github.hyird.evcam.service.status.RecordingUiState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -17,9 +18,22 @@ internal class MainRecordingUiController(
     private val scope: CoroutineScope,
 ) {
     private var indicator: Job? = null
+    private var expanded = false
+    private var details = ""
+    private var warning = ""
 
     init {
         binding.tvRecordingStats.movementMethod = ScrollingMovementMethod.getInstance()
+        binding.fpsFront.setOnClickListener {
+            expanded = !expanded
+            updateStats()
+        }
+    }
+
+    private fun updateStats() {
+        val message = if (expanded) details else warning
+        binding.tvRecordingStats.isVisible = message.isNotEmpty()
+        if (binding.tvRecordingStats.text != message) binding.tvRecordingStats.text = message
     }
 
     fun render(state: RecordingUiState?, unavailable: String = "正在连接相机服务") {
@@ -29,21 +43,18 @@ internal class MainRecordingUiController(
             recording -> "停止录制"
             else -> "取消录制"
         }
-        if (binding.recordAction.text != action) {
-            binding.recordAction.text = action
-            binding.btnStartRecord.contentDescription = action
-        }
+        binding.btnStartRecord.contentDescription = action
         binding.btnStartRecord.isChecked = recording
+        binding.tvRecordingPill.isVisible = recording || state?.wanted == true
         val label = state?.label ?: "未连接"
         if (binding.tvRecordingStateText.text != label) binding.tvRecordingStateText.text = label
-        binding.tvRecordingStats.text = state?.camera?.text ?: unavailable
-        binding.btnLockRecording.isVisible = recording
-        binding.btnLockRecording.isEnabled = state?.canLock == true
-        binding.btnLockRecording.text = when {
-            state?.camera?.locked == true -> "已锁定"
-            state?.locking == true -> "锁定中"
-            else -> "紧急锁定"
+        details = state?.camera?.text ?: unavailable
+        warning = when (state?.camera?.phase) {
+            null -> unavailable
+            RecordingPhase.FAILED, RecordingPhase.RECOVERING -> state.camera.notice.ifEmpty { details }
+            else -> ""
         }
+        updateStats()
         binding.recordingDot.isVisible = recording
         binding.normalRecordingProgress.isVisible = recording
         if (recording && indicator == null) {

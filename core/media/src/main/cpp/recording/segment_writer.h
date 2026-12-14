@@ -35,12 +35,10 @@ public:
     bool storageFailed() const;
     int64_t bytesWritten() const;
     int bitrate() const;
-    bool locked() const;
     // Serial control thread, never EGL.
     void requestBitrate(int bitrate);
     void configureNext(SegmentOptions options);
     bool usingDirectory(const std::string& directory) const;
-    bool lockCurrent();
     // Abort a stalled producer; the drain thread stops the codec to unblock EGL.
     void interrupt();
     // Called after detaching EGL. Drains EOS, finalizes and joins before returning.

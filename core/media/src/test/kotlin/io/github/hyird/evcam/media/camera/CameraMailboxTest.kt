@@ -8,20 +8,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CameraMailboxTest {
-    @Test fun onlyLatestCorrectionSurvivesButLocksAndLeaseChangesStayOrdered() = runTest {
+    @Test fun onlyLatestCorrectionSurvivesButEjectsAndLeaseChangesStayOrdered() = runTest {
         val queue = CameraMailbox()
         val events = mutableListOf<String>()
-        val lock: suspend () -> Unit = { events.add("lock") }
+        val eject: suspend () -> Unit = { events.add("eject") }
         queue.send { events.add("attach") }
         queue.send(0) { events.add("old") }
-        queue.send(action = lock)
+        queue.send(action = eject)
         queue.send { events.add("detach") }
         queue.send { events.add("reattach") }
         queue.send(1) { events.add("right") }
         repeat(200) { value -> queue.send(0) { events.add("left:$value") } }
-        queue.send(action = lock)
+        queue.send(action = eject)
         queue.receive(Long.MAX_VALUE)
-        assertEquals(listOf("attach", "lock", "detach", "reattach", "right", "left:199", "lock"), events)
+        assertEquals(listOf("attach", "eject", "detach", "reattach", "right", "left:199", "eject"), events)
     }
 
     @Test fun teardownCancelsQueuedWorkEvenWhenACommandHasSuspended() = runTest {

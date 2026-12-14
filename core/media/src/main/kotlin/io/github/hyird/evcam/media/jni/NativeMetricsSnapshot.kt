@@ -12,11 +12,10 @@ internal class NativeMetricsSnapshot {
     fun recording() = RecordingMetrics(values[2], values[3], values[4], values[5], values[6].toInt(), values[7], values[8].toInt())
     val active: Boolean get() = values[9] != 0L
     val storageFailed: Boolean get() = values[10] != 0L
-    val locked: Boolean get() = values[11] != 0L
-    val onlineMask: Int get() = values[12].toInt()
+    val onlineMask: Int get() = values[11].toInt()
     fun online(index: Int): Boolean = onlineMask and (1 shl index) != 0
     fun latched(index: Int): Long = values[HEADER + 2 * index]
     fun previewFrames(index: Int): Long = values[HEADER + 2 * index + 1]
 
-    private companion object { const val HEADER = 13 }
+    private companion object { const val HEADER = 12 }
 }

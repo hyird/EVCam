@@ -169,11 +169,6 @@ internal class CameraServiceRuntime(
 
     fun handleTaskRemoved() { keepAlive.handleTaskRemoved() }
     override fun toggleRecording() = execute(CameraCommand.ToggleRecording)
-    override fun lockRecording() {
-        if (closed) return
-        if (status.beginLock()) engine.lockRecording(status::finishLock)
-        else status.showToast("当前没有可锁定的录像")
-    }
     override fun isPreviewPausedByAvoidance(): Boolean = avoidance.isMainPreviewPaused
     override fun setUiStatusListener(listener: ((RecordingUiState) -> Unit)?) = status.observe(listener)
     override fun setUiVisibility(visible: Boolean, hideListener: (() -> Unit)?) = ui.setVisible(visible, hideListener)

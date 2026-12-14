@@ -24,7 +24,7 @@ struct Metrics {
     int64_t composite = 0, fpsMilli = 0;
     int64_t requested = 0, rendered = 0, encoded = 0, dropped = 0, segment = 0;
     int64_t bytes = 0, bitrate = 0;
-    bool recording = false, storageFailed = false, locked = false;
+    bool recording = false, storageFailed = false;
 };
 
 // One control coroutine borrows the synchronous command slot. The EGL owner
@@ -48,7 +48,6 @@ public:
     void requestBitrate(int bitrate);
     void configureNext(SegmentOptions options);
     bool usingDirectory(const std::string& directory) const;
-    bool lockRecording();
     Metrics snapshot();
 
 private:

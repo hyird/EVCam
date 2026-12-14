@@ -467,8 +467,6 @@ bool SegmentWriter::failed() const { return impl_->failed.load(); }
 bool SegmentWriter::storageFailed() const { return impl_->storageFailed.load(); }
 int64_t SegmentWriter::bytesWritten() const { return impl_->bytes.load(); }
 int SegmentWriter::bitrate() const { return impl_->bitrate.load(); }
-bool SegmentWriter::locked() const { return impl_->file.locked(); }
-bool SegmentWriter::lockCurrent() { return impl_->file.lockCurrent(); }
 void SegmentWriter::interrupt() { impl_->interrupted = true; }
 
 void SegmentWriter::requestBitrate(int bitrate) { impl_->requestedBitrate = bitrate; }
