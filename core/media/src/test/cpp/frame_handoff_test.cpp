@@ -67,7 +67,11 @@ void preservesCaptureTimeThroughJitterAndGaps() {
     }
     // A new sensor time base must not introduce a backwards timestamp in the MP4.
     assert(camera.latch(1, arrival + 800'000'000) == arrival + 800'000'000);
-    assert(frames.select(699'999'999).write->ptsNs == 700'001'000);
+    const auto late = frames.select(699'999'999);
+    assert(late.write && late.write->ptsNs > 700'000'000);
+    const auto corrected = timeline.next(late.write->ptsNs / 1000, false);
+    assert(corrected.presentationUs > 700'100);
+    assert(timeline.next(733'333, false).presentationUs == 733'333);
 }
 
 void blockedEncoderNeverOwnsThePreviewLoop() {

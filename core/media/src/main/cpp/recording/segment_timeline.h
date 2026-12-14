@@ -5,6 +5,23 @@
 
 namespace evcam::writer {
 
+// Android's MPEG4Writer advances DTS by at least 100 us and can adjust a
+// duration by another <100 us when coalescing entries in the MP4 time table.
+// Leave room for both. Always use the original timestamp once it catches up.
+inline constexpr int64_t kMuxAdjustmentUs = 100;
+
+class Mp4Clock {
+public:
+    int64_t next(int64_t ptsUs) {
+        lastUs_ = std::max(ptsUs, lastUs_ + kMinStepUs);
+        return lastUs_;
+    }
+
+private:
+    static constexpr int64_t kMinStepUs = 2 * kMuxAdjustmentUs;
+    int64_t lastUs_ = -kMinStepUs;
+};
+
 // The encoder's clock starts at recording start, not at the first output buffer.
 class SegmentTimeline {
 public:
@@ -36,8 +53,8 @@ public:
             // Skip missed buckets after a stall, without drifting by the keyframe delay.
             alignBoundary(wallMs);
             firstUs_ = elapsedUs;
-            lastUs_ = 0;
-            return {Action::Start, wallMs, 0, false};
+            clock_ = {};
+            return {Action::Start, wallMs, clock_.next(0), false};
         }
 
         // Request one frame early. A codec may ignore the request or respond too early.
@@ -45,8 +62,7 @@ public:
         if (request) requestMs_ = wallMs + 500;
         if (firstUs_ < 0) return {Action::Skip, wallMs, 0, request};
 
-        lastUs_ = std::max(lastUs_ + 1, elapsedUs - firstUs_);
-        return {Action::Append, wallMs, lastUs_, request};
+        return {Action::Append, wallMs, clock_.next(elapsedUs - firstUs_), request};
     }
 
 private:
@@ -59,7 +75,8 @@ private:
     const int64_t startWallMs_;
     int64_t durationMs_;
     const int64_t frameMs_;
-    int64_t firstUs_ = -1, lastUs_ = 0, boundaryMs_ = 0, requestMs_ = 0;
+    Mp4Clock clock_;
+    int64_t firstUs_ = -1, boundaryMs_ = 0, requestMs_ = 0;
 };
 
 }  // namespace evcam::writer

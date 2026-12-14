@@ -1,12 +1,14 @@
 #include "staging.h"
 #include "mp4.h"
 #include "recording/recovery_index.h"
+#include "recording/segment_timeline.h"
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
 #include <media/NdkMediaMuxer.h>
 
+#include <algorithm>
 #include <fcntl.h>
 #include <memory>
 #include <new>
@@ -60,6 +62,7 @@ bool videoFormat(AMediaFormat* format) {
 
 struct Remux {
     Muxer muxer;
+    writer::Mp4Clock clock;
     ssize_t track = -1;
 
     bool start(int fd, AMediaFormat* format) {
@@ -72,7 +75,7 @@ struct Remux {
     bool write(const uint8_t* bytes, size_t size, int64_t ptsUs, bool sync) {
         AMediaCodecBufferInfo info{};
         info.size = static_cast<int32_t>(size);
-        info.presentationTimeUs = ptsUs;
+        info.presentationTimeUs = clock.next(ptsUs);
         info.flags = sync ? kSync : 0;
         return AMediaMuxer_writeSampleData(muxer.get(), track, bytes, &info) == AMEDIA_OK;
     }
@@ -84,34 +87,44 @@ struct Remux {
     }
 };
 
+struct Extracted {
+    uint32_t count = 0;
+    bool ordered = true;
+
+    bool matches(uint32_t expected) const { return ordered && count == expected; }
+};
+
 // With no output, read through every sample to distinguish a playable first
 // frame from a complete video. A short read can be salvaged by a second pass.
-uint32_t extract(int source, off_t size, uint32_t expected, int output = -1) {
+Extracted extract(int source, off_t size, uint32_t expected, int output = -1) {
     Extractor reader(AMediaExtractor_new());
     if (!reader || AMediaExtractor_setDataSourceFd(reader.get(), source, 0, size) != AMEDIA_OK ||
         AMediaExtractor_getTrackCount(reader.get()) != 1 ||
-        AMediaExtractor_selectTrack(reader.get(), 0) != AMEDIA_OK) return 0;
+        AMediaExtractor_selectTrack(reader.get(), 0) != AMEDIA_OK) return {};
     Format format(AMediaExtractor_getTrackFormat(reader.get(), 0));
     Remux remux;
-    if (!videoFormat(format.get()) || (output >= 0 && !remux.start(output, format.get()))) return 0;
+    if (!videoFormat(format.get()) || (output >= 0 && !remux.start(output, format.get()))) return {};
     Buffer buffer;
-    uint32_t count = 0;
-    int64_t previous = -1;
-    while (count < expected) {
+    Extracted result;
+    int64_t latestUs = -1;
+    while (result.count < expected) {
         const auto bytes = AMediaExtractor_getSampleSize(reader.get());
         const auto pts = AMediaExtractor_getSampleTime(reader.get());
         const auto flags = AMediaExtractor_getSampleFlags(reader.get());
         const bool sync = flags & kSync;
-        if (bytes <= 0 || !buffer.reserve(bytes) || pts <= previous || (!count && !sync) ||
-            (flags & AMEDIAEXTRACTOR_SAMPLE_FLAG_ENCRYPTED) ||
+        if (pts < 0 || latestUs - pts > writer::kMuxAdjustmentUs || (!result.count && !sync) ||
+            (flags & AMEDIAEXTRACTOR_SAMPLE_FLAG_ENCRYPTED) || bytes <= 0 || !buffer.reserve(bytes) ||
             AMediaExtractor_readSampleData(reader.get(), buffer.bytes.get(), bytes) != bytes) break;
-        if (output >= 0 && !remux.write(buffer.bytes.get(), bytes, pts, sync)) return 0;
-        previous = pts;
-        ++count;
+        // Older muxers can repeat or slightly reverse PTS on intact samples.
+        // Remux the whole readable run instead of discarding everything after it.
+        if (pts <= latestUs) result.ordered = false;
+        latestUs = std::max(latestUs, pts);
+        if (output >= 0 && !remux.write(buffer.bytes.get(), bytes, pts, sync)) return {};
+        ++result.count;
         if (!AMediaExtractor_advance(reader.get())) break;
     }
-    if (output >= 0 && !remux.finish()) return 0;
-    return count;
+    if (output >= 0 && !remux.finish()) return {};
+    return result;
 }
 
 // A process/power loss before stop() generally leaves no moov at all. The
@@ -161,13 +174,13 @@ bool repair(const StagedVideo& file, const mp4::Layout& layout, uint32_t prefix,
     const int output = openat(file.directory, temporary.c_str(),
                               O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (output < 0) return false;
-    const auto count = prefix ? extract(file.source, layout.readable, prefix, output)
+    const auto count = prefix ? extract(file.source, layout.readable, prefix, output).count
                               : replayIndex(file, layout, index, header, output);
     bool published = false;
     struct stat result;
     if (count && (!prefix || count == prefix) && fstat(output, &result) == 0) {
         const auto rebuilt = mp4::inspect(output, result.st_size);
-        if (rebuilt.complete && rebuilt.samples == count && extract(output, result.st_size, count) == count)
+        if (rebuilt.complete && rebuilt.samples == count && extract(output, result.st_size, count).matches(count))
             published = file.publish(output, temporary.c_str());
     }
     if (!published) unlinkOpened(file.directory, temporary.c_str(), output);
@@ -178,7 +191,7 @@ bool repair(const StagedVideo& file, const mp4::Layout& layout, uint32_t prefix,
 void recoverOne(const StagedVideo& file) {
     const auto layout = mp4::inspect(file.source, file.original.st_size);
     if (!layout.payload) return;
-    const auto prefix = layout.samples ? extract(file.source, layout.readable, layout.samples) : 0;
+    const auto prefix = layout.samples ? extract(file.source, layout.readable, layout.samples) : Extracted{};
     const auto sidecar = file.name + ".recording.idx";
     const int index = openat(file.directory, sidecar.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat info;
@@ -186,10 +199,10 @@ void recoverOne(const StagedVideo& file) {
     const bool indexed = index >= 0 && fstat(index, &info) == 0 && S_ISREG(info.st_mode) &&
                          info.st_nlink == 1 && writer::readRecoveryHeader(index, header);
     bool published = false;
-    if (layout.complete && prefix == layout.samples)
+    if (layout.complete && prefix.matches(layout.samples))
         published = file.publish(file.source);
-    else if (prefix || indexed)
-        published = repair(file, layout, prefix, index, header);
+    else if (prefix.count || indexed)
+        published = repair(file, layout, prefix.count, index, header);
     if (published && indexed) unlinkOpened(file.directory, sidecar.c_str(), index);
     if (index >= 0) close(index);
 }

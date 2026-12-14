@@ -25,8 +25,6 @@ void rotatesOnlyAtSyncWithoutDrifting() {
     assert(sample.action == Action::Skip && sample.requestSync);
     sample = timeline.next(230400, true);
     assert(sample.action == Action::Start && sample.wallMs == 55730 && sample.presentationUs == 0);
-    sample = timeline.next(230400, false);
-    assert(sample.presentationUs == 1);
 
     // A keyframe just before the wall-clock boundary stays in the old file.
     sample = timeline.next(4460000, true);
@@ -46,6 +44,26 @@ void rotatesOnlyAtSyncWithoutDrifting() {
     timeline.requireSync();
     assert(timeline.next(247000000, false).action == Action::Skip);
     assert(timeline.next(248000000, true).action == Action::Start);
+}
+
+void presentationSurvivesMuxRoundingWithoutShiftingLaterFrames() {
+    SegmentTimeline timeline(0, 60000, 30);
+    constexpr int64_t start = 123456;
+    assert(timeline.next(start, true).presentationUs == 0);
+    int64_t previous = 0;
+    // Duplicate, one microsecond apart, slightly reversed, then a real capture gap.
+    for (const int64_t delta : {33333, 33333, 33334, 33289, 33410, 75201, 509300}) {
+        const auto sample = timeline.next(start + delta, false);
+        assert(sample.action == Action::Append);
+        // Even after the muxer's duration adjustment, retain a distinct 90 kHz tick.
+        const auto ticks = [](int64_t us) { return (us * 9 + 50) / 100; };
+        assert(ticks(sample.presentationUs) > ticks(previous + 100));
+        if (delta >= 75201) assert(sample.presentationUs == delta);
+        previous = sample.presentationUs;
+    }
+    const auto rotated = timeline.next(60000000, true);
+    assert(rotated.action == Action::Start && rotated.presentationUs == 0);
+    assert(timeline.next(60016240, false).presentationUs == 16240);
 }
 
 void durationChangesFromTheOpeningSync() {
@@ -272,6 +290,7 @@ void indexRecoversOnlyMatchingCompleteAccessUnits() {
 
 int main() {
     rotatesOnlyAtSyncWithoutDrifting();
+    presentationSurvivesMuxRoundingWithoutShiftingLaterFrames();
     durationChangesFromTheOpeningSync();
     budgetsActualRateWithoutExtrapolatingOneKeyframe();
     preservesPriorAndConcurrentRecordings();
