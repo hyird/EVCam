@@ -44,11 +44,20 @@ EVCam 是面向吉利银河车机的四路行车记录仪。前台服务管理�
 
 ## 构建与安装
 
-车机安装和运行 APK 不需要 JDK。构建时可使用 Android Studio 自带的 JBR，或在仓库根目录执行 `mise install`，按 [mise.toml](mise.toml) 安装 Temurin 17、CMake 和 Ninja。Android SDK 需单独配置。
+车机安装和运行 APK 不需要 JDK。命令行开发可在仓库根目录用 [mise.toml](mise.toml) 安装构建依赖。已有 Android SDK 时先设置 `ANDROID_HOME`，否则使用 mise 管理的 SDK。若 `local.properties` 中指定了 `sdk.dir`，请确保它指向同一目录。
 
-项目使用 Gradle Wrapper 9.8.1、Android Gradle Plugin 9.4.1 和 Kotlin 2.5.0，按 [Kotlin 官方兼容表](https://kotlinlang.org/docs/gradle-configure-project.html)选择工具版本。安装 Android SDK Platform 37.2、Build Tools 37.0.0、NDK `30.0.16248370` 和 CMake `4.1.2`，设置 `ANDROID_HOME` 或在本机 `local.properties` 中指定 `sdk.dir`。应用以 API 37.2 编译，目标 API 36。Android 模块共用的最低版本、编译工具和库版本见 [版本目录](gradle/libs.versions.toml)。
+```sh
+mise trust
+mise install
+mise run deps
+mise exec -- ./gradlew :app:assembleRelease
+```
 
-配置好 SDK 后，执行 `mise run debug` 或 `mise run release` 构建 APK，不会创建 GitHub Release。Linux 主机安装 C++20 编译器后，可用 `mise run test-native` 运行原生测试，无需 Android 设备。也可直接使用 Gradle Wrapper：
+`mise install` 安装 Temurin 17、Android SDK 命令行工具、CMake 和 Ninja。`mise run deps` 按 Gradle 版本目录安装平台、Build Tools、NDK 和 Android 版 CMake，并安装 Platform Tools。首次安装请按提示阅读并确认 SDK 许可。
+
+项目使用 Gradle Wrapper 9.8.1、Android Gradle Plugin 9.4.1 和 Kotlin 2.5.0，按 [Kotlin 官方兼容表](https://kotlinlang.org/docs/gradle-configure-project.html)选择工具版本。手动配置时需安装 Android SDK Platform 37.2、Build Tools 37.0.0、NDK `30.0.16248370` 和 CMake `4.1.2`。应用以 API 37.2 编译，目标 API 36。Android 模块共用的最低版本、编译工具和库版本见 [版本目录](gradle/libs.versions.toml)。
+
+已配置 JDK 和 SDK 时可直接使用 Gradle Wrapper：
 
 ```sh
 ./gradlew :app:assembleDebug

@@ -1,22 +1,18 @@
 [tools]
 java = "temurin-17.0.21.1+2"
-cmake = "4.1.2"
+android-sdk = "24.0"
+cmake = "{{ read_toml(path='gradle/libs.versions.toml')['versions']['cmake'] }}"
 ninja = "1.13.2"
 
-[tasks.debug]
-description = "构建 Debug APK"
-run = "./gradlew :app:assembleDebug"
-run_windows = '.\gradlew.bat :app:assembleDebug'
+[env]
+# 优先复用已有 SDK，否则使用 mise 安装的 SDK。
+ANDROID_HOME = { value = "{{ get_env(name='ANDROID_HOME', default=tools['android-sdk'].path) }}", tools = true }
+ANDROID_SDK_ROOT = { value = "{{ env.ANDROID_HOME }}", tools = true }
+_.path = { path = "{{ env.ANDROID_HOME }}/platform-tools", tools = true }
 
-[tasks.release]
-description = "构建 Release APK，不发布"
-run = "./gradlew :app:assembleRelease"
-run_windows = '.\gradlew.bat :app:assembleRelease'
-
-[tasks.test-native]
-description = "编译并运行主机 C++ 测试"
-run = [
-  "cmake -S core/media/src/main/cpp -B build/native-tests -G Ninja",
-  "cmake --build build/native-tests",
-  "ctest --test-dir build/native-tests --output-on-failure --no-tests=error",
-]
+[tasks.deps]
+description = "按 Gradle 版本目录安装 Android SDK 组件"
+run = '''
+{% set v = read_toml(path="gradle/libs.versions.toml")["versions"] -%}
+android sdk install platform-tools platforms/android-{{ v.androidCompileSdk }}.{{ v.androidCompileSdkMinor }} build-tools/{{ v.androidBuildTools }} ndk/{{ v.ndk }} cmake/{{ v.cmake }}
+'''
