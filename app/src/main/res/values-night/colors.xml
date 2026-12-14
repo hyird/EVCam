@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="status_bar_text">@color/white</color>
+    <color name="status_bar_summary">@color/white</color>
+    <color name="status_bar_divider">#33FFFFFF</color>
+    <color name="status_bar_button">#FF303942</color>
+    <color name="status_bar_button_pressed">#FF47535F</color>
+
     <!-- 夜间模式配色 -->
     <color name="menu_background">#FF20272E</color>
     <color name="button_background">#FF060809</color>

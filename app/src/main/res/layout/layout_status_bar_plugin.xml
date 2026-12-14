@@ -3,6 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/status_bar_plugin_bg"
+    android:forceDarkAllowed="false"
     android:orientation="vertical">
 
     <RelativeLayout
@@ -17,7 +18,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="行车记录仪"
-            android:textColor="#E5000000"
+            android:textColor="@color/status_bar_text"
             android:fontFamily="sans-serif-medium"
             android:textSize="@dimen/status_bar_title_text"
             android:textStyle="bold"
@@ -29,7 +30,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="未录制"
-            android:textColor="#66000000"
+            android:textColor="@color/status_bar_summary"
             android:textSize="@dimen/status_bar_body_text"
             android:layout_alignStart="@id/tv_status_bar_recording_label"
             android:layout_alignParentBottom="true" />
@@ -47,10 +48,11 @@
     </RelativeLayout>
 
     <View
+        android:id="@+id/status_bar_divider"
         android:layout_width="match_parent"
         android:layout_height="1dp"
         android:layout_marginTop="@dimen/status_bar_divider_gap"
-        android:background="#1A000000" />
+        android:background="@color/status_bar_divider" />
 
     <Button
         android:id="@+id/btn_status_bar_open"
@@ -58,13 +60,14 @@
         android:layout_height="@dimen/status_bar_btn_h"
         android:layout_marginTop="@dimen/status_bar_divider_gap"
         android:background="@drawable/status_bar_button_bg"
+        android:backgroundTint="@null"
         android:gravity="center"
         android:includeFontPadding="false"
         android:stateListAnimator="@null"
         android:textAlignment="center"
         android:text="打开主界面"
         android:textAllCaps="false"
-        android:textColor="#E5000000"
+        android:textColor="@color/status_bar_text"
         android:fontFamily="sans-serif-medium"
         android:textSize="@dimen/status_bar_body_text"
         android:textStyle="bold" />

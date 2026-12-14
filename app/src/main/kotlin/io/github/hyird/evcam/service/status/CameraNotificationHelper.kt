@@ -61,7 +61,8 @@ internal class CameraNotificationHelper(private val service: CameraForegroundSer
             .setContentTitle("EVCam · $summary")
             .setContentText(camera.notice.ifBlank { camera.text })
             .setStyle(NotificationCompat.BigTextStyle().bigText(details))
-            .setContentIntent(openApp)
+            // Flyme 展开状态栏卡片时还会发送通知的 contentIntent。只允许显式按钮打开预览。
+            .addAction(R.drawable.ic_stat_name, "打开主界面", openApp)
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .setOngoing(true)

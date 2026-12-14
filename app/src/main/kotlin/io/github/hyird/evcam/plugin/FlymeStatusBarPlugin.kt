@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.IBinder
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
@@ -31,6 +32,7 @@ class FlymeStatusBarPlugin : Service(), StatusBarPlugin, View.OnClickListener, V
     private val feed = StatusBarFeed(Dispatchers.Main, SystemClock::elapsedRealtimeNanos)
     private var dialog: LayoutStatusBarPluginBinding? = null
     private var cachedView: WeakReference<View>? = null
+    private var cardNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED
     private var destroyed = false
 
     override fun onCreate(sysuiContext: Context, pluginContext: Context) {
@@ -67,7 +69,9 @@ class FlymeStatusBarPlugin : Service(), StatusBarPlugin, View.OnClickListener, V
 
     override fun getDialogView(): View {
         releaseView()
-        val root = LayoutInflater.from(resourceContext()).inflate(R.layout.layout_status_bar_plugin, null, false)
+        val context = resourceContext()
+        val root = LayoutInflater.from(context).inflate(R.layout.layout_status_bar_plugin, null, false)
+        cardNightMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         if (!destroyed) {
             cachedView = WeakReference(root)
             root.addOnAttachStateChangeListener(this)
@@ -118,8 +122,23 @@ class FlymeStatusBarPlugin : Service(), StatusBarPlugin, View.OnClickListener, V
         feed.accept(StatusBarContract.read(sbn) ?: return)
     }
 
+    // SystemUI 可能跨日夜模式复用已经加载的卡片，旧 TextView 不会重新解析颜色资源。
+    private fun updateCardColors(binding: LayoutStatusBarPluginBinding) {
+        val mode = hostContext().resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (mode == cardNightMode || mode == Configuration.UI_MODE_NIGHT_UNDEFINED) return
+        val colors = binding.root.context.createConfigurationContext(Configuration().apply { uiMode = mode })
+        val text = colors.getColor(R.color.status_bar_text)
+        binding.tvStatusBarRecordingLabel.setTextColor(text)
+        binding.tvStatusBarRecordingState.setTextColor(colors.getColor(R.color.status_bar_summary))
+        binding.statusBarDivider.setBackgroundColor(colors.getColor(R.color.status_bar_divider))
+        binding.btnStatusBarOpen.setTextColor(text)
+        binding.btnStatusBarOpen.background = colors.getDrawable(R.drawable.status_bar_button_bg)
+        cardNightMode = mode
+    }
+
     private fun render(state: StatusBarSnapshot?) {
         val binding = dialog ?: return
+        updateCardColors(binding)
         val recording = state?.recording == true
         val action = when {
             state?.wanted != true -> "开始录制"
