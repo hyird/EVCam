@@ -11,9 +11,6 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 
 internal object PermissionStatusChecker {
-    fun statusText(granted: Boolean, description: String): String =
-        "$description\n${if (granted) "已授权 ✓" else "未授权 ✗"}"
-
     fun hasCameraPermission(context: Context): Boolean =
         hasPermission(context, Manifest.permission.CAMERA)
 

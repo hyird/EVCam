@@ -2,20 +2,19 @@ package io.github.hyird.evcam.ui.settings
 
 import android.Manifest
 import android.content.Context
-import android.graphics.drawable.ColorDrawable
 import android.os.Build
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.permissions.AdbPermissionHelper
 import io.github.hyird.evcam.permissions.SystemWhitelistHelper
@@ -35,8 +34,6 @@ object PermissionSettingsDialog {
         onClose: (() -> Unit)? = null
     ): View {
         val views = PermissionDialogViews(context)
-        val refreshers = mutableListOf<() -> Unit>()
-        val refreshAll = { refreshers.forEach { it() } }
         val root = views.rootScroll()
         val content = views.contentColumn()
         root.addView(content)
@@ -45,41 +42,42 @@ object PermissionSettingsDialog {
             content.addView(views.title("权限设置"))
         }
         content.addView(views.description("请确保以下权限已授予，以保证应用正常运行"))
-        content.addView(adbCard(context, views, refreshAll))
+        content.addView(adbCard(context, views))
         content.addView(views.sectionTitle("基础权限"))
-        content.addView(views.permissionRow("相机权限", { PermissionStatusChecker.statusText(PermissionStatusChecker.hasCameraPermission(context), "用于录制视频和预览") }, refreshers) {
+        content.addView(views.permissionRow("相机权限", "用于录制视频和预览", { PermissionStatusChecker.hasCameraPermission(context) }) {
             PermissionSettingsNavigator.requestRuntimePermissions(context, arrayOf(Manifest.permission.CAMERA))
         })
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            content.addView(views.permissionRow("通知权限", { PermissionStatusChecker.statusText(PermissionStatusChecker.hasNotificationPermission(context), "用于显示前台录制服务通知") }, refreshers) {
+            content.addView(views.permissionRow("通知权限", "用于显示前台录制服务通知", { PermissionStatusChecker.hasNotificationPermission(context) }) {
                 PermissionSettingsNavigator.requestRuntimePermissions(context, arrayOf(Manifest.permission.POST_NOTIFICATIONS))
             })
         }
-        content.addView(views.permissionRow("媒体文件权限", { PermissionStatusChecker.statusText(PermissionStatusChecker.hasMediaPermissions(context), "用于读取录像和图片回放列表") }, refreshers) {
+        content.addView(views.permissionRow("媒体文件权限", "用于读取录像和图片回放列表", { PermissionStatusChecker.hasMediaPermissions(context) }) {
             PermissionSettingsNavigator.requestRuntimePermissions(context, PermissionStatusChecker.mediaPermissions())
         })
 
         content.addView(views.sectionTitle("高级权限"))
-        content.addView(views.permissionRow("所有文件访问权限", { PermissionStatusChecker.statusText(PermissionStatusChecker.hasAllFilesAccess(), "用于访问U盘和公共目录") }, refreshers) {
+        content.addView(views.permissionRow("所有文件访问权限", "用于访问U盘和公共目录", PermissionStatusChecker::hasAllFilesAccess) {
             PermissionSettingsNavigator.openManageAllFiles(context)
         })
-        content.addView(views.permissionRow("悬浮窗权限", { PermissionStatusChecker.statusText(PermissionStatusChecker.canDrawOverlays(context), "用于悬浮窗和后台唤醒") }, refreshers) {
+        content.addView(views.permissionRow("悬浮窗权限", "用于悬浮窗和后台唤醒", { PermissionStatusChecker.canDrawOverlays(context) }) {
             PermissionSettingsNavigator.openOverlaySettings(context)
         })
-        content.addView(views.permissionRow("无障碍服务", { PermissionStatusChecker.statusText(PermissionStatusChecker.isAccessibilityEnabled(context), "识别前台窗口，用于全景和泊车避让") }, refreshers, "去启用") {
+        content.addView(views.permissionRow("无障碍服务", "识别前台窗口，用于全景和泊车避让", { PermissionStatusChecker.isAccessibilityEnabled(context) }, "去启用") {
             PermissionSettingsNavigator.openAccessibilitySettings(context)
         })
-        content.addView(views.permissionRow("使用情况访问权限", { PermissionStatusChecker.statusText(PermissionStatusChecker.hasUsageStatsPermission(context), "全景/泊车避让需要检测前台应用") }, refreshers) {
+        content.addView(views.permissionRow("使用情况访问权限", "全景/泊车避让需要检测前台应用", { PermissionStatusChecker.hasUsageStatsPermission(context) }) {
             PermissionSettingsNavigator.openUsageStatsSettings(context)
         })
-        content.addView(views.permissionRow("电池优化", { PermissionStatusChecker.statusText(PermissionStatusChecker.isIgnoringBatteryOptimizations(context), "关闭可防止应用被系统休眠") }, refreshers, "去设置") {
+        content.addView(views.permissionRow("电池优化", "关闭可防止应用被系统休眠", { PermissionStatusChecker.isIgnoringBatteryOptimizations(context) }, "去设置") {
             PermissionSettingsNavigator.requestIgnoreBatteryOptimizations(context)
         })
 
+        views.refreshPermissions()
         content.addView(views.sectionTitle("系统级保活"))
         content.addView(systemWhitelistCard(context, views))
         if (showCloseButton) {
-            val closeButton = views.button("关闭", views.color(R.color.button_background)).apply {
+            val closeButton = views.button("关闭").apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = views.dp(8)
                 }
@@ -90,9 +88,9 @@ object PermissionSettingsDialog {
         return root
     }
 
-    private fun adbCard(context: Context, views: PermissionDialogViews, refreshAll: () -> Unit): View {
+    private fun adbCard(context: Context, views: PermissionDialogViews): View {
         val log = views.logView()
-        val button = views.button("一键获取权限", 0xFF4CAF50.toInt())
+        val button = views.button("一键获取权限")
         val card = views.verticalCard()
         card.addView(views.cardTitle("ADB 一键获取权限"))
         card.addView(views.cardSubtitle("通过本机 ADB (localhost:5555) 自动授予所有权限"))
@@ -101,7 +99,7 @@ object PermissionSettingsDialog {
         button.setOnClickListener {
             runAction(button, log, "正在执行...") {
                 val success = AdbPermissionHelper(context).grantAllPermissions(log::append)
-                refreshAll()
+                views.refreshPermissions()
                 Toast.makeText(context, if (success) "权限获取完成" else "部分权限获取失败", Toast.LENGTH_SHORT).show()
             }
         }
@@ -111,16 +109,16 @@ object PermissionSettingsDialog {
     private fun systemWhitelistCard(context: Context, views: PermissionDialogViews): View {
         val whitelistLog = views.logView()
         val restoreLog = views.logView()
-        val setupButton = views.button("一键配置", 0xFF2196F3.toInt())
-        val restoreButton = views.button("恢复系统白名单", 0xFFFF9800.toInt()).apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.topMargin = views.dp(8)
-        }
+        val setupButton = views.button("一键配置")
+        val restoreButton = views.button("恢复系统白名单")
         val card = views.verticalCard()
         card.addView(views.cardTitle("银河E5（E245）系统白名单"))
         card.addView(views.cardSubtitle("将 EVCam 添加到车机系统启动列表和后台白名单，防止深度睡眠后被杀"))
         card.addView(setupButton)
         card.addView(whitelistLog.container)
-        card.addView(restoreButton)
+        card.addView(restoreButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = views.dp(8)
+        })
         card.addView(restoreLog.container)
 
         setupButton.setOnClickListener {
@@ -129,7 +127,7 @@ object PermissionSettingsDialog {
             }
         }
         restoreButton.setOnClickListener {
-            AlertDialog.Builder(context)
+            MaterialAlertDialogBuilder(context, R.style.Theme_Cam_MaterialAlertDialog)
                 .setTitle("恢复确认")
                 .setMessage("此操作将从备份恢复车机系统白名单配置，恢复后需要重启车机。确认恢复？")
                 .setPositiveButton("确认恢复") { _, _ -> runWhitelist(context, restoreButton, restoreLog, restore = true) }
@@ -175,13 +173,13 @@ object PermissionSettingsDialog {
     }
 
     private fun showWhitelistRiskDialog(context: Context, views: PermissionDialogViews, onConfirmed: () -> Unit) {
-        val box = LinearLayout(context).apply {
+        val builder = MaterialAlertDialogBuilder(context, R.style.Theme_Cam_MaterialAlertDialog)
+        val box = LinearLayout(builder.context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(views.dp(20), views.dp(16), views.dp(20), views.dp(16))
-            background = views.cardBackground()
+            setPadding(views.dp(24), views.dp(12), views.dp(24), 0)
         }
-        box.addView(views.title("风险提醒"))
-        box.addView(TextView(context).apply {
+        box.addView(TextView(builder.context).apply {
+            setTextAppearance(R.style.MaterialAlertDialog_Cam_Body)
             text = "此操作将修改车机系统分区配置文件，请仔细确认：\n\n" +
                 "1. 仅适用于银河E5（E245）车机\n" +
                 "2. 需要设备已打开USB调试\n" +
@@ -189,51 +187,23 @@ object PermissionSettingsDialog {
                 "4. 修改前会自动备份原文件\n" +
                 "5. 修改完成后需要重启车机才能生效\n" +
                 "6. 如果设备不是 E245，脚本会自动检测并中止"
-            setTextColor(views.color(R.color.text_primary))
-            textSize = 14f
+            setTextColor(views.color(R.color.dialog_guide_content))
         })
-        val check = CheckBox(context).apply {
+        val check = CheckBox(builder.context).apply {
             text = "我已知晓风险，确认继续"
-            textSize = 20f
-            includeFontPadding = false
+            textSize = 18f
             minHeight = views.dp(48)
-            buttonDrawable = ContextCompat.getDrawable(context, R.drawable.settings_checkbox_selector)
-            setPadding(views.dp(2), views.dp(10), views.dp(18), views.dp(10))
-            setTextColor(views.color(R.color.settings_title_primary))
+            setTextColor(views.color(R.color.dialog_guide_title))
         }
         box.addView(check)
-        val buttons = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(0, views.dp(8), 0, 0)
-        }
-        val cancel = views.button("取消", views.color(R.color.button_background)).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = views.dp(8)
-            }
-        }
-        val confirm = views.button("确认执行", 0xFF2196F3.toInt()).apply {
-            isEnabled = false
-            alpha = 0.45f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        buttons.addView(cancel)
-        buttons.addView(confirm)
-        box.addView(buttons)
-
-        val dialog = AlertDialog.Builder(context)
-            .setView(box)
+        val dialog = builder
+            .setTitle("风险提醒")
+            .setView(ScrollView(builder.context).apply { addView(box) })
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认执行") { _, _ -> if (check.isChecked) onConfirmed() }
             .show()
-        dialog.window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-        cancel.setOnClickListener { dialog.dismiss() }
-        check.setOnCheckedChangeListener { _, checked ->
-            confirm.isEnabled = checked
-            confirm.alpha = if (checked) 1f else 0.45f
-        }
-        confirm.setOnClickListener {
-            if (!check.isChecked) return@setOnClickListener
-            dialog.dismiss()
-            onConfirmed()
-        }
+        val confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        confirm.isEnabled = false
+        check.setOnCheckedChangeListener { _, checked -> confirm.isEnabled = checked }
     }
 }

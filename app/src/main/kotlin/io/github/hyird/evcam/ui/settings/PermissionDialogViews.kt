@@ -1,6 +1,7 @@
 package io.github.hyird.evcam.ui.settings
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -25,7 +26,17 @@ internal data class PermissionLogViews(val container: ScrollView, val text: Text
 }
 
 internal class PermissionDialogViews(private val context: Context) {
-    fun rootScroll(): ScrollView = ScrollView(context).apply {
+    private val refreshers = mutableListOf<() -> Unit>()
+
+    fun refreshPermissions() = refreshers.forEach { it() }
+
+    fun rootScroll(): ScrollView = object : ScrollView(context) {
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            // Covers both runtime permission prompts and the system settings screens.
+            if (hasWindowFocus) refreshPermissions()
+        }
+    }.apply {
         setBackgroundColor(color(R.color.page_background))
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
@@ -37,16 +48,11 @@ internal class PermissionDialogViews(private val context: Context) {
 
     fun permissionRow(
         title: String,
-        subtitleProvider: () -> String,
-        refreshers: MutableList<() -> Unit>,
+        description: String,
+        isGranted: () -> Boolean,
         buttonText: String = "去授权",
         onClick: () -> Unit,
-    ): View = cardRow(title, subtitleProvider(), buttonText, onClick).also { row ->
-        val statusView = (((row as? LinearLayout)?.getChildAt(0) as? LinearLayout)?.getChildAt(1) as? TextView)
-        refreshers.add { statusView?.text = subtitleProvider() }
-    }
-
-    fun cardRow(title: String, subtitle: String, buttonText: String?, onClick: (() -> Unit)?): View {
+    ): View {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -60,10 +66,18 @@ internal class PermissionDialogViews(private val context: Context) {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val action = button(buttonText).apply { setOnClickListener { onClick() } }
         texts.addView(cardTitle(title))
-        texts.addView(cardSubtitle(subtitle))
+        texts.addView(cardSubtitle(description).apply { setPadding(0, dp(3), dp(12), 0) })
         row.addView(texts)
-        if (buttonText != null && onClick != null) row.addView(button(buttonText, color(R.color.button_background)).apply { setOnClickListener { onClick() } })
+        row.addView(action)
+        refreshers.add {
+            val granted = isGranted()
+            action.text = if (granted) "已授权" else buttonText
+            action.isEnabled = !granted
+            action.setTextColor(color(if (granted) R.color.settings_title_secondary else R.color.settings_button_text))
+            action.backgroundTintList = if (granted) ColorStateList.valueOf(color(R.color.settings_card_stroke)) else null
+        }
         return row
     }
 
@@ -76,12 +90,12 @@ internal class PermissionDialogViews(private val context: Context) {
         }
     }
 
-    fun button(textValue: String, colorValue: Int): Button = Button(context).apply {
+    fun button(textValue: String): Button = Button(context).apply {
         text = textValue
         textSize = 16f
         minHeight = dp(72)
         setTextColor(color(R.color.settings_button_text))
-        background = cardBackground()
+        background = ContextCompat.getDrawable(context, R.drawable.settings_action_bg)
         setPadding(dp(18), dp(12), dp(18), dp(12))
     }
 
