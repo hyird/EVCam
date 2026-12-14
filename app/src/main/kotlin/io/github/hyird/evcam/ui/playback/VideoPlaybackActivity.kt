@@ -12,6 +12,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.databinding.ActivityVideoPlaybackBinding
 import io.github.hyird.evcam.media.playback.PlaybackCacheEvents
@@ -198,7 +199,7 @@ class VideoPlaybackActivity : AppCompatActivity() {
             return
         }
         playerController.pausePlayback()
-        deleteDialog = AlertDialog.Builder(this)
+        deleteDialog = MaterialAlertDialogBuilder(this)
             .setTitle("删除视频")
             .setMessage("确定删除当前视频？删除后无法恢复。")
             .setNegativeButton("取消", null)

@@ -1,6 +1,5 @@
 package io.github.hyird.evcam.ui.settings
 
-import android.app.AlertDialog
 import android.hardware.display.DisplayManager
 import android.text.InputType
 import android.util.Size
@@ -8,7 +7,6 @@ import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -118,6 +116,7 @@ internal class BlindSpotSecondaryDisplaySettingsSection(
             val labels = displays.mapTo(mutableListOf()) { it.label }
             if (selectedIndex < 0) labels.add("请选择副屏")
             val dropdown = cards.dropdownField(
+                title = "副屏",
                 labels = labels,
                 selectedIndex = if (selectedIndex < 0) labels.lastIndex else selectedIndex,
                 onSelected = { position ->
@@ -150,6 +149,7 @@ internal class BlindSpotSecondaryDisplaySettingsSection(
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val dropdown = cards.dropdownField(
+            title = "旋转角度",
             labels = labels,
             selectedIndex = selected,
             onSelected = { position ->
@@ -191,23 +191,18 @@ internal class BlindSpotSecondaryDisplaySettingsSection(
             })
         })
         valueLabel.setOnClickListener {
-            val input = EditText(activity).apply {
-                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
-                setText((seekBar.progress + min).toString())
-                selectAll()
+            activity.showInputDialog(
+                title = label,
+                value = (seekBar.progress + min).toString(),
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED,
+            ) { text ->
+                val v = text.toIntOrNull() ?: return@showInputDialog "请输入整数"
+                val clamped = v.coerceIn(min, clampedMax)
+                seekBar.progress = clamped - min
+                valueLabel.text = "$label  $clamped"
+                onChanged(clamped)
+                null
             }
-            AlertDialog.Builder(activity)
-                .setTitle(label)
-                .setView(input)
-                .setPositiveButton("确定") { _, _ ->
-                    val v = input.text.toString().toIntOrNull() ?: return@setPositiveButton
-                    val clamped = v.coerceIn(min, clampedMax)
-                    seekBar.progress = clamped - min
-                    valueLabel.text = "$label  $clamped"
-                    onChanged(clamped)
-                }
-                .setNegativeButton("取消", null)
-                .show()
         }
         row.addView(valueLabel, LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(10)

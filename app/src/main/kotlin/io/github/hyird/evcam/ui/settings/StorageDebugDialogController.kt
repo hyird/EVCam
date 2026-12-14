@@ -4,11 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.text.InputType
-import android.widget.EditText
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.core.content.ContextCompat
-import io.github.hyird.evcam.R
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
@@ -23,7 +20,6 @@ import java.io.File
 
 internal class StorageDebugDialogController(
     private val activity: SettingsActivity,
-    private val cards: SettingsCardFactory,
 ) {
     private var pathCheck: Job? = null
 
@@ -51,7 +47,7 @@ internal class StorageDebugDialogController(
         pathCheck?.cancel()
         val info = withContext(Dispatchers.IO) { detectionInfo(activity.applicationContext) }
         if (activity.isFinishing) return
-        AlertDialog.Builder(activity)
+        MaterialAlertDialogBuilder(activity)
             .setTitle("存储设备检测信息")
             .setMessage(info)
             .setPositiveButton("确定", null)
@@ -65,36 +61,28 @@ internal class StorageDebugDialogController(
     }
 
     private fun showManualUsbPathDialog(onPathChanged: () -> Unit) {
-        val input = EditText(activity).apply {
-            hint = "例如: /storage/ABCD-1234"
-            setSingleLine(true)
-            setText(StorageLocationSettings.customUsbPath(activity).orEmpty())
-            inputType = InputType.TYPE_CLASS_TEXT
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-            setHintTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-            setPadding(cards.dp(16), cards.dp(8), cards.dp(16), cards.dp(8))
-        }
-        AlertDialog.Builder(activity)
-            .setTitle("手动设置U盘路径")
-            .setMessage("自动检测失败时可手动输入U盘挂载路径。\n\n常见格式：/storage/XXXX-XXXX\n留空表示使用自动检测。")
-            .setView(input)
-            .setPositiveButton("保存") { _, _ ->
-                val path = input.text?.toString()?.trim().orEmpty()
-                StorageLocationSettings.setCustomUsbPath(activity, path)
-                StoragePathHelper.clearCache()
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STORAGE)
-                onPathChanged()
-                if (path.isBlank()) {
-                    Toast.makeText(activity, "已清除自定义路径", Toast.LENGTH_SHORT).show()
-                } else {
-                    pathCheck = activity.homeScope.launch {
-                        val warning = withContext(Dispatchers.IO) { pathStatus(File(path)) }
-                        Toast.makeText(activity, warning, Toast.LENGTH_LONG).show()
-                    }
+        activity.showInputDialog(
+            title = "手动设置U盘路径",
+            value = StorageLocationSettings.customUsbPath(activity).orEmpty(),
+            inputType = InputType.TYPE_CLASS_TEXT,
+            message = "自动检测失败时可手动输入U盘挂载路径。\n\n常见格式：/storage/XXXX-XXXX\n留空表示使用自动检测。",
+            hint = "例如 /storage/ABCD-1234",
+            confirmText = "保存",
+        ) { path ->
+            StorageLocationSettings.setCustomUsbPath(activity, path)
+            StoragePathHelper.clearCache()
+            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STORAGE)
+            onPathChanged()
+            if (path.isBlank()) {
+                Toast.makeText(activity, "已清除自定义路径", Toast.LENGTH_SHORT).show()
+            } else {
+                pathCheck = activity.homeScope.launch {
+                    val warning = withContext(Dispatchers.IO) { pathStatus(File(path)) }
+                    Toast.makeText(activity, warning, Toast.LENGTH_LONG).show()
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+            null
+        }
     }
 
     private fun pathStatus(dir: File): String = when {

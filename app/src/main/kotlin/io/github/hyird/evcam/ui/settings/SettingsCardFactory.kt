@@ -1,7 +1,7 @@
 package io.github.hyird.evcam.ui.settings
 
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -10,12 +10,11 @@ import android.widget.CheckedTextView
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupWindow
-import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
-import androidx.core.widget.TextViewCompat
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
 
 class SettingsCardFactory(private val activity: SettingsActivity) {
@@ -41,21 +40,26 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         } else {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        addView(TextView(activity).apply {
-            text = title
-            textSize = 26f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            includeFontPadding = false
-            setTextColor(ContextCompat.getColor(activity, R.color.settings_title_primary))
-        })
-        addView(TextView(activity).apply {
-            text = subtitle
-            textSize = 22f
-            includeFontPadding = false
-            setLineSpacing(dp(3).toFloat(), 1.0f)
+        addView(cardTitle(title))
+        addView(cardSubtitle(subtitle).apply {
             setPadding(0, dp(8), dp(subtitleEndPaddingDp), 0)
-            setTextColor(ContextCompat.getColor(activity, R.color.settings_title_secondary))
         })
+    }
+
+    fun cardTitle(title: String) = TextView(activity).apply {
+        text = title
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.getDimension(R.dimen.settings_title_size))
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        includeFontPadding = false
+        setTextColor(ContextCompat.getColor(activity, R.color.settings_title_primary))
+    }
+
+    fun cardSubtitle(subtitle: String) = TextView(activity).apply {
+        text = subtitle
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.getDimension(R.dimen.settings_body_size))
+        includeFontPadding = false
+        setLineSpacing(dp(3).toFloat(), 1f)
+        setTextColor(ContextCompat.getColor(activity, R.color.settings_title_secondary))
     }
 
     fun cardRow(bottomMarginDp: Int = 16, onClick: (() -> Unit)? = null): LinearLayout = LinearLayout(activity).apply {
@@ -87,35 +91,35 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         val row = cardRow(onClick = onClick)
         row.addView(cardTexts(title, subtitle, 0))
         if (buttonText != null && onClick != null) {
-            row.addView(actionButton(buttonText, onClick, minWidthDp = 176, minHeightDp = 88))
+            row.addView(actionButton(buttonText, onClick))
         }
         return row
     }
 
     fun actionButton(
         text: String,
-        onClick: () -> Unit,
-        minWidthDp: Int = 170,
-        minHeightDp: Int = 92,
+        onClick: (() -> Unit)? = null,
+        minWidthDp: Int = 176,
+        minHeightDp: Int? = null,
     ): TextView = TextView(activity).apply {
         this.text = text
-        textSize = 19f
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.getDimension(R.dimen.settings_action_size))
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         gravity = Gravity.CENTER
         includeFontPadding = false
         minWidth = dp(minWidthDp)
-        minHeight = dp(minHeightDp)
+        minHeight = minHeightDp?.let(::dp) ?: resources.getDimensionPixelSize(R.dimen.settings_action_height)
         setPadding(dp(24), dp(14), dp(24), dp(14))
-        setTextColor(ContextCompat.getColor(activity, R.color.settings_button_text))
+        setTextColor(activity.getColorStateList(R.color.settings_action_text))
         background = ContextCompat.getDrawable(activity, R.drawable.settings_action_bg)
         isClickable = true
         isFocusable = true
-        setOnClickListener { onClick() }
+        if (onClick != null) setOnClickListener { onClick() }
     }
 
     fun backButton(onClick: () -> Unit): TextView = TextView(activity).apply {
         text = "←"
-        textSize = 26f
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.getDimension(R.dimen.settings_title_size))
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         includeFontPadding = false
@@ -196,7 +200,7 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         addView(backButton(onBackClick))
         addView(TextView(activity).apply {
             text = title
-            textSize = 26f
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.getDimension(R.dimen.settings_title_size))
             typeface = Typeface.DEFAULT_BOLD
             includeFontPadding = false
             setPadding(dp(20), 0, 0, 0)
@@ -204,38 +208,14 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
     }
 
-    fun styleFieldText(view: TextView, dropdown: Boolean) = view.apply {
-        textSize = 17f
-        gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        includeFontPadding = false
-        setTextColor(ContextCompat.getColor(activity, R.color.settings_title_primary))
-        setBackgroundResource(R.drawable.settings_field_bg)
-        setPadding(dp(16), dp(12), dp(16), dp(12))
-        if (dropdown) elevation = 0f
-    }
-
-    fun styleSpinnerText(view: TextView, dropdown: Boolean) = view.apply {
-        textSize = 18f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        includeFontPadding = false
-        gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        setTextColor(ContextCompat.getColor(activity, R.color.settings_title_primary))
-        if (dropdown) {
-            setBackgroundResource(R.drawable.settings_spinner_dropdown_item_bg)
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-        } else {
-            setBackgroundResource(R.drawable.settings_spinner_bg)
-            setPadding(dp(18), dp(16), dp(54), dp(16))
-        }
-    }
-
     fun dropdownField(
+        title: String,
         labels: List<String>,
         selectedIndex: Int,
         onSelected: (Int) -> Unit,
         canSelect: ((Int) -> Boolean)? = null,
         widthDp: Int? = null,
-    ): View = DropdownFieldView(labels, selectedIndex, onSelected, canSelect).apply {
+    ): View = DropdownFieldView(title, labels, selectedIndex, onSelected, canSelect).apply {
         layoutParams = if (widthDp == null) {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         } else {
@@ -244,6 +224,7 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
     }
 
     private inner class DropdownFieldView(
+        private val title: String,
         private val labels: List<String>,
         selectedIndex: Int,
         private val onSelected: (Int) -> Unit,
@@ -280,112 +261,29 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
             }
             addView(chevronView, LayoutParams(dp(18), dp(18)).apply { marginStart = dp(10) })
 
-            updateSelection(currentIndex, notify = false)
-            setOnClickListener { showPopup() }
+            labelView.text = labels.getOrNull(currentIndex)
+            setOnClickListener { showChoices() }
         }
 
-        private fun updateSelection(index: Int, notify: Boolean = true) {
+        private fun showChoices() {
             if (labels.isEmpty()) return
-            currentIndex = index.coerceIn(0, labels.lastIndex)
-            labelView.text = labels[currentIndex]
-            if (notify) onSelected(currentIndex)
-        }
-
-        private fun showPopup() {
-            if (labels.isEmpty()) return
-            val popup = PopupWindow(width, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                isFocusable = true
-                isOutsideTouchable = true
-                setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-                elevation = 0f
-                animationStyle = 0
-            }
-            val content = buildPopupContent(popup::dismiss)
-            popup.contentView = content
-            content.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(popup.getMaxAvailableHeight(this), View.MeasureSpec.AT_MOST)
-            )
-            popup.height = content.measuredHeight
-            popup.showAsDropDown(this)
-        }
-
-        private fun buildPopupContent(dismissPopup: () -> Unit): View {
-            val root = FrameLayout(activity).apply {
-                setPadding(0, dp(8), 0, dp(8))
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-            }
-            val card = LinearLayout(activity).apply {
-                orientation = VERTICAL
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                background = ContextCompat.getDrawable(activity, R.drawable.settings_dropdown_popup_bg)
-            }
-            val scroll = ScrollView(activity).apply {
-                isFillViewport = true
-                overScrollMode = OVER_SCROLL_NEVER
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-            }
-            val container = LinearLayout(activity).apply { orientation = VERTICAL }
-
-            labels.forEachIndexed { index, text ->
-                val selected = index == currentIndex
-                val row = LinearLayout(activity).apply {
-                    orientation = HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(60)
-                    isClickable = true
-                    isFocusable = true
-                    setPadding(dp(18), dp(12), dp(18), dp(12))
-                    background = ContextCompat.getDrawable(
-                        activity,
-                        if (selected) R.drawable.settings_dropdown_row_selected_bg else R.drawable.settings_dropdown_row_bg
-                    )
-                }
-
-                val textView = TextView(activity).apply {
-                    this.text = text
-                    textSize = 21f
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    includeFontPadding = false
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                    setTextColor(ContextCompat.getColor(activity, R.color.settings_title_primary))
-                }
-                row.addView(textView, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-                val selectedDot = View(activity).apply {
-                    background = ContextCompat.getDrawable(activity, R.drawable.settings_dropdown_selected_dot_bg)
-                    alpha = if (selected) 1f else 0f
-                }
-                row.addView(selectedDot, LayoutParams(dp(8), dp(8)).apply { marginStart = dp(12) })
-
-                row.setOnClickListener {
-                    if (index == currentIndex) {
-                        dismissPopup()
-                        return@setOnClickListener
+            MaterialAlertDialogBuilder(activity)
+                .setTitle(title)
+                .setSingleChoiceItems(labels.toTypedArray(), currentIndex) { dialog, index ->
+                    if (index != currentIndex) {
+                        if (canSelect?.invoke(index) == false) {
+                            // The list has already moved its check mark before calling us.
+                            (dialog as AlertDialog).listView.setItemChecked(currentIndex, true)
+                            return@setSingleChoiceItems
+                        }
+                        currentIndex = index
+                        labelView.text = labels[index]
+                        onSelected(index)
                     }
-                    val accepted = canSelect?.invoke(index) ?: true
-                    if (!accepted) return@setOnClickListener
-                    updateSelection(index)
-                    dismissPopup()
+                    dialog.dismiss()
                 }
-
-                container.addView(row, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                if (index != labels.lastIndex) {
-                    container.addView(View(activity).apply {
-                        setBackgroundColor(ContextCompat.getColor(activity, R.color.settings_card_stroke))
-                        alpha = 0.35f
-                    }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                        marginStart = dp(18)
-                        marginEnd = dp(18)
-                    })
-                }
-            }
-
-            scroll.addView(container, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            card.addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            root.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            return root
+                .setNegativeButton("取消", null)
+                .show()
         }
     }
 

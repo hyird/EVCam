@@ -1,6 +1,5 @@
 package io.github.hyird.evcam.ui.settings
 
-import android.app.AlertDialog
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -169,24 +168,15 @@ class SignalSettingsSection(
             override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
         })
         label.setOnClickListener {
-            val input = EditText(activity).apply {
-                inputType = InputType.TYPE_CLASS_NUMBER
-                setText((slider.progress + minDelay).toString())
-                selectAll()
+            activity.showInputDialog("关闭延迟（秒）", (slider.progress + minDelay).toString()) { text ->
+                val v = text.toIntOrNull() ?: return@showInputDialog "请输入整数"
+                val clamped = v.coerceIn(minDelay, maxDelay)
+                slider.progress = clamped - minDelay
+                label.text = "关闭延迟：${clamped} 秒"
+                BlindSpotSettings.setHideDelaySeconds(activity, clamped)
+                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
+                null
             }
-            AlertDialog.Builder(activity)
-                .setTitle("关闭延迟（秒）")
-                .setView(input)
-                .setPositiveButton("确定") { _, _ ->
-                    val v = input.text.toString().toIntOrNull() ?: return@setPositiveButton
-                    val clamped = v.coerceIn(minDelay, maxDelay)
-                    slider.progress = clamped - minDelay
-                    label.text = "关闭延迟：${clamped} 秒"
-                    BlindSpotSettings.setHideDelaySeconds(activity, clamped)
-                    CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
-                }
-                .setNegativeButton("取消", null)
-                .show()
         }
         container.addView(slider, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,

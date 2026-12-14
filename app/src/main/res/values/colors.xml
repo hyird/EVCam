@@ -32,7 +32,6 @@
     <color name="settings_accent">#FF6C8FB8</color>
     <color name="settings_button_ripple">#186C8FB8</color>
     <color name="settings_spinner_chevron">#FF6F7C8D</color>
-    <color name="settings_dropdown_popup_background">#FFFDFEFF</color>
     <color name="settings_switch_on">#FF1F6FFF</color>
     <color name="settings_switch_off">#FFB8C1D1</color>
     <color name="settings_switch_thumb">#FFF9FAFB</color>
@@ -69,15 +68,4 @@
     <color name="preview_grid_divider">@color/page_background</color>
     <color name="preview_placeholder_text">#FF666666</color>
     <color name="preview_controls_background">@color/page_background</color>
-
-    <!-- 使用提示对话框配色 - 日间模式 -->
-    <color name="dialog_guide_background">#FFFFFF</color>
-    <color name="dialog_guide_title">#1A1A1A</color>
-    <color name="dialog_guide_content">#333333</color>
-    <color name="dialog_guide_accent">#1976D2</color>
-    <color name="dialog_guide_secondary">#666666</color>
-    <color name="dialog_guide_divider">#E0E0E0</color>
-    <color name="dialog_guide_button_bg">#1976D2</color>
-    <color name="dialog_guide_button_text">#FFFFFF</color>
-    <color name="dialog_guide_button_ripple">#30000000</color>
 </resources>

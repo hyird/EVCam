@@ -1,12 +1,10 @@
 package io.github.hyird.evcam.ui.settings
 
-import android.app.AlertDialog
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -66,6 +64,7 @@ internal class BlindSpotCorrectionSettingsSection(
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val dropdown = cards.dropdownField(
+            title = "窗口类型",
             labels = labels,
             selectedIndex = selected,
             canSelect = { position ->
@@ -221,25 +220,20 @@ internal class BlindSpotCorrectionSettingsSection(
             })
         })
         valueText.setOnClickListener {
-            val input = EditText(activity).apply {
-                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
-                setText(currentValue)
-                selectAll()
+            activity.showInputDialog(
+                title = label,
+                value = currentValue,
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED,
+            ) { text ->
+                val v = text.toFloatOrNull()?.takeIf { it.isFinite() } ?: return@showInputDialog "请输入有效数字"
+                val clamped = v.coerceIn(min, rangeMax)
+                currentValue = formatParam(clamped)
+                val formatted = currentValue.toFloat()
+                seekBar.progress = (((formatted - min) / (rangeMax - min)) * 1000).toInt().coerceIn(0, 1000)
+                valueText.text = "$label $currentValue"
+                onChanged(formatted)
+                null
             }
-            AlertDialog.Builder(activity)
-                .setTitle(label)
-                .setView(input)
-                .setPositiveButton("确定") { _, _ ->
-                    val v = input.text.toString().toFloatOrNull() ?: return@setPositiveButton
-                    val clamped = v.coerceIn(min, rangeMax)
-                    currentValue = formatParam(clamped)
-                    val formatted = currentValue.toFloat()
-                    seekBar.progress = (((formatted - min) / (rangeMax - min)) * 1000).toInt().coerceIn(0, 1000)
-                    valueText.text = "$label $currentValue"
-                    onChanged(formatted)
-                }
-                .setNegativeButton("取消", null)
-                .show()
         }
         row.addView(valueText, LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             rightMargin = dp(14)

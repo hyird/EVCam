@@ -84,6 +84,7 @@ class GeneralSettingsSection(
         customMappingPanel.visibility = if (models[currentIndex].id == VehicleModelSettings.MODEL_CUSTOM) View.VISIBLE else View.GONE
 
         val dropdown = cards.dropdownField(
+            title = "车型配置",
             labels = models.map { it.label },
             selectedIndex = currentIndex,
             onSelected = { position ->

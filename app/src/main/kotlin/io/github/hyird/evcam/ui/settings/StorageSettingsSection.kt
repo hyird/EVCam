@@ -1,14 +1,11 @@
 package io.github.hyird.evcam.ui.settings
 
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.domain.settings.SettingsCategory
@@ -25,7 +22,7 @@ class StorageSettingsSection(
     private val activity: SettingsActivity,
     private val cards: SettingsCardFactory,
 ) {
-    private val debugDialogs = StorageDebugDialogController(activity, cards)
+    private val debugDialogs = StorageDebugDialogController(activity)
 
     fun create(): View {
         val row = cards.cardContainer()
@@ -112,27 +109,16 @@ class StorageSettingsSection(
     private fun editReserve(onSave: (Int) -> Unit) {
         val previous = StorageCleanupSettings.reservedSpaceGb(activity)
         val max = StorageCleanupSettings.MAX_RESERVED_SPACE_GB
-        val input = EditText(activity).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
-            setText(previous.toString())
-            selectAll()
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("预留空间（GB）")
-            .setMessage("请输入 0 至 $max。增大预留空间可能清理更多旧录像。设为 0 可关闭自动清理。")
-            .setView(input)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存", null)
-            .show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val value = input.text.toString().toIntOrNull()
-            if (value == null || value !in 0..max) {
-                input.error = "请输入 0 至 $max 的整数"
-                return@setOnClickListener
-            }
+        activity.showInputDialog(
+            title = "预留空间（GB）",
+            value = previous.toString(),
+            message = "请输入 0 至 $max。增大预留空间可能清理更多旧录像。设为 0 可关闭自动清理。",
+            confirmText = "保存",
+        ) { text ->
+            val value = text.toIntOrNull()
+            if (value == null || value !in 0..max) return@showInputDialog "请输入 0 至 $max 的整数"
             if (value != previous) onSave(value)
-            dialog.dismiss()
+            null
         }
     }
 
@@ -155,6 +141,7 @@ class StorageSettingsSection(
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val dropdown = cards.dropdownField(
+            title = "首选存储位置",
             labels = labels,
             selectedIndex = StoragePathHelper.preferredLocation(activity).ordinal,
             canSelect = { position ->

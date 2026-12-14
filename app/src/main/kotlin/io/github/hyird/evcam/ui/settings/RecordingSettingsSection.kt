@@ -96,6 +96,7 @@ class RecordingSettingsSection(
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val dropdown = cards.dropdownField(
+            title = label,
             labels = labels,
             selectedIndex = selectedIndex,
             onSelected = onSelected,

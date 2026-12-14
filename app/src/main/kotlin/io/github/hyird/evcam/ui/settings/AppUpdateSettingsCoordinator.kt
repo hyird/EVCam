@@ -4,7 +4,6 @@ import android.content.Intent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -15,6 +14,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.permissions.AdbPermissionHelper
 import io.github.hyird.evcam.update.AppRelease
@@ -59,7 +59,7 @@ internal class AppUpdateSettingsCoordinator(
                 if (release.notes.isNotBlank()) append("\n更新说明：\n${release.notes}")
                 append("\n\n是否下载更新？")
             }
-            dialog = MaterialAlertDialogBuilder(activity, R.style.Theme_Cam_MaterialAlertDialog)
+            dialog = MaterialAlertDialogBuilder(activity)
                 .setTitle("发现新版本")
                 .setMessage(message)
                 .setPositiveButton("下载更新") { _, _ -> downloadUpdate(release) }
@@ -69,22 +69,23 @@ internal class AppUpdateSettingsCoordinator(
     }
 
     private fun downloadUpdate(release: AppRelease) {
-        val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+        val builder = MaterialAlertDialogBuilder(activity)
+        val progressBar = LinearProgressIndicator(builder.context).apply {
             max = 100
             progress = 0
         }
-        val content = LinearLayout(activity).apply {
+        val content = LinearLayout(builder.context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(4))
-            addView(TextView(activity).apply {
+            addView(TextView(builder.context).apply {
+                setTextAppearance(R.style.MaterialAlertDialog_Cam_Body)
                 text = "正在下载 EVCam v${release.version.name}..."
-                setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
             })
             addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(16)
             })
         }
-        dialog = MaterialAlertDialogBuilder(activity, R.style.Theme_Cam_MaterialAlertDialog)
+        dialog = builder
             .setTitle("下载更新")
             .setView(content)
             .setCancelable(false)
@@ -98,7 +99,7 @@ internal class AppUpdateSettingsCoordinator(
     }
 
     private fun showInstallDialog(apk: File, version: ReleaseVersion) {
-        dialog = MaterialAlertDialogBuilder(activity, R.style.Theme_Cam_MaterialAlertDialog)
+        dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("下载完成")
             .setMessage("EVCam v${version.name} 已下载完成。\n\n文件位置：${apk.absolutePath}\n\n请选择安装方式：")
             .setPositiveButton("ADB 安装") { _, _ ->
@@ -113,15 +114,16 @@ internal class AppUpdateSettingsCoordinator(
 
     private fun installByAdb(apkFile: File) {
         if (activity.isFinishing) return
-        val scrollView = ScrollView(activity)
-        val logView = TextView(activity).apply {
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            textSize = 12f
+        val builder = MaterialAlertDialogBuilder(activity)
+        val scrollView = ScrollView(builder.context)
+        val logView = TextView(builder.context).apply {
+            setPadding(dp(24), dp(12), dp(24), dp(12))
+            textSize = 16f
             typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+            setTextColor(ContextCompat.getColor(activity, R.color.settings_title_primary))
         }
         scrollView.addView(logView)
-        val installDialog = MaterialAlertDialogBuilder(activity, R.style.Theme_Cam_MaterialAlertDialog)
+        val installDialog = builder
             .setTitle("ADB 安装更新")
             .setView(scrollView)
             .setCancelable(false)

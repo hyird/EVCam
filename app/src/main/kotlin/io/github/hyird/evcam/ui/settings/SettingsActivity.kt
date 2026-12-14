@@ -81,7 +81,7 @@ class SettingsActivity : AppCompatActivity() {
         AppLog.i("SettingsActivity", "show permission page")
         root.removeAllViews()
         root.addView(
-            createPage("权限设置", { showHomePage() }, PermissionSettingsDialog.createPageView(this, showTitle = false)),
+            createPage("权限设置", { showHomePage() }, PermissionSettingsSection(this, cards).create()),
             cards.fullScreenParams()
         )
     }
@@ -105,30 +105,27 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         column.addView(cards.header(title, onBackClick))
-        column.addView(contentView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(32))
+            addView(contentView)
+        }
+        column.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
             topMargin = dp(8)
         })
         return page
     }
 
     private fun createHomeContent(): View {
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToPadding = false
-            setPadding(0, 0, 0, dp(32))
-        }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, 0)
-        }
-        scroll.addView(content)
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         homeScope.launch {
             // The first read of the shared settings store may wait for disk.
             val modelId = withContext(Dispatchers.IO) { VehicleModelSettings.getModelId(applicationContext) }
             bindHomeContent(content, modelId)
         }
-        return scroll
+        return content
     }
 
     private fun bindHomeContent(content: LinearLayout, modelId: String) {

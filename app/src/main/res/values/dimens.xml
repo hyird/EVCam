@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <dimen name="settings_title_size">26sp</dimen>
+    <dimen name="settings_body_size">22sp</dimen>
+    <dimen name="settings_action_size">19sp</dimen>
+    <dimen name="settings_action_height">88dp</dimen>
+    <dimen name="settings_card_radius">12dp</dimen>
+    <dimen name="settings_action_radius">14dp</dimen>
+
     <dimen name="status_bar_plugin_width">450dp</dimen>
     <dimen name="status_bar_btn_h">56dp</dimen>
     <dimen name="status_bar_divider_gap">20dp</dimen>
