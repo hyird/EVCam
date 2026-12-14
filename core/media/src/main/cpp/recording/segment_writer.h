@@ -13,7 +13,7 @@ struct RecordingConfig {
     int width, height, bitrate, rateHint;
     int64_t segmentDurationMs, startWallMs, reservedBytes;
     std::string codecName;
-    bool hevc;
+    bool hevc, dual;
 };
 
 struct SegmentOptions {
@@ -21,14 +21,16 @@ struct SegmentOptions {
     int64_t segmentDurationMs, reservedBytes;
 };
 
-// One encoder per recording. The drain thread owns muxing and rotates on sync samples.
+// One MP4 track per recording, with one or two hardware input surfaces.
 class SegmentWriter {
 public:
     using Finalized = std::function<void(const std::string&)>;
     static std::unique_ptr<SegmentWriter> start(const RecordingConfig& config, Finalized finalized,
                                                 bool& storageFailed);
     ~SegmentWriter();
-    ANativeWindow* window() const;
+    ANativeWindow* window(int lane) const;
+    // Encoder thread only. A negative lane means both groups are still in use.
+    int submitInput(int64_t ptsNs);
     int64_t dequeuedSamples() const;
     int64_t writtenSamples() const;
     int segmentIndex() const;

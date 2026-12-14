@@ -120,7 +120,7 @@ internal class CameraRecordingController(
     private suspend fun start(config: RecordingConfig, fps: Int, now: Long) {
         val target = if (encoders.isEmpty()) coroutineScope {
             val profiles = async(Dispatchers.IO) {
-                EncodingProfiles(config.size.width, config.size.height, fps).discover()
+                EncodingProfiles(config.size.width, config.size.height, fps, config.codec).discover()
             }
             val target = destination(now)
             encoders = profiles.await()
@@ -128,7 +128,7 @@ internal class CameraRecordingController(
         } else destination(now)
         val profile = encoders.firstOrNull()
         if (profile == null) {
-            retry("没有同时支持 ${config.size} 和最低目标码率的编码器", RETRY_MS)
+            retry("所选编码格式没有支持 ${config.size} 和最低目标码率的编码器", RETRY_MS)
             return
         }
         if (!native.startRecording(target.directory, profile, config.segmentDurationMs, System.currentTimeMillis(), reserve, segments)) {
@@ -137,7 +137,7 @@ internal class CameraRecordingController(
             if (storageFailed) storageFailure(target) else encoderFailure("编码器启动失败")
             return
         }
-        AppLog.i(TAG, "Started ${profile.codecName} ${profile.width}×${profile.height} hint=${profile.rateHint} target=${target.location}")
+        AppLog.i(TAG, "Started ${profile.codecName} dual=${profile.dual} ${profile.width}×${profile.height} hint=${profile.rateHint} target=${target.location}")
         changePending = false
         session = Session(profile, target)
         phase = RecordingPhase.STARTING
@@ -155,8 +155,9 @@ internal class CameraRecordingController(
     }
 
     private fun encoderFailure(reason: String) {
-        encoders.removeFirst()
-        if (encoders.isNotEmpty()) retry("$reason，正在切换同分辨率编码器", 0)
+        val failed = encoders.removeFirst()
+        if (failed.dual) retry("$reason，正在回退单编码器", 0)
+        else if (encoders.isNotEmpty()) retry("$reason，正在切换同分辨率编码器", 0)
         else retry("$reason，暂无可用的同分辨率编码器", RETRY_MS)
     }
 

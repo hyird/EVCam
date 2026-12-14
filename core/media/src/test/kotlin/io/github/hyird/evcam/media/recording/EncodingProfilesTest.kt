@@ -1,10 +1,46 @@
 package io.github.hyird.evcam.media.recording
 
+import io.github.hyird.evcam.domain.settings.RecordingCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EncodingProfilesTest {
+    @Test fun manualFormatSurvivesDualFailureAndAllSubsequentRetries() {
+        for (selection in listOf(RecordingCodec.AVC, RecordingCodec.HEVC)) {
+            val encoders = EncodingProfiles(1920, 1080, 30, selection)
+            val hevc = selection == RecordingCodec.HEVC
+            encoders.add("other", !hevc, true, 1..30_000_000, 4) { _, _ -> 1..60 }
+            encoders.add("primary", hevc, true, 1..30_000_000, 2) { _, _ -> 1..30 }
+            encoders.add("secondary", hevc, true, 1..30_000_000, 1) { _, _ -> 1..30 }
+            encoders.add("software", hevc, false, 1..30_000_000, 4) { _, _ -> 1..30 }
+            val candidates = encoders.ranked()
+            val first = candidates.removeFirst()
+            assertTrue(first.dual)
+            assertEquals("primary", first.codecName)
+            assertEquals(hevc, first.hevc)
+            assertEquals(first.copy(dual = false), candidates.removeFirst())
+            assertEquals(listOf("secondary", "software"), candidates.map { it.codecName })
+            assertTrue(candidates.all { !it.dual && it.hevc == hevc })
+        }
+    }
+
+    @Test fun manualSelectionDoesNotSubstituteAnotherFormatWhenUnavailable() {
+        val encoders = EncodingProfiles(1920, 1440, 30, RecordingCodec.HEVC)
+        encoders.add("avc", false, true, 1..30_000_000, 2) { _, _ -> 1..60 }
+        encoders.add("limited.hevc", true, true, 1..4_199_999, 2) { _, _ -> 1..60 }
+        assertTrue(encoders.ranked().isEmpty())
+    }
+
+    @Test fun autoTriesParallelHardwareAndItsSingleFallbackBeforeSwitchingFormats() {
+        val encoders = EncodingProfiles(1280, 720, 30)
+        encoders.add("hevc", true, true, 1..20_000_000, 1) { _, _ -> 1..30 }
+        encoders.add("avc", false, true, 1..20_000_000, 2) { _, _ -> 1..30 }
+        val candidates = encoders.ranked()
+        assertEquals(listOf("avc", "avc", "hevc"), candidates.map { it.codecName })
+        assertEquals(listOf(true, false, false), candidates.map { it.dual })
+    }
+
     @Test fun recoveryCanOnlySwitchCodecsAtTheRequestedResolution() {
         val encoders = EncodingProfiles(1920, 1080, 60)
         val bitrates = 1..50_000_000

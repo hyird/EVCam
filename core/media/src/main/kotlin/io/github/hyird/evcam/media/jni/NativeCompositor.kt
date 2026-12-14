@@ -59,7 +59,7 @@ internal class NativeCompositor : AutoCloseable {
         directory: File, profile: EncodingProfile, durationMs: Long, wallMs: Long, reserve: Long,
         listener: PlaybackCacheMaintainer.SegmentListener,
     ): Boolean = GlesNative.startRecording(handle, directory.absolutePath, profile.width, profile.height,
-        profile.bitrate, profile.rateHint, durationMs, wallMs, reserve, profile.codecName, profile.hevc, listener)
+        profile.bitrate, profile.rateHint, durationMs, wallMs, reserve, profile.codecName, profile.hevc, listener, profile.dual)
 
     fun requestBitrate(bitrate: Int) = GlesNative.requestBitrate(handle, bitrate)
     fun configureNext(directory: File, durationMs: Long, reserve: Long) =

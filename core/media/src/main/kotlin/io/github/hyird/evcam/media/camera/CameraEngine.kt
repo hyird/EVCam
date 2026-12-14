@@ -108,6 +108,7 @@ class CameraEngine(
                 releasePipeline()
                 openPipeline(next)
             } else {
+                if (current.config.codec != next.codec) current.recorder.stop()
                 current.config = next
                 current.recorder.settingsChanged()
             }

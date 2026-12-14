@@ -171,10 +171,10 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_setCorrection(JNIEnv*, jobject, 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_startRecording(JNIEnv* env, jobject, jlong handle,
         jstring directory, jint width, jint height, jint bitrate, jint rateHint, jlong duration, jlong wallMs,
-        jlong reserved, jstring codecName, jboolean hevc, jobject listener) {
+        jlong reserved, jstring codecName, jboolean hevc, jobject listener, jboolean dual) {
     const char* path = env->GetStringUTFChars(directory, nullptr);
     if (!path) return false;
-    RecordingConfig config{path, width, height, bitrate, rateHint, duration, wallMs, reserved, {}, hevc != 0};
+    RecordingConfig config{path, width, height, bitrate, rateHint, duration, wallMs, reserved, {}, hevc != 0, dual != 0};
     env->ReleaseStringUTFChars(directory, path);
     const char* codec = env->GetStringUTFChars(codecName, nullptr);
     if (!codec) return false;

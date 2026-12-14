@@ -36,7 +36,11 @@ internal fun cameraStatus(slots: List<CameraSlot>, recorder: CameraRecordingCont
         val profile = recorder.profile
         if (profile != null && progress != null) {
             append(if (profile.hevc) "\nH.265" else "\nH.264")
-            append(if (profile.hardware) " 硬编 " else " 软编 ")
+            append(when {
+                profile.dual -> " 双硬编 "
+                profile.hardware -> " 单硬编 "
+                else -> " 软编 "
+            })
             append("${profile.width}×${profile.height} · ")
             append(when (recorder.location) {
                 StorageLocation.USB -> "U 盘"

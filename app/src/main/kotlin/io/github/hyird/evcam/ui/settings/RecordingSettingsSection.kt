@@ -9,7 +9,9 @@ import android.widget.TextView
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.domain.camera.RecordingBitrate
+import io.github.hyird.evcam.domain.settings.RecordingCodec
 import io.github.hyird.evcam.domain.settings.SettingsCategory
+import io.github.hyird.evcam.platform.settings.RecordingConfig
 import io.github.hyird.evcam.platform.settings.RecordingSettings
 import io.github.hyird.evcam.platform.settings.SettingsRepository
 import io.github.hyird.evcam.service.CameraServiceCommands
@@ -34,7 +36,7 @@ class RecordingSettingsSection(
             val sizes = if (config.size in available) available else listOf(config.size) + available
             val summary = header.getChildAt(1) as TextView
             summary.text = summaryFor(config.size)
-            bindControls(row, summary, sizes, sizes.indexOf(config.size), config.segmentMinutes)
+            bindControls(row, summary, sizes, config)
         }
     }
 
@@ -46,7 +48,7 @@ class RecordingSettingsSection(
         return "帧率和码率自动调整。目标码率下限：H.264 ${minimum(false)} Mbps，H.265 ${minimum(true)} Mbps。"
     }
 
-    private fun bindControls(row: LinearLayout, summary: TextView, sizes: List<Size>, selected: Int, minutes: Int) {
+    private fun bindControls(row: LinearLayout, summary: TextView, sizes: List<Size>, config: RecordingConfig) {
         val controls = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -55,7 +57,7 @@ class RecordingSettingsSection(
         controls.addView(dropdownCell(
             label = "摄像头与录像分辨率",
             labels = sizes.map { "${it.width}×${it.height}" },
-            selectedIndex = selected,
+            selectedIndex = sizes.indexOf(config.size),
             onSelected = { index ->
                 val size = sizes[index]
                 RecordingSettings.setResolution(activity, size)
@@ -64,9 +66,24 @@ class RecordingSettingsSection(
             },
         ))
         controls.addView(dropdownCell(
+            label = "视频编码",
+            labels = RecordingCodec.entries.map {
+                when (it) {
+                    RecordingCodec.AUTO -> "自动"
+                    RecordingCodec.AVC -> "H.264"
+                    RecordingCodec.HEVC -> "H.265"
+                }
+            },
+            selectedIndex = RecordingCodec.entries.indexOf(config.codec),
+            onSelected = { index ->
+                RecordingSettings.setCodec(activity, RecordingCodec.entries[index])
+                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.RECORDING)
+            },
+        ))
+        controls.addView(dropdownCell(
             label = "分段时长",
             labels = RecordingSettings.segmentMinuteOptions.map { "${it}分钟" },
-            selectedIndex = RecordingSettings.segmentMinuteOptions.indexOf(minutes),
+            selectedIndex = RecordingSettings.segmentMinuteOptions.indexOf(config.segmentMinutes),
             onSelected = { index ->
                 RecordingSettings.setSegmentMinutes(activity, RecordingSettings.segmentMinuteOptions[index])
                 CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.RECORDING)
@@ -74,7 +91,7 @@ class RecordingSettingsSection(
         ))
         row.addView(controls)
         row.addView(TextView(activity).apply {
-            text = "编码跟不上时只丢录制帧，不降低分辨率。更改分辨率会先保存当前片段，再重连摄像头。分段时长从下一段生效。"
+            text = "更改编码或分辨率会先保存当前片段。更改分辨率还会重连摄像头。分段时长从下一段生效。"
             textSize = 16f
             setPadding(0, cards.dp(12), 0, 0)
             setTextColor(ContextCompat.getColor(activity, R.color.settings_title_secondary))

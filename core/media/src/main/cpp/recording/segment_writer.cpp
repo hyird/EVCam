@@ -6,6 +6,7 @@
 #include "segment_budget.h"
 #include "segment_file.h"
 #include "segment_timeline.h"
+#include "gop_order.h"
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
@@ -20,10 +21,12 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace evcam {
 namespace {
@@ -114,7 +117,8 @@ struct SegmentWriter::Impl {
     Impl(const RecordingConfig& config, Finalized finalized)
         : options{config.directory, config.segmentDurationMs, config.reservedBytes},
           finalized(std::move(finalized)), hevc(config.hevc), width(config.width), height(config.height),
-          bitrate(config.bitrate), timeline(config.startWallMs, config.segmentDurationMs, config.rateHint) {}
+          laneCount(config.dual ? 2 : 1), bitrate(config.bitrate),
+          timeline(config.startWallMs, config.segmentDurationMs, config.rateHint) {}
 
     ~Impl() { stop(kDefaultDrainMs); }
 
@@ -123,9 +127,14 @@ struct SegmentWriter::Impl {
     std::optional<SegmentOptions> pending;
     const Finalized finalized;
     const bool hevc;
-    const int width, height;
-    Codec codec;
-    Window surface;
+    const int width, height, laneCount;
+    struct Lane {
+        Codec codec;
+        Window surface;
+        bool formatted = false, eos = false;
+    };
+    std::array<Lane, 2> lanes;
+    writer::GopOrder order;
     std::thread worker;
     writer::SegmentFile file;
     std::atomic<int64_t> drainMs{-1};
@@ -136,6 +145,7 @@ struct SegmentWriter::Impl {
     // From start through EOS, only the drain thread touches the following state.
     Timeline timeline;
     Format syncRequest, bitrateRequest, outputFormat;
+    std::vector<uint8_t> sampleData;
     struct Buffer {
         void* data = nullptr;
         size_t size = 0;
@@ -145,17 +155,16 @@ struct SegmentWriter::Impl {
     ssize_t track = -1;
     int64_t segmentBytes = 0, firstUs = 0, checkpointUs = 0;
 
-    bool start(const RecordingConfig& config) {
+    bool startCodec(const RecordingConfig& config, Lane& lane) {
         const char* mime = hevc ? kHevc : kAvc;
+        auto& codec = lane.codec;
         codec.reset(config.codecName.empty() ? AMediaCodec_createEncoderByType(mime) :
                                               AMediaCodec_createCodecByName(config.codecName.c_str()));
         Format format(AMediaFormat_new());
-        syncRequest.reset(AMediaFormat_new());
-        if (!codec || !format || !syncRequest) {
+        if (!codec || !format) {
             setError("Cannot create %s encoder (%s) or media format", mime, config.codecName.c_str());
             return false;
         }
-        AMediaFormat_setInt32(syncRequest.get(), "request-sync", 0);
         AMediaFormat_setString(format.get(), AMEDIAFORMAT_KEY_MIME, mime);
         AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_WIDTH, config.width);
         AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_HEIGHT, config.height);
@@ -164,23 +173,48 @@ struct SegmentWriter::Impl {
         // This is a rate-control hint, not a cadence. EGL supplies the actual input timestamps.
         AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_FRAME_RATE, config.rateHint);
         AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatSurface);
-        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
+        if (config.dual) {
+            // A runtime sync request can return a non-IDR intra frame. Let
+            // each encoder generate its own periodic IDRs starting at frame 1.
+            AMediaFormat_setFloat(format.get(), AMEDIAFORMAT_KEY_I_FRAME_INTERVAL,
+                                  writer::GopOrder::intervalSeconds(config.codecName, config.rateHint));
+            AMediaFormat_setInt32(format.get(), "max-bframes", 0);
+        } else {
+            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
+        }
         if (!check(AMediaCodec_configure(codec.get(), format.get(), nullptr, nullptr,
                                          AMEDIACODEC_CONFIGURE_FLAG_ENCODE),
                    "AMediaCodec_configure")) return false;
 
         ANativeWindow* window = nullptr;
         const auto status = AMediaCodec_createInputSurface(codec.get(), &window);
-        surface.reset(window);
-        if (!surface || status != AMEDIA_OK) {
+        lane.surface.reset(window);
+        if (!lane.surface || status != AMEDIA_OK) {
             setError("AMediaCodec_createInputSurface failed: %d", status);
             return false;
         }
-        if (!check(AMediaCodec_start(codec.get()), "AMediaCodec_start")) return false;
+        return check(AMediaCodec_start(codec.get()), "AMediaCodec_start");
+    }
+
+    bool start(const RecordingConfig& config) {
+        if (!config.dual) {
+            syncRequest.reset(AMediaFormat_new());
+            if (!syncRequest) {
+                setError("Cannot allocate sync request");
+                return false;
+            }
+            AMediaFormat_setInt32(syncRequest.get(), "request-sync", 0);
+        }
+        for (int i = 0; i < laneCount; ++i) {
+            if (!startCodec(config, lanes[i])) {
+                for (int j = 0; j < i; ++j) AMediaCodec_stop(lanes[j].codec.get());
+                return false;
+            }
+        }
         try {
             worker = std::thread(&Impl::run, this);
         } catch (const std::system_error& error) {
-            AMediaCodec_stop(codec.get());
+            for (int i = 0; i < laneCount; ++i) AMediaCodec_stop(lanes[i].codec.get());
             setError("Cannot start encoder drain: %s", error.what());
             return false;
         }
@@ -191,14 +225,16 @@ struct SegmentWriter::Impl {
         if (worker.joinable()) {
             drainMs.store(timeoutMs > 0 ? timeoutMs : kDefaultDrainMs);
             worker.join();
-            surface.reset();
-            codec.reset();
+            for (auto& lane : lanes) {
+                lane.surface.reset();
+                lane.codec.reset();
+            }
         }
         return !failed.load();
     }
 
-    bool updateFormat() {
-        Format next(AMediaCodec_getOutputFormat(codec.get()));
+    bool updateFormat(Lane& lane) {
+        Format next(AMediaCodec_getOutputFormat(lane.codec.get()));
         int32_t actualWidth = 0, actualHeight = 0;
         if (!next || !AMediaFormat_getInt32(next.get(), AMEDIAFORMAT_KEY_WIDTH, &actualWidth) ||
             !AMediaFormat_getInt32(next.get(), AMEDIAFORMAT_KEY_HEIGHT, &actualHeight) ||
@@ -216,14 +252,19 @@ struct SegmentWriter::Impl {
                 setError("%s output format missing %s", hevc ? kHevc : kAvc, keys[i]);
                 return false;
             }
-            if (muxer && (buffer.size != csd[i].size ||
+            if (outputFormat && (buffer.size != csd[i].size ||
                           std::memcmp(buffer.data, csd[i].data, buffer.size) != 0)) {
+                if (laneCount == 2) {
+                    setError("Parallel encoders have incompatible %s", keys[i]);
+                    return false;
+                }
                 // Changed parameter sets cannot be mixed into the active track.
                 timeline.requireSync();
             }
         }
         outputFormat = std::move(next);
         csd = buffers;
+        lane.formatted = true;
         return true;
     }
 
@@ -280,7 +321,6 @@ struct SegmentWriter::Impl {
     bool beginSegment(int64_t wallMs, int64_t elapsedUs) {
         const bool ready = muxer ? finishSegment(elapsedUs) : applyOptions(elapsedUs);
         if (!ready) return false;
-        if (!outputFormat && !updateFormat()) return false;
         if (!file.create(options.directory, wallMs)) {
             setError("Cannot stage MP4 in %s: %s", options.directory.c_str(), strerror(errno));
             return storageError();
@@ -307,19 +347,49 @@ struct SegmentWriter::Impl {
         return true;
     }
 
-    bool consume(size_t index, AMediaCodecBufferInfo info) {
-        if (!info.size || (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) return true;
+    // Keep just one compressed access unit. MediaCodec can reuse its buffer
+    // while the mux thread rotates, writes the index or flushes a slow volume.
+    bool copySample(Lane& lane, size_t index, const AMediaCodecBufferInfo& info) {
         if (info.presentationTimeUs < 0 || info.offset < 0 || info.size < 0 ||
+            static_cast<size_t>(info.size) > writer::index::kMaxSample ||
             (info.flags & AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME)) {
             setError("Invalid or incomplete video output sample");
             return false;
         }
-        // A sync sample is already out of MediaCodec while we finish, validate and
-        // publish the old segment. Credit it once, even if the timeline skips it.
+        size_t capacity = 0;
+        const auto* data = AMediaCodec_getOutputBuffer(lane.codec.get(), index, &capacity);
+        if (!data || static_cast<size_t>(info.offset) + info.size > capacity) {
+            setError("Invalid video output buffer");
+            return false;
+        }
+        // MediaCodecBuffer::data() is already advanced by offset in the NDK.
+        try {
+            sampleData.assign(data, data + info.size);
+        } catch (const std::bad_alloc&) {
+            setError("Cannot retain %d bytes of encoded video", info.size);
+            return false;
+        }
+        return true;
+    }
+
+    bool consume(Lane& lane, AMediaCodecBufferInfo info) {
+        if (!lane.formatted && !updateFormat(lane)) return false;
+        if (laneCount == 2 && !order.matches(info.presentationTimeUs, info.flags & kSyncSample, sampleData, hevc)) {
+            setError("Parallel encoder output missing IDR or out of order at %lld us",
+                     static_cast<long long>(info.presentationTimeUs));
+            return false;
+        }
+        // Credit each dequeued sample once, even if the timeline skips it.
         ++dequeued;
+        if (!writeSample(lane, info)) return false;
+        if (laneCount == 2) order.complete();
+        return true;
+    }
+
+    bool writeSample(Lane& lane, AMediaCodecBufferInfo info) {
         const auto sample = timeline.next(info.presentationTimeUs, info.flags & kSyncSample);
-        if (sample.requestSync && syncRequest && drainMs.load() < 0) {
-            const auto status = AMediaCodec_setParameters(codec.get(), syncRequest.get());
+        if (syncRequest && sample.requestSync && drainMs.load() < 0) {
+            const auto status = AMediaCodec_setParameters(lane.codec.get(), syncRequest.get());
             if (status != AMEDIA_OK) {
                 logInfo("Video sync request rejected (%d); using periodic keyframes", status);
                 syncRequest.reset();
@@ -327,27 +397,20 @@ struct SegmentWriter::Impl {
         }
         if (sample.action == Timeline::Action::Skip) return true;
 
-        size_t capacity = 0;
-        const auto* data = AMediaCodec_getOutputBuffer(codec.get(), index, &capacity);
-        if (!data || static_cast<size_t>(info.offset) + info.size > capacity) {
-            setError("Invalid video output buffer");
-            return false;
-        }
         if (sample.action == Timeline::Action::Start &&
             !beginSegment(sample.wallMs, info.presentationTimeUs)) return false;
 
-        // The NDK returns MediaCodecBuffer::data(), already advanced by offset.
         info.offset = 0;
         info.presentationTimeUs = sample.presentationUs;
         info.flags &= kSyncSample;
-        if (!check(AMediaMuxer_writeSampleData(muxer.get(), track, data, &info),
+        if (!check(AMediaMuxer_writeSampleData(muxer.get(), track, sampleData.data(), &info),
                    "AMediaMuxer_writeSampleData")) return storageError();
         segmentBytes += info.size;
         bytes += info.size;
         if (sample.action == Timeline::Action::Start && written.load() > 0) ++segment;
         ++written;
         if (!writer::writeRecoverySample(file.indexFd(), info.presentationTimeUs, info.flags != 0,
-                                         data, info.size)) {
+                                         sampleData.data(), info.size)) {
             setError("Cannot append recovery index: %s", strerror(errno));
             return storageError();
         }
@@ -363,24 +426,30 @@ struct SegmentWriter::Impl {
     }
 
     // Rate control follows measured throughput, independently of the file rotation clock.
-    void applyBitrate() {
+    bool applyBitrate() {
         const int target = requestedBitrate.exchange(0);
-        if (target <= 0 || target == bitrate.load()) return;
+        if (target <= 0 || target == bitrate.load()) return true;
         if (!bitrateRequest) bitrateRequest.reset(AMediaFormat_new());
-        if (bitrateRequest) {
-            AMediaFormat_setInt32(bitrateRequest.get(), "video-bitrate", target);
-            if (AMediaCodec_setParameters(codec.get(), bitrateRequest.get()) == AMEDIA_OK) {
-                bitrate = target;
-                return;
+        if (!bitrateRequest) return true;
+        AMediaFormat_setInt32(bitrateRequest.get(), "video-bitrate", target);
+        for (int i = 0; i < laneCount; ++i) {
+            if (AMediaCodec_setParameters(lanes[i].codec.get(), bitrateRequest.get()) != AMEDIA_OK) {
+                if (i > 0) {
+                    setError("Parallel encoders could not agree on bitrate %d", target);
+                    return false;
+                }
+                logInfo("Cannot change video bitrate to %d; keeping %d", target, bitrate.load());
+                return true;
             }
         }
-        // A valid stream is worth keeping if a codec only supports a startup target.
-        logInfo("Cannot change video bitrate to %d; keeping %d", target, bitrate.load());
+        bitrate = target;
+        return true;
     }
 
     bool drain() {
         using namespace std::chrono;
         bool sentEos = false;
+        int remaining = laneCount;
         steady_clock::time_point deadline;
         for (;;) {
             if (interrupted) {
@@ -390,12 +459,17 @@ struct SegmentWriter::Impl {
             int64_t waitUs = kPollUs;
             const int64_t timeout = drainMs.load();
             if (timeout < 0) {
-                if (requestedBitrate.load(std::memory_order_relaxed)) applyBitrate();
+                if (requestedBitrate.load(std::memory_order_relaxed) && !applyBitrate()) return false;
             } else {
                 if (!sentEos) {
                     deadline = steady_clock::now() + milliseconds(timeout);
-                    if (!check(AMediaCodec_signalEndOfInputStream(codec.get()),
-                               "AMediaCodec_signalEndOfInputStream")) return false;
+                    // The producer has joined. A short recording may never
+                    // have fed the second codec, which then has no CSD or EOS to wait for.
+                    if (laneCount == 2 && !order.usedSecondLane()) remaining = 1;
+                    for (int i = 0; i < remaining; ++i) {
+                        if (!check(AMediaCodec_signalEndOfInputStream(lanes[i].codec.get()),
+                                   "AMediaCodec_signalEndOfInputStream")) return false;
+                    }
                     sentEos = true;
                 }
                 waitUs = std::min<int64_t>(waitUs, duration_cast<microseconds>(
@@ -406,24 +480,44 @@ struct SegmentWriter::Impl {
                 }
             }
 
+            // While samples remain, the capture ledger determines which codec
+            // may advance the track. Drain both trailing EOS markers after it.
+            int slot = order.outputLane();
+            if (sentEos && order.empty()) slot = lanes[0].eos ? 1 : 0;
+            auto& lane = lanes[slot];
+            if (lane.eos) {
+                setError("Parallel encoder ended before its submitted frames");
+                return false;
+            }
+            auto& codec = lane.codec;
             AMediaCodecBufferInfo info{};
             const auto index = AMediaCodec_dequeueOutputBuffer(codec.get(), &info, waitUs);
             if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER ||
                 index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
             if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                if (!updateFormat()) return false;
+                if (!updateFormat(lane)) return false;
                 continue;
             }
             if (index < 0) {
                 setError("AMediaCodec_dequeueOutputBuffer failed: %zd", index);
                 return false;
             }
-            const bool consumed = consume(index, info);
+            const bool sample = info.size != 0 && !(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
+            const bool copied = !sample || copySample(lane, index, info);
             const auto status = AMediaCodec_releaseOutputBuffer(codec.get(), index, false);
-            if (!consumed || !check(status, "AMediaCodec_releaseOutputBuffer")) return false;
+            if (!copied || !check(status, "AMediaCodec_releaseOutputBuffer")) return false;
+            if (sample && !consume(lane, info)) return false;
             if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-                if (!sentEos) setError("Unexpected video encoder EOS");
-                return sentEos;
+                if (!sentEos) {
+                    setError("Unexpected video encoder EOS");
+                    return false;
+                }
+                lane.eos = true;
+                if (--remaining == 0) {
+                    if (order.empty()) return true;
+                    setError("Missing video samples at parallel encoder EOS");
+                    return false;
+                }
             }
         }
     }
@@ -433,7 +527,9 @@ struct SegmentWriter::Impl {
         if (!drain()) failed.store(true);
         // Stop the producer even on a fatal drain error so EGL cannot block on
         // a full queue. A valid prefix can still be finalized after a codec error.
-        if (!check(AMediaCodec_stop(codec.get()), "AMediaCodec_stop")) failed.store(true);
+        for (int i = 0; i < laneCount; ++i) {
+            if (!check(AMediaCodec_stop(lanes[i].codec.get()), "AMediaCodec_stop")) failed.store(true);
+        }
         if (!finishSegment()) failed.store(true);
         file.discard();
         if (!failed.load() && !written.load()) {
@@ -463,7 +559,10 @@ std::unique_ptr<SegmentWriter> SegmentWriter::start(const RecordingConfig& confi
 SegmentWriter::SegmentWriter(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 SegmentWriter::~SegmentWriter() = default;
 
-ANativeWindow* SegmentWriter::window() const { return impl_->surface.get(); }
+ANativeWindow* SegmentWriter::window(int lane) const { return impl_->lanes[lane].surface.get(); }
+int SegmentWriter::submitInput(int64_t ptsNs) {
+    return impl_->laneCount == 2 ? impl_->order.submit(ptsNs / 1000) : 0;
+}
 int64_t SegmentWriter::dequeuedSamples() const { return impl_->dequeued.load(); }
 int64_t SegmentWriter::writtenSamples() const { return impl_->written.load(); }
 int SegmentWriter::segmentIndex() const { return impl_->segment.load(); }

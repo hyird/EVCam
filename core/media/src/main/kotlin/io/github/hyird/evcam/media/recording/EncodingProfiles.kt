@@ -4,14 +4,16 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import io.github.hyird.evcam.domain.camera.RecordingBitrate
+import io.github.hyird.evcam.domain.settings.RecordingCodec
 import io.github.hyird.evcam.platform.log.AppLog
 import kotlin.math.abs
 import kotlin.math.ceil
 
-internal class EncodingProfile(
+internal data class EncodingProfile(
     val codecName: String,
     val hevc: Boolean,
     val hardware: Boolean,
+    val dual: Boolean,
     val width: Int,
     val height: Int,
     val rateHint: Int,
@@ -29,7 +31,12 @@ internal class EncodingProfile(
 }
 
 /** A codec may accept a lower rate hint, never a smaller surface or a sub-floor target. */
-internal class EncodingProfiles(private val width: Int, private val height: Int, fps: Int) {
+internal class EncodingProfiles(
+    private val width: Int,
+    private val height: Int,
+    fps: Int,
+    private val selection: RecordingCodec = RecordingCodec.AUTO,
+) {
     private val inputFps = if (fps > 0) fps else 30
     private val profiles = ArrayDeque<EncodingProfile>()
 
@@ -53,7 +60,12 @@ internal class EncodingProfiles(private val width: Int, private val height: Int,
                     if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) continue
                     val video = caps.videoCapabilities ?: continue
                     val bitrate = video.bitrateRange
-                    add(codec.name, hevc, codec.isHardwareAccelerated, bitrate.lower..bitrate.upper) { w, h ->
+                    val instances = try {
+                        caps.maxSupportedInstances
+                    } catch (_: RuntimeException) {
+                        1
+                    }
+                    add(codec.name, hevc, codec.isHardwareAccelerated, bitrate.lower..bitrate.upper, instances) { w, h ->
                         if (!video.isSizeSupported(w, h)) return@add null
                         val rates = video.getSupportedFrameRatesFor(w, h)
                         ceil(rates.lower).toInt().coerceAtLeast(1)..rates.upper.toInt()
@@ -66,22 +78,35 @@ internal class EncodingProfiles(private val width: Int, private val height: Int,
         return ranked()
     }
 
-    fun add(name: String, hevc: Boolean, hardware: Boolean, bitrates: IntRange, ratesFor: (Int, Int) -> IntRange?) {
+    fun add(
+        name: String, hevc: Boolean, hardware: Boolean, bitrates: IntRange,
+        instances: Int = 1, ratesFor: (Int, Int) -> IntRange?,
+    ) {
+        if (!selection.accepts(hevc)) return
         val rates = ratesFor(width, height) ?: return
         if (rates.isEmpty()) return
         val budget = RecordingBitrate(width, height, hevc)
         val allowed = maxOf(bitrates.first, budget.minimum)..bitrates.last
         if (allowed.isEmpty()) return
-        profiles.add(EncodingProfile(name, hevc, hardware, width, height, inputFps.coerceIn(rates), budget, allowed))
+        profiles.add(EncodingProfile(name, hevc, hardware, hardware && instances >= 2,
+            width, height, inputFps.coerceIn(rates), budget, allowed))
     }
 
     fun ranked(): ArrayDeque<EncodingProfile> {
         profiles.sortWith(compareByDescending<EncodingProfile> { it.hardware }
             .thenByDescending { it.rateHint == inputFps }
             .thenByDescending { it.rateHint }
+            .thenByDescending { it.dual }
             // Prefer HEVC on hardware and the less CPU-intensive AVC on software.
             .thenByDescending { it.hevc == it.hardware })
-        return profiles
+        // The instance count is only a hint. Retry the exact same format and
+        // dimensions on one instance before moving on to a different codec.
+        val candidates = ArrayDeque<EncodingProfile>()
+        for (profile in profiles) {
+            candidates.add(profile)
+            if (profile.dual) candidates.add(profile.copy(dual = false))
+        }
+        return candidates
     }
 
     private companion object { const val TAG = "EncodingProfiles" }

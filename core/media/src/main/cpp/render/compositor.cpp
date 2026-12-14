@@ -80,6 +80,7 @@ Metrics Compositor::snapshot() {
     if (writer_) {
         result.recording &= !writer_->failed() && !encoder_->failed();
         result.rendered = encoder_->presented();
+        result.dropped += encoder_->skipped();
         result.encoded = writer_->writtenSamples();
         result.segment = writer_->segmentIndex();
         result.bytes = writer_->bytesWritten();
@@ -131,12 +132,13 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkSource s
         if (loop_) loop_->wake();
     };
     // EGL window creation, codec startup and all joins stay off the preview thread.
-    if (!encoder || !encoder->start(writer->window(), source, resume)) {
+    if (!encoder || !encoder->start(*writer, source, resume)) {
         const auto error = lastError();
         if (encoder) {
             encoder->stop();
             releaseInputs(*encoder);
         }
+        writer->interrupt();
         writer->stop(2000);
         setError("%s", error.c_str());
         return false;

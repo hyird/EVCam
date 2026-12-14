@@ -32,6 +32,7 @@ internal object GlesNative {
         handle: Long, directory: String, width: Int, height: Int, bitrate: Int, rateHint: Int,
         segmentDurationMs: Long, wallMs: Long, reserveBytes: Long, codecName: String, hevc: Boolean,
         listener: PlaybackCacheMaintainer.SegmentListener,
+        dual: Boolean = false,
     ): Boolean
     external fun stopRecording(handle: Long, timeoutMs: Long): Boolean
     external fun requestBitrate(handle: Long, bitrate: Int)

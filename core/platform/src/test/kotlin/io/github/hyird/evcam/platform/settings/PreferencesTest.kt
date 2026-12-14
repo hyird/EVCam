@@ -1,6 +1,7 @@
 package io.github.hyird.evcam.platform.settings
 
 import io.github.hyird.evcam.domain.settings.FisheyeParams
+import io.github.hyird.evcam.domain.settings.RecordingCodec
 import io.github.hyird.evcam.platform.settings.Preferences.BlindSpot
 import io.github.hyird.evcam.platform.settings.Preferences.SecondaryDisplay
 import io.github.hyird.evcam.platform.settings.Preferences.Storage
@@ -8,6 +9,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PreferencesTest {
+    @Test
+    fun videoCodecHonorsSavedFormatAndDefaultsToAutoForExistingInstallations() {
+        assertEquals(RecordingCodec.AUTO, Preferences.Recording.codec(null))
+        assertEquals(RecordingCodec.AUTO, Preferences.Recording.codec("unknown"))
+        assertEquals(RecordingCodec.AVC, Preferences.Recording.codec("AVC"))
+        assertEquals(RecordingCodec.HEVC, Preferences.Recording.codec("HEVC"))
+    }
+
     @Test
     fun resettingEitherLensProfilePreservesTheOtherProfileAndSwitches() {
         val profiles = listOf(Preferences.Fisheye.preview, Preferences.Fisheye.blindSpot)

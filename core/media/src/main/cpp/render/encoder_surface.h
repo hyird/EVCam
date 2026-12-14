@@ -11,9 +11,9 @@
 #include <mutex>
 #include <thread>
 
-struct ANativeWindow;
-
 namespace evcam {
+
+class SegmentWriter;
 
 // Four independent, uncorrected captures, never a flattened preview. Only the
 // preview context uses the FBOs. The encoder reads the shared textures.
@@ -21,6 +21,8 @@ struct CapturedInputs {
     CameraImages images{};
     std::array<GLuint, kCameraCount> framebuffers{};
     std::array<uint64_t, kCameraCount> versions{};
+    // The producer publishes a capture fence. After presentation the encoder
+    // replaces it with the read fence guarding reuse of this bank.
     EGLSyncKHR fence = EGL_NO_SYNC_KHR;
     int width = 0, height = 0;
 };
@@ -29,10 +31,11 @@ class EncoderSurface final {
 public:
     EncoderSurface(EGLDisplay display, EGLConfig config, EGLContext shared, int width, int height);
     ~EncoderSurface();
-    bool start(ANativeWindow* window, WatermarkSource source, std::function<void()> resume);
+    bool start(SegmentWriter& writer, WatermarkSource source, std::function<void()> resume);
     bool stop(const std::function<void()>& interrupt = {});
     bool failed() const { return failed_.load(); }
     int64_t presented() const { return presented_.load(); }
+    int64_t skipped() const { return skipped_.load(); }
 
     // Producer only. No GPU/codec waits, no recording draw, no allocation on the CPU.
     bool offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t dequeued, int64_t& dropped);
@@ -40,8 +43,9 @@ public:
 
 private:
     using Frames = FrameHandoff<CapturedInputs>;
-    void run(ANativeWindow* window, WatermarkSource source, const std::function<void()>& resume);
+    void run(SegmentWriter& writer, WatermarkSource source, const std::function<void()>& resume);
     bool initialize(JNIEnv* env, jclass watermark);
+    bool waitForCapture(EGLSyncKHR fence);
     bool present(JNIEnv* env, EGLSurface surface, Frames::Frame& frame);
 
     const EGLDisplay display_;
@@ -50,9 +54,11 @@ private:
     const int width_, height_;
     SceneProgram scene_;
     Watermark watermark_;
+    bool gpuWait_ = false;
     Frames frames_;
     CodecBacklog backlog_;
-    std::atomic<int64_t> presented_{0};
+    int extraFrames_ = 0;
+    std::atomic<int64_t> presented_{0}, skipped_{0};
     std::atomic<bool> failed_{false};
     std::mutex initMutex_;
     std::condition_variable initialized_;

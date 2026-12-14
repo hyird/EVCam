@@ -2,9 +2,10 @@ package io.github.hyird.evcam.platform.settings
 
 import android.content.Context
 import android.util.Size
+import io.github.hyird.evcam.domain.settings.RecordingCodec
 import io.github.hyird.evcam.platform.settings.Preferences.Recording
 
-data class RecordingConfig(val size: Size, val segmentMinutes: Int) {
+data class RecordingConfig(val size: Size, val segmentMinutes: Int, val codec: RecordingCodec) {
     val segmentDurationMs = segmentMinutes * 60_000L
 }
 
@@ -17,7 +18,8 @@ object RecordingSettings {
         val saved = prefs.getString(Recording.RESOLUTION, null)
         val size = if (saved != null) Size.parseSize(saved)
             else (available ?: loadResolutionOptions(context)).firstOrNull() ?: Size(1280, 720)
-        return RecordingConfig(size, prefs.getInt(Recording.SEGMENT_MINUTES, segmentMinuteOptions.first()))
+        return RecordingConfig(size, prefs.getInt(Recording.SEGMENT_MINUTES, segmentMinuteOptions.first()),
+            Recording.codec(prefs.getString(Recording.CODEC, null)))
     }
 
     suspend fun loadResolutionOptions(context: Context): List<Size> =
@@ -25,6 +27,10 @@ object RecordingSettings {
 
     fun setResolution(context: Context, size: Size) {
         Preferences.open(context).edit().putString(Recording.RESOLUTION, size.toString()).apply()
+    }
+
+    fun setCodec(context: Context, codec: RecordingCodec) {
+        Preferences.open(context).edit().putString(Recording.CODEC, codec.name).apply()
     }
 
     fun setSegmentMinutes(context: Context, value: Int) {

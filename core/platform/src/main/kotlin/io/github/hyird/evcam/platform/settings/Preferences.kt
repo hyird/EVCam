@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
 import io.github.hyird.evcam.domain.settings.FisheyeParams
+import io.github.hyird.evcam.domain.settings.RecordingCodec
 
 /** One private store. Each independently editable or resettable group owns its keys. */
 internal object Preferences {
@@ -28,6 +29,10 @@ internal object Preferences {
     object Recording {
         const val RESOLUTION = "recording.resolution"
         const val SEGMENT_MINUTES = "recording.segment_minutes"
+        const val CODEC = "recording.video_codec"
+
+        fun codec(value: String?): RecordingCodec =
+            RecordingCodec.entries.firstOrNull { it.name == value } ?: RecordingCodec.AUTO
     }
 
     object Storage {
