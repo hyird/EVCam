@@ -43,7 +43,7 @@ ADB 身份检查单独运行，启动和唤醒时立即检查，成功后每 5 �
 
 - 每路摄像头在当前输入分辨率下请求设备公布的最高可用帧率，同上限优先固定档。预览按实际到帧渲染，不等慢镜头，也不受录制定时器限制。开启录制不重配相机会话。
 - **录制设置可选分辨率、视频编码和分段时长。** 所选尺寸同时用于每路相机输入和整幅四宫格录像。无法提供该尺寸的镜头显示离线。更改分辨率或编码会先保存当前片段。
-- **视频编码默认为自动。** 手动选择 H.264 或 H.265 后只使用所选格式。支持双实例的硬件编码器会尝试每 30 帧交替编码一次，由硬件在每组开头生成 IDR。实录 30 fps 时每组约 1 秒。双实例启动失败、组首缺少 IDR、两路输出不兼容或编码持续积压时，先回退到同格式单编码器。应用进程重启前，录制相同格式和尺寸时不再重复尝试该编码器的双实例。所有候选都必须满足所选尺寸和最低目标码率。没有合适的编码器时会提示失败并重试。
+- **视频编码默认为自动。** 手动选择 H.264 或 H.265 后只使用所选格式。默认优先使用单编码器连续编码；若单编码器在切段时未能生成合法 IDR，支持双实例的硬件编码器会自动切换为每 30 帧交替编码（实录 30 fps 时每组约 1 秒），由硬件在每组开头生成 IDR。双实例启动失败、组首缺少 IDR、两路输出不兼容或编码持续积压时，回退到单编码器或下一候选，并在应用进程重启前对相同格式和尺寸记忆该选择。所有候选都必须满足所选尺寸和最低目标码率。没有合适的编码器时会提示失败并重试。
 - **帧率自动。** 编码或写盘跟不上时，只丢录制帧，不降分辨率、不补帧。MP4 保留采集时间差，回放不会加速。预览 FPS 统计合成面提交，「实录」统计实际写入的样本。两者可以不同，仍受曝光、共享 GPU 带宽、屏幕刷新率和温度影响。
 - **码率自动。** 按整幅像素数、实录帧率和编码器能力动态调整，不等切段。1280×720 及以下的 H.264 / H.265 目标下限分别为 2 / 1.4 Mbps；更高分辨率按像素数等比例提高，例如 1920×1080 为 4.5 / 3.15 Mbps。设置页显示对应下限，主屏区分编码目标和实写码率。可变码率编码在静止画面下可能写得更少；不支持运行时调码的编码器保留上次接受的目标。
 
@@ -82,33 +82,36 @@ Windows 使用 `gradlew.bat`。Release 产物为 `app/build/outputs/apk/release/
 
 推送到 `V2` 或向 `V2` 提交拉取请求时，[构建 APK](https://github.com/hyird/EVCam/actions/workflows/apk.yml) 会自动运行，也可以在该页手动触发。登录 GitHub，打开成功的运行记录，在 **Artifacts** 下载 `EVCam-arm64-v8a.apk`。CI 仅提供测试签名的安装包，不创建正式发布。
 
-应用只识别 [hyird/EVCam 的正式发布](https://github.com/hyird/EVCam/releases)，标签为 `evcam-X.Y.Z`，附件为 `evcam-X.Y.Z.apk`。安装前核对包名、版本、递增的版本编码和签名。`release.bat` 是 Windows 交互式发布工具，确认后会推送标签并创建 GitHub Release；本地构建不需要运行它。
+应用从 [更新站](https://evcam.a-z.xin/update/latest.json) 检查更新，仅在 `versionCode` 高于已安装版本时提示。下载 `evcam-X.Y.Z.apk` 时显示进度，中断后再次下载会续传。安装前核对文件大小、SHA-256、包名、版本名、版本编码和签名。旧版客户端仍使用原更新源，首次切换需手动安装新版 APK。
+
+正式发布时递增 `app/build.gradle.kts` 中的 `versionCode` 并使用新的 `主.次.修订` 版本名。提交改动后，使用 Python 3.10+ 和 OpenSSH 运行 `python3 deploy/release.py --server 用户@evcam.a-z.xin --notes "更新说明"`（Windows 可用 `release.bat`）。发布账号需有更新目录的写权限。确认后先上传并校验 APK，再原子替换 `latest.json`。已发布的同名 APK 不会被覆盖，不创建 Git 标签或 GitHub Release。
 
 ## 代码结构
 
 | 模块 | 主要职责 |
 | --- | --- |
 | `:app` | Android 组件、UI、前台服务策略、Flyme 插件、权限和更新 |
-| `:core:domain` | 纯 Kotlin/JVM 的服务命令、状态、车型映射、设置和回放数据 |
-| `:core:platform` | 设置持久化、日志、存储路径、车辆事件及厂商 VHAL 绑定 |
-| `:core:media` | 相机、预览、自动帧率录制、回放索引、JNI 与 NDK C++ |
+| `:core:domain` | 纯 Kotlin/JVM 的服务命令、状态、车型映射、设置快照和回放数据 |
+| `:core:platform` | 单一版本化设置存储、响应式状态流、日志、存储路径与并发限流 |
+| `:core:vehicle` | 本机 VHAL gRPC 流订阅、纯 Kotlin Protobuf Wire 解码与信号状态折叠 |
+| `:core:media` | 相机、零拷贝预览、自动帧率录制、回放索引、JNI 与 NDK C++ |
 
-`CameraForegroundService` 创建 `CameraServiceRuntime`。主界面和补盲窗口通过各自的 Binder 接口访问服务，显式命令由 `CameraCommand` 解码。主线程处理策略和 UI，`PreviewLeaseManager` 管理补盲与鱼眼预览的抢占。媒体控制按顺序执行，独立镜头的硬件操作和回放解码按可用核心数限制并发。车辆信号、系统查询和后台 I/O 使用共享协程调度器，不参与逐帧渲染。
+`CameraForegroundService` 创建 `CameraServiceRuntime`。主界面和补盲窗口通过各自的 Binder 接口与进程内 `StateFlow` 观察服务状态，显式控制命令由 `CameraCommand` 解码，设置更新经 `SettingsStore` 内存流驱动并防抖原子落盘。主线程处理策略和 UI，`PreviewLeaseManager` 管理补盲与鱼眼预览的抢占，主屏与副屏补盲矫正统一由原生 GL 执行。媒体控制按顺序执行，独立镜头的硬件操作和回放解码按可用核心数限制并发。车辆信号、系统查询和后台 I/O 使用共享协程调度器，不参与逐帧渲染。
 
 ```mermaid
 flowchart LR
-    A[Camera2 四路输入] --> B[SurfaceTexture / OES]
-    B --> C[EVCamRender 采集与预览]
+    A[Camera2 四路输入] --> B[AImageReader / AHardwareBuffer]
+    B --> C[EVCamRender 零拷贝采集与预览]
     C --> D[主预览 / 补盲 / 副屏]
-    C -->|三缓冲原始纹理与采集时间戳| E[FrameHandoff / GPU Fence]
-    E --> F[EVCamEncode 独立 EGL 合成与水印]
+    C -->|共享 EGLImage 与采集时间戳| E[FrameHandoff / GPU Fence]
+    E --> F[EVCamEncode 独立 EGL 合成与原生字形水印]
     F --> G[MediaCodec]
     G --> H[EVCamMux 排空与分段封装]
     H --> I[已校验的 MP4]
     I --> J[回放索引和缩略图]
 ```
 
-原生代码位于 `core/media/src/main/cpp/`，按 `camera/`、`render/`、`recording/`、`playback/` 分组。厂商预编译的 `libvhal_decoder.so` 按 JNI 名称查找 `com.kooo.evcam.VhalNative`，因此该绑定保留厂商指定的类名，不是应用包名。开发和验证入口见 [AGENTS.md](AGENTS.md)。
+原生代码位于 `core/media/src/main/cpp/`，按 `camera/`、`render/`、`recording/`、`playback/` 分组，`EVCamRender` 与 `EVCamEncode` 两个实时媒体线程不附着 JVM。开发和验证入口见 [AGENTS.md](AGENTS.md)。
 
 ## 排障
 
