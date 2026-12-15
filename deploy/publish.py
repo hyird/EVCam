@@ -55,4 +55,11 @@ def publish(directory, stream):
 
 
 if __name__ == '__main__':
-    publish(Path('/var/www/evcam.a-z.xin/update'), sys.stdin.buffer)
+    directory = Path('/var/www/evcam.a-z.xin/update')
+    if sys.argv[1:] == ['latest']:
+        latest = directory / 'latest.json'
+        sys.stdout.buffer.write(latest.read_bytes() if latest.exists() else b'null')
+    elif sys.argv[1:] == ['publish']:
+        publish(directory, sys.stdin.buffer)
+    else:
+        raise SystemExit('Expected latest or publish.')

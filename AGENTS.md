@@ -40,7 +40,33 @@
 - 目标码率按实际写入帧率动态调整，与实写码率分开显示，不等待切段。路径和分段时长变更在下一同步帧切段时生效；正在写入的 U 盘移除时立即回退，不等待分段。不得把待切换路径显示为当前写入路径。
 - Android 最低支持 Android 11（API 30）。应用和 Android 库从 `gradle/libs.versions.toml` 读取同一套 SDK、NDK 和依赖版本，不添加更低版本的兼容分支。升级编译工具不隐式改变 `targetSdk`。
 - 应用身份和版本以 `app/build.gradle.kts` 为准。变更包名须同时处理组件、广播、授权、Provider、插件、原生入口、更新源和发行脚本。不得擅改厂商 AIDL 或 Flyme 宿主接口协议。禁止提交私钥、口令、机器路径和真实车机数据。
-- 不因一次代码修改自动生成时间戳版本。正式发布递增 `versionCode`，`versionName` 用 `主.次.修订`。没有明确授权不运行发布脚本、不创建或推送标签、不改车机系统配置。
+- 不因一次代码修改自动生成时间戳版本。普通构建和 CI 不递增版本。没有明确授权不执行正式发布、不创建或推送标签、不改车机系统配置。
+
+## 服务器发布
+
+更新站 `evcam.a-z.xin`（`103.236.69.112`）由 Nginx 静态托管。发布入口是 `deploy/release.py`，Windows 的 `release.bat` 接收相同参数。推送代码不等于授权发布；不创建 Git 标签或 GitHub Release。
+
+1. 确认用户明确授权发布，完成相关检查并提交待发布代码，确保工作区干净。发布机需要项目构建环境、Python 3.10+ 和 OpenSSH。将 `EVCAM_SSH` 设为已授权的 `用户@evcam.a-z.xin` 或 SSH 别名，先核对主机指纹。服务器需要 `python3` 和对 `/var/www/evcam.a-z.xin/update` 的读写权限。私钥和口令不入库。
+2. 从仓库根运行以下命令。第一条只读取线上版本并构建，不上传、不回写；第二条才会发布。脚本分别取本地和服务器中较大的三段式版本名与 `versionCode`，将修订号和编码各加一，无需预先手改。核对目标主机、版本、大小、SHA-256 和更新说明后输入 `y`。
+
+   ```sh
+   mise exec -- python3 deploy/release.py --server "$EVCAM_SSH" --dry-run
+   mise exec -- python3 deploy/release.py --server "$EVCAM_SSH" --notes "本次更新说明"
+   ```
+
+3. 脚本通过 SSH 在服务器上校验并保存 `evcam-主.次.修订.apk`，再原子替换 `latest.json`，不覆盖同名不同内容的 APK。只有服务器确认成功后才回写 `app/build.gradle.kts`。发布后核对公网清单、下载文件的大小和 SHA-256、`apksigner verify` 结果，并确认 Range 请求返回 `206`。验收后单独提交回写的版本变更，按用户授权推送。
+
+   ```sh
+   base=https://evcam.a-z.xin/update
+   curl -fsS "$base/latest.json"
+   # 把 X.Y.Z 替换为清单中的 versionName。
+   curl -fsS "$base/evcam-X.Y.Z.apk" -o build/evcam-X.Y.Z.apk
+   wc -c build/evcam-X.Y.Z.apk
+   sha256sum build/evcam-X.Y.Z.apk
+   curl -fsS -r 0-1023 -D - -o /dev/null "$base/evcam-X.Y.Z.apk"
+   ```
+
+4. 取消或构建失败不消耗版本。若上传时断线或回写失败，先查公网 `latest.json` 和 APK 摘要；已上线则对齐本地版本，不要再次发布。尚未上线时只用同一份制品重试；版本冲突或摘要不同先停止排查，不强制覆盖或回退线上清单。
 
 ## 验证与交付
 

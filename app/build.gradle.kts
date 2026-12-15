@@ -29,6 +29,13 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
+        // Build the proposed release without changing the last published version on disk.
+        providers.gradleProperty("evcam.publishVersion").orNull?.let { version ->
+            val (name, code) = version.split('+')
+            versionName = name
+            versionCode = code.toInt()
+        }
+
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
