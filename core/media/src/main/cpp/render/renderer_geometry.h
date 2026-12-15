@@ -2,10 +2,19 @@
 
 #include "renderer.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <utility>
 
-namespace evcam::geometry {
+namespace evcam {
+
+struct InterleavedVertex {
+    float x, y, u, v;
+};
+
+namespace geometry {
 
 // Triangle strip: top left, top right, bottom left, bottom right.
 using Corners = std::array<float, 8>;
@@ -103,4 +112,75 @@ inline Quad preview(int slot, PreviewOptions options, Correction c) {
     return {position, uv};
 }
 
-}  // namespace evcam::geometry
+constexpr int kWatermarkGlyphCount = 14;
+// Visible characters in "YYYY年MM月DD日 HH:MM:SS" (20 chars minus 1 space).
+constexpr int kWatermarkVisibleChars = 19;
+constexpr int kWatermarkMaxVertices = kWatermarkVisibleChars * 6;
+
+struct WatermarkGlyph {
+    float u0 = 0, u1 = 0, advance = 0;
+};
+
+struct WatermarkLayout {
+    int canvasWidth = 0;
+    int canvasHeight = 0;
+    float cellHeight = 0;
+    float spaceAdvance = 0;
+    float padX = 0;
+    float originX = 0;
+    float originY = 0;
+    std::array<WatermarkGlyph, kWatermarkGlyphCount> glyphs{};
+};
+
+inline std::size_t buildWatermarkVertices(
+        const WatermarkLayout& layout,
+        int year, int mon, int day, int hour, int min, int sec,
+        std::array<InterleavedVertex, kWatermarkMaxVertices>& vertices) {
+    if (layout.canvasWidth <= 0 || layout.canvasHeight <= 0) return 0;
+    year = std::clamp(year, 0, 9999);
+    mon = std::clamp(mon, 1, 12);
+    day = std::clamp(day, 1, 31);
+    hour = std::clamp(hour, 0, 23);
+    min = std::clamp(min, 0, 59);
+    sec = std::clamp(sec, 0, 59);
+
+    // Glyph indices: 0..9 digits, 10 '年', 11 '月', 12 '日', 13 ':' and -1 for space.
+    const int sequence[20] = {
+        (year / 1000) % 10, (year / 100) % 10, (year / 10) % 10, year % 10, 10,
+        (mon / 10) % 10, mon % 10, 11,
+        (day / 10) % 10, day % 10, 12,
+        -1,
+        (hour / 10) % 10, hour % 10, 13,
+        (min / 10) % 10, min % 10, 13,
+        (sec / 10) % 10, sec % 10,
+    };
+
+    const float dx = 2.f / static_cast<float>(layout.canvasWidth);
+    const float dy = 2.f / static_cast<float>(layout.canvasHeight);
+    float penX = layout.originX;
+    const float top = 1.f - layout.originY * dy;
+    const float bottom = top - layout.cellHeight * dy;
+
+    std::size_t out = 0;
+    for (const int glyphIndex : sequence) {
+        if (glyphIndex < 0) {
+            penX += layout.spaceAdvance;
+            continue;
+        }
+        if (glyphIndex >= kWatermarkGlyphCount || out + 6 > vertices.size()) break;
+        const auto& g = layout.glyphs[glyphIndex];
+        const float left = (penX - layout.padX) * dx - 1.f;
+        const float right = (penX + g.advance + layout.padX) * dx - 1.f;
+        vertices[out++] = {left, top, g.u0, 0.f};
+        vertices[out++] = {right, top, g.u1, 0.f};
+        vertices[out++] = {left, bottom, g.u0, 1.f};
+        vertices[out++] = {right, top, g.u1, 0.f};
+        vertices[out++] = {left, bottom, g.u0, 1.f};
+        vertices[out++] = {right, bottom, g.u1, 1.f};
+        penX += g.advance;
+    }
+    return out;
+}
+
+}  // namespace geometry
+}  // namespace evcam

@@ -266,6 +266,39 @@ int main() {
     expect(quad.position, {-.75f, .5f, -.25f, .5f, -.75f, .25f, -.25f, .25f});
     expect(quad.uv, {0, 0, 1, 0, 0, 1, 1, 1});
 
+    // Timestamp watermark ("YYYY年MM月DD日 HH:MM:SS") emits 19 visible glyphs (114 vertices)
+    // and never overflows the VBO vertex array.
+    WatermarkLayout wmLayout{
+        .canvasWidth = 1920,
+        .canvasHeight = 1536,
+        .cellHeight = 48.f,
+        .spaceAdvance = 12.f,
+        .padX = 2.f,
+        .originX = 24.f,
+        .originY = 24.f,
+    };
+    for (int i = 0; i < kWatermarkGlyphCount; ++i) {
+        wmLayout.glyphs[i] = {
+            static_cast<float>(i) / static_cast<float>(kWatermarkGlyphCount),
+            static_cast<float>(i + 1) / static_cast<float>(kWatermarkGlyphCount),
+            20.f,
+        };
+    }
+    std::array<InterleavedVertex, kWatermarkMaxVertices> wmVerts{};
+    const std::size_t wmCount = buildWatermarkVertices(wmLayout, 2026, 12, 15, 17, 48, 59, wmVerts);
+    assert(wmCount == kWatermarkMaxVertices);
+    assert(wmCount == 19 * 6);
+    // First glyph is '2' (index 2), last glyph is '9' (index 9).
+    assert(std::abs(wmVerts[0].u - wmLayout.glyphs[2].u0) < 1e-6f);
+    assert(std::abs(wmVerts[wmCount - 1].u - wmLayout.glyphs[9].u1) < 1e-6f);
+    // Last vertex x matches penX = originX + 19*20 + 12 (space) + padX.
+    const float expectedRight = (24.f + 19.f * 20.f + 12.f + 2.f) * (2.f / 1920.f) - 1.f;
+    assert(std::abs(wmVerts[wmCount - 1].x - expectedRight) < 1e-5f);
+    // Invalid canvas dimensions produce zero vertices.
+    WatermarkLayout invalidWm = wmLayout;
+    invalidWm.canvasWidth = 0;
+    assert(buildWatermarkVertices(invalidWm, 2026, 12, 15, 17, 48, 59, wmVerts) == 0);
+
     // Encoder EGLConfig ranking prefers no-alpha + native visual/YUV without depth/MSAA,
     // while retaining RGBA8888 and the shared preview config as safe fallbacks.
     constexpr int kImplDefined = 0x22;

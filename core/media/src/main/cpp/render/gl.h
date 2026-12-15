@@ -84,10 +84,6 @@ struct EglExt {
 
 constexpr GLuint kPosition = 0, kUv = 1;
 
-struct InterleavedVertex {
-    float x, y, u, v;
-};
-
 inline void packQuad(const geometry::Quad& quad, InterleavedVertex (&out)[4]) {
     for (int i = 0; i < 4; ++i) {
         out[i] = {quad.position[2 * i], quad.position[2 * i + 1],
