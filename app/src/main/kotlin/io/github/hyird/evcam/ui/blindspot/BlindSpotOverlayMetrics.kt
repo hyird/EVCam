@@ -79,21 +79,20 @@ internal class BlindSpotOverlayMetrics(
     private fun logFpsIfNeeded(index: Int, fps: Float, width: Int, height: Int) {
         if (index < 0) return
         val now = SystemClock.elapsedRealtime()
-        if (fps >= LOW_FPS_THRESHOLD && now - lastFpsPerfLogMs < FPS_PERF_LOG_INTERVAL_MS) return
+        val low = fps < LOW_FPS_THRESHOLD
+        val intervalMs = if (low) LOW_FPS_LOG_INTERVAL_MS else NORMAL_FPS_LOG_INTERVAL_MS
+        if (now - lastFpsPerfLogMs < intervalMs) return
         lastFpsPerfLogMs = now
-        AppLog.perf(
-            "BlindSpotPerf",
-            if (fps < LOW_FPS_THRESHOLD) "overlayFps_low" else "overlayFps",
-            0L,
-            "index=$index fps=${String.format(Locale.US, "%.1f", fps)} window=${width}x$height displayed=$displayedFrameCount nativeRendered=${renderedFrames(index)}",
-        )
+        val msg = "overlayFps index=$index fps=${String.format(Locale.US, "%.1f", fps)} window=${width}x$height displayed=$displayedFrameCount nativeRendered=${renderedFrames(index)}"
+        if (low) AppLog.w("BlindSpotPerf", msg) else AppLog.i("BlindSpotPerf", msg)
     }
 
     private companion object {
         const val UPDATE_INTERVAL_MS = 1_000L
         private const val FPS_MIN_SAMPLE_MS = 750L
         private const val FPS_STARTUP_GRACE_MS = 1_500L
-        private const val FPS_PERF_LOG_INTERVAL_MS = 5_000L
+        private const val LOW_FPS_LOG_INTERVAL_MS = 5_000L
+        private const val NORMAL_FPS_LOG_INTERVAL_MS = 30_000L
         private const val LOW_FPS_THRESHOLD = 18f
     }
 }

@@ -40,7 +40,6 @@ class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
-        AppLog.i("SettingsActivity", "onCreate")
         root = FrameLayout(this).apply {
             setBackgroundColor(ContextCompat.getColor(this@SettingsActivity, R.color.settings_page_background))
         }
@@ -49,14 +48,12 @@ class SettingsActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                AppLog.i("SettingsActivity", "back pressed permissionPage=$showingPermissionPage")
                 if (showingPermissionPage) showHomePage() else closeSettings()
             }
         })
     }
 
     override fun onDestroy() {
-        AppLog.i("SettingsActivity", "onDestroy: hide fisheye preview overlay")
         CameraServiceCommands.hideFisheyePreview(this)
         CameraServiceCommands.hideBlindSpotPreview(this)
         super.onDestroy()
@@ -69,7 +66,6 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun showHomePage() {
         showingPermissionPage = false
-        AppLog.i("SettingsActivity", "show home page")
         homeScope = lifecycleScope + SupervisorJob(lifecycleScope.coroutineContext.job)
         root.removeAllViews()
         root.addView(createPage("设置", ::closeSettings, createHomeContent()), cards.fullScreenParams())
@@ -78,7 +74,6 @@ class SettingsActivity : AppCompatActivity() {
     private fun showPermissionPage() {
         homeScope.cancel()
         showingPermissionPage = true
-        AppLog.i("SettingsActivity", "show permission page")
         root.removeAllViews()
         root.addView(
             createPage("权限设置", { showHomePage() }, PermissionSettingsSection(this, cards).create()),

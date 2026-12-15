@@ -73,6 +73,7 @@ class CameraEngine(
 
     fun setCameraAccessAllowed(value: Boolean) {
         enqueue {
+            if (allowed != value) AppLog.i(TAG, "cameraAccessAllowed=$value")
             allowed = value
             if (!value) releasePipeline()
             nextPoll = 0
@@ -82,6 +83,7 @@ class CameraEngine(
     fun setRecordingRequested(value: Boolean) {
         enqueue {
             if (requested == value) return@enqueue
+            AppLog.i(TAG, "recordingRequested=$value")
             requested = value
             if (!value) pipeline?.recorder?.stop()
             nextPoll = 0
@@ -104,10 +106,14 @@ class CameraEngine(
             val current = pipeline ?: return@enqueue
             val next = CameraDeviceCapabilities.resolveRecordingConfig(app)
             if (current.config.size != next.size) {
+                AppLog.i(TAG, "Recording resolution changed: ${current.config.size}->${next.size}, rebuilding pipeline")
                 releasePipeline()
                 openPipeline(current.control, next)
             } else {
-                if (current.config.codec != next.codec) current.recorder.stop()
+                if (current.config.codec != next.codec) {
+                    AppLog.i(TAG, "Recording codec changed: ${current.config.codec}->${next.codec}")
+                    current.recorder.stop()
+                }
                 current.config = next
                 current.recorder.settingsChanged()
             }
@@ -182,6 +188,7 @@ class CameraEngine(
     }
 
     private suspend fun openPipeline(control: CoroutineScope, config: RecordingConfig? = null) = coroutineScope {
+        val startedMs = SystemClock.elapsedRealtime()
         // Hardware capabilities, mapping and EGL setup are independent cold-start work.
         val settings = if (config == null) async(MediaParallelism.cameraIo) {
             CameraDeviceCapabilities.resolveRecordingConfig(app)
@@ -190,7 +197,15 @@ class CameraEngine(
         val native = NativeCompositor()
         try {
             if (native.isAvailable) {
-                pipeline = Pipeline(control, config ?: requireNotNull(settings).await(), native, specs.await())
+                val resolvedConfig = config ?: requireNotNull(settings).await()
+                val resolvedSpecs = specs.await()
+                pipeline = Pipeline(control, resolvedConfig, native, resolvedSpecs)
+                AppLog.perf(
+                    TAG,
+                    "openPipeline",
+                    SystemClock.elapsedRealtime() - startedMs,
+                    "size=${resolvedConfig.size.width}x${resolvedConfig.size.height} codec=${resolvedConfig.codec} cameras=${resolvedSpecs.joinToString(",") { "${it.name}:${it.cameraId}" }}",
+                )
             } else AppLog.e(TAG, "Cannot initialize compositor: ${native.lastError()}")
         } finally {
             if (pipeline == null) native.close()
@@ -220,6 +235,7 @@ class CameraEngine(
 
     private suspend fun releasePipeline() {
         val current = pipeline ?: return
+        val startedMs = SystemClock.elapsedRealtime()
         preview = null
         pipeline = null
         outputs.bind(null)
@@ -229,6 +245,7 @@ class CameraEngine(
             current.recorder.awaitInputsReleased()
             current.native.close()
         }
+        AppLog.perf(TAG, "releasePipeline", SystemClock.elapsedRealtime() - startedMs)
     }
 
     override fun close() = worker.cancel()
@@ -263,11 +280,18 @@ class CameraEngine(
 
         suspend fun remap() {
             val next = withContext(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
+            var changed = 0
             coroutineScope {
-                for (i in slots.indices) if (slots[i].spec != next[i]) launch {
-                    slots[i].close()
-                    slots[i] = CameraSlot(i, next[i], native)
+                for (i in slots.indices) if (slots[i].spec != next[i]) {
+                    changed++
+                    launch {
+                        slots[i].close()
+                        slots[i] = CameraSlot(i, next[i], native)
+                    }
                 }
+            }
+            if (changed > 0) {
+                AppLog.i(TAG, "Remapped $changed camera slot(s): ${next.joinToString(",") { "${it.name}:${it.cameraId}" }}")
             }
             descriptions = descriptions()
             nextReport = 0

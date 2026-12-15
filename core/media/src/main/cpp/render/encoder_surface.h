@@ -4,6 +4,7 @@
 #include "frame_handoff.h"
 #include "scene.h"
 #include "watermark.h"
+#include "window_policy.h"
 
 #include <EGL/eglext.h>
 #include <media/NdkImage.h>
@@ -126,6 +127,10 @@ private:
     std::atomic<int64_t> presented_{0}, skipped_{0};
     std::atomic<int64_t> gopRejected_{0}, backlogRejected_{0}, gopWaitUs_{0};
     int64_t blockedSinceNs_ = -1;
+    SwapTiming presentTiming_;
+    int64_t swapMaxUs_ = 0, fenceMaxUs_ = 0, cpuSyncWaits_ = 0;
+    int64_t lastReportedSkipped_ = 0, lastReportedGopRej_ = 0, lastReportedBacklogRej_ = 0;
+    SwapTiming::Clock::time_point nextSlowWarn_{};
     std::atomic<bool> failed_{false};
     std::mutex initMutex_;
     std::condition_variable initialized_;

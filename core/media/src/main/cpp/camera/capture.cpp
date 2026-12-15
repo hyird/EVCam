@@ -6,6 +6,7 @@
 #include <android/hardware_buffer.h>
 #include <camera/NdkCameraManager.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
@@ -73,6 +74,7 @@ ANativeWindow* ImageReaderHandle::window() const {
 // ANativeWindow_release on it unless ANativeWindow_acquire was explicitly called.
 struct CameraInputHandle {
     std::shared_ptr<ImageReaderHandle> reader;
+    std::string cameraId;
     ACameraManager* manager = ACameraManager_create();
     ACameraDevice* device = nullptr;
     ACaptureSessionOutputContainer* outputs = nullptr;
@@ -100,14 +102,21 @@ struct CameraInputHandle {
     }
 
     bool start(const char* id, ANativeWindow* window, int minFps, int maxFps) {
+        cameraId = id ? id : "";
         if (!manager || !window) {
             setError("Camera %s: missing manager or AImageReader window", id);
             return false;
         }
         ACameraDevice_StateCallbacks callbacks{
             .context = nullptr,
-            .onDisconnected = [](void*, ACameraDevice*) { setError("Camera disconnected"); },
-            .onError = [](void*, ACameraDevice*, int error) { setError("Camera device error %d", error); },
+            .onDisconnected = [](void*, ACameraDevice* dev) {
+                const char* devId = dev ? ACameraDevice_getId(dev) : nullptr;
+                setError("Camera %s disconnected", devId ? devId : "?");
+            },
+            .onError = [](void*, ACameraDevice* dev, int error) {
+                const char* devId = dev ? ACameraDevice_getId(dev) : nullptr;
+                setError("Camera %s device error %d", devId ? devId : "?", error);
+            },
             .onClientSharedAccessPriorityChanged = nullptr,
         };
         if (!ok(ACameraManager_openCamera(manager, id, &callbacks, &device), "openCamera") ||
@@ -121,13 +130,15 @@ struct CameraInputHandle {
         if (minFps > 0 && maxFps >= minFps) {
             const int32_t range[] = {minFps, maxFps};
             const auto result = ACaptureRequest_setEntry_i32(request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, range);
-            if (result != ACAMERA_OK) logInfo("Camera %s rejected %d-%d fps (%d); using device default", id, minFps, maxFps, result);
+            if (result != ACAMERA_OK) {
+                logWarn("Camera %s rejected %d-%d fps (%d); using device default", id, minFps, maxFps, result);
+            }
         }
         ACameraCaptureSession_stateCallbacks state{
             .context = nullptr,
-            .onClosed = [](void*, ACameraCaptureSession*) { logInfo("Capture session closed"); },
-            .onReady = [](void*, ACameraCaptureSession*) { logInfo("Capture session ready"); },
-            .onActive = [](void*, ACameraCaptureSession*) { logInfo("Capture session active"); },
+            .onClosed = nullptr,
+            .onReady = nullptr,
+            .onActive = nullptr,
         };
         return ok(ACameraDevice_createCaptureSession(device, outputs, &state, &session), "create capture session") &&
                ok(ACameraCaptureSession_setRepeatingRequest(session, nullptr, 1, &request, nullptr), "start capture");
@@ -140,6 +151,7 @@ CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* 
         setError("Invalid camera input parameters (slot=%d, %dx%d)", slot, width, height);
         return nullptr;
     }
+    const auto started = std::chrono::steady_clock::now();
     AImageReader* raw = createImageReader(width, height, cameraId);
     if (!raw) return nullptr;
     auto reader = std::make_shared<ImageReaderHandle>(raw, &compositor, slot);
@@ -167,6 +179,10 @@ CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* 
         relayError(err);
         return nullptr;
     }
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    logInfo("Camera opened slot=%d id=%s %dx%d fps=%d-%d elapsed=%lldms",
+            slot, cameraId, width, height, minFps, maxFps, static_cast<long long>(elapsedMs));
     return capture.release();
 }
 
@@ -174,11 +190,17 @@ void closeCameraSlot(Compositor* compositor, int slot, CameraInputHandle* raw) {
     std::unique_ptr<CameraInputHandle> capture(raw);
     const ImageReaderHandle* expected = nullptr;
     if (capture) {
+        const auto started = std::chrono::steady_clock::now();
+        const std::string id = capture->cameraId;
         capture->stopSession();
         if (capture->reader) {
             capture->reader->disableListener();
             expected = capture->reader.get();
         }
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        logInfo("Camera closed slot=%d id=%s elapsed=%lldms",
+                slot, id.c_str(), static_cast<long long>(elapsedMs));
     }
     if (compositor && slot >= 0 && slot < kCameraCount) {
         compositor->destroyInput(slot, expected);

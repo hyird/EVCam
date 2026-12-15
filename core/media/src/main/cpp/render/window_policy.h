@@ -110,6 +110,7 @@ private:
 class PreviewBackoff {
 public:
     using Clock = std::chrono::steady_clock;
+    enum class Transition { None, Entered, Extended, Recovered };
 
     bool admit(Clock::time_point now, bool redraw, bool online) {
         if (!online) {
@@ -119,17 +120,22 @@ public:
         return redraw || now >= probe_;
     }
 
-    void presented(Clock::time_point end, Clock::duration elapsed) {
+    Transition presented(Clock::time_point end, Clock::duration elapsed) {
         using namespace std::chrono_literals;
         if (elapsed < 16ms) {
+            const bool wasBackingOff = delay_.count() > 0;
             if (slow_) *this = {};
-            return;
+            return wasBackingOff ? Transition::Recovered : Transition::None;
         }
         if (slow_ < 3) ++slow_;
-        if (slow_ < 3) return;
+        if (slow_ < 3) return Transition::None;
+        const bool entered = delay_.count() == 0;
         delay_ = std::min(500ms, std::max(64ms, delay_ * 2));
         probe_ = end + delay_;
+        return entered ? Transition::Entered : Transition::Extended;
     }
+
+    int64_t delayMs() const { return delay_.count(); }
 
 private:
     int slow_ = 0;

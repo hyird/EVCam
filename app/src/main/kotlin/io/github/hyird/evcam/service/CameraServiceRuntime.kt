@@ -38,6 +38,8 @@ internal class CameraServiceRuntime(
     private val status: ServiceStatusReporter,
 ) : CameraServiceUiApi, BlindSpotPreviewServiceApi, AutoCloseable {
     private var closed = false
+    private var lastWanted: Boolean? = null
+    private var lastRequested: Boolean? = null
     private val engine = CameraEngine(service, scope, status::publish)
     private val storage = StorageEvents(service, scope, engine::reloadStorage)
     private val display = DisplayPowerController(
@@ -169,6 +171,14 @@ internal class CameraServiceRuntime(
     }
 
     private fun applyRecordingIntent() {
+        if (lastWanted != recording.wanted || lastRequested != recording.requested) {
+            lastWanted = recording.wanted
+            lastRequested = recording.requested
+            AppLog.i(
+                "CameraService",
+                "recording intent wanted=${recording.wanted} requested=${recording.requested} displayOn=${display.isOn()} avoidance=${avoidance.activeTarget}",
+            )
+        }
         engine.setRecordingRequested(recording.requested)
         status.updateIntent(recording.wanted, recording.requested)
     }
@@ -186,7 +196,10 @@ internal class CameraServiceRuntime(
         leases.clear()
     }
 
-    fun handleTaskRemoved() { keepAlive.handleTaskRemoved() }
+    fun handleTaskRemoved() {
+        AppLog.i("CameraService", "task removed")
+        keepAlive.handleTaskRemoved()
+    }
     override fun toggleRecording() = execute(CameraCommand.ToggleRecording)
     override fun setUiVisibility(visible: Boolean, hideListener: (() -> Unit)?) = ui.setVisible(visible, hideListener)
 
@@ -211,6 +224,7 @@ internal class CameraServiceRuntime(
 
     override fun shutdownFromUi() {
         if (closed) return
+        AppLog.i("CameraService", "shutdown requested from UI")
         ManualExit.mark(service)
         service.shutdown()
     }

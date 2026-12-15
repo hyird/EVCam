@@ -2,6 +2,7 @@ package io.github.hyird.evcam.platform.log
 
 import android.content.Context
 import android.os.Environment
+import android.os.Process
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,9 +17,11 @@ import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 object AppLog {
-    private const val MAX_BUFFER_LINES = 5000
+    private const val MAX_BUFFER_LINES = 10_000
+    private const val LOGCAT_TAIL_LINES = 4_000
     private const val CURRENT_SESSION_LOG = "current_session.log"
     private const val PREVIOUS_SESSION_LOG = "previous_session.log"
     private val lock = Any()
@@ -70,16 +73,50 @@ object AppLog {
         snapshot
     }
 
-    suspend fun exportCurrentLogs(context: Context): File? = withContext(logIo) {
+    suspend fun collectCurrentLogs(context: Context): List<String> = withContext(logIo) {
         val snapshot = persistNow(context)
-        if (snapshot.isEmpty()) return@withContext null
+        val nativeLogcat = captureProcessLogcat()
+        if (snapshot.isEmpty() && nativeLogcat.isEmpty()) return@withContext emptyList()
+        ensureActive()
+        if (nativeLogcat.isEmpty()) {
+            snapshot
+        } else {
+            ArrayList<String>(snapshot.size + nativeLogcat.size + 2).apply {
+                addAll(snapshot)
+                add("")
+                add("=== Process Logcat (pid=${Process.myPid()}) ===")
+                addAll(nativeLogcat)
+            }
+        }
+    }
+
+    suspend fun exportCurrentLogs(context: Context): File? = withContext(logIo) {
+        val lines = collectCurrentLogs(context)
+        if (lines.isEmpty()) return@withContext null
         ensureActive()
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val downloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return@withContext null
         ensureActive()
         val dir = File(downloads, "EVCam_Log")
         val file = File(dir, "evcam_log_$timestamp.txt")
-        if (writeLines(file, snapshot)) file else null
+        if (writeLines(file, lines)) file else null
+    }
+
+    private fun captureProcessLogcat(): List<String> = runCatching {
+        val pid = Process.myPid().toString()
+        val process = ProcessBuilder(
+            "logcat", "-d", "-v", "threadtime", "--pid=$pid", "-t", LOGCAT_TAIL_LINES.toString()
+        ).redirectErrorStream(true).start()
+        val lines = process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            reader.readLines()
+        }
+        if (!process.waitFor(2, TimeUnit.SECONDS)) {
+            process.destroy()
+        }
+        lines
+    }.getOrElse { error ->
+        Log.w("AppLog", "capture process logcat failed", error)
+        emptyList()
     }
 
     private fun log(level: Int, tag: String, message: String, throwable: Throwable?) {
@@ -87,6 +124,7 @@ object AppLog {
         val fullMessage = if (throwable == null) message else message + "\n" + Log.getStackTraceString(throwable)
         Log.println(level, tag, fullMessage)
         addToBuffer(level, tag, fullMessage, level != Log.DEBUG || isDebugLoggingEnabled())
+        if (level == Log.ERROR && initialized) saveToPersistentLog()
     }
 
     private fun addToBuffer(level: Int, tag: String, message: String, shouldBuffer: Boolean) {

@@ -50,6 +50,7 @@ class CameraForegroundService : Service() {
             runtime = it
             active = it
             it.start()
+            AppLog.i("CameraService", "service runtime started")
         }
     }
 
@@ -61,13 +62,15 @@ class CameraForegroundService : Service() {
             KeepAliveStatus.recordTrigger(this, "lifectl", CameraServiceCommands.ACTION_KEEP_ALIVE)
         }
         if (!CameraServiceCommands.acceptStart(this, intent)) {
+            AppLog.i("CameraService", "start rejected action=${intent?.action} manualExit=${ManualExit.isActive(this)}")
             if (runtime == null) {
                 // Promote and immediately detach if an external startForegroundService woke an exited app.
                 val tempScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
                 val tempStatus = ServiceStatusReporter(this, tempScope)
                 try {
                     tempStatus.startForeground()
-                } catch (_: RuntimeException) {
+                } catch (error: RuntimeException) {
+                    AppLog.w("CameraService", "temporary foreground promotion failed", error)
                 }
                 tempStatus.close()
                 tempScope.cancel()
@@ -83,7 +86,12 @@ class CameraForegroundService : Service() {
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        if (intent?.action != null) CameraServiceCommands.decode(intent)?.let { target.execute(it, coldStart) }
+        if (intent?.action != null) {
+            CameraServiceCommands.decode(intent)?.let {
+                AppLog.i("CameraService", "command=$it coldStart=$coldStart")
+                target.execute(it, coldStart)
+            }
+        }
         return if (ManualExit.canRestart(this)) START_STICKY else START_NOT_STICKY
     }
 
@@ -97,6 +105,7 @@ class CameraForegroundService : Service() {
         if (active === previous) active = null
         runtime = null
         previous.close()
+        AppLog.i("CameraService", "service runtime stopped")
     }
 
     override fun onDestroy() {

@@ -93,6 +93,7 @@ private:
     MosaicClock mosaic_;
     int64_t startNs_ = 0, fpsFrames_ = 0;
     Clock::time_point fpsStart_{};
+    Clock::time_point nextSlowTickWarn_{};
 
     std::mutex mutex_;
     std::condition_variable wake_;

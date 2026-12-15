@@ -3,6 +3,7 @@
 #include "camera/camera_input.h"
 #include "encoder_surface.h"
 #include "log.h"
+#include "trace.h"
 
 #include <pthread.h>
 #include <sys/resource.h>
@@ -186,7 +187,7 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
         relayError(fault_->message());
         return false;
     }
-    return invoke([this, &writer, &encoder, start](Renderer&) {
+    const bool attached = invoke([this, &writer, &encoder, start](Renderer&) {
         writer_ = std::move(writer);
         encoder_ = std::move(encoder);
         startNs_ = start;
@@ -194,6 +195,13 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
         counters_.recording = true;
         return true;
     });
+    if (attached) {
+        const auto startupMs = (nowNs() - start) / 1'000'000;
+        logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d bitrate=%d hint=%d elapsed=%lldms",
+                config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0,
+                config.bitrate, config.rateHint, static_cast<long long>(startupMs));
+    }
+    return attached;
 }
 
 std::string Compositor::recordingError() const {
@@ -315,6 +323,8 @@ bool Compositor::dispatch(Renderer& renderer) {
 }
 
 Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now) {
+    ScopedTrace trace("EVCamRender::draw");
+    const auto tickStart = Clock::now();
     DrawOutcome outcome;
     MosaicClock::Captures captures{};
     unsigned online = 0, previews = 0;
@@ -337,13 +347,24 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
         if (deadline != Clock::time_point::max()) online |= bit;
         if ((captures[i] || redraw || expired) && renderer.hasPreview(i)) previews |= bit;
     }
-    const bool lost = (counters_.online & ~online) != 0;
+    const auto afterLatch = Clock::now();
+    const unsigned previousOnline = counters_.online;
+    const bool lost = (previousOnline & ~online) != 0;
+    if (online != previousOnline) {
+        if (lost) {
+            logWarn("Camera online mask changed: 0x%x->0x%x expired=0x%x",
+                    previousOnline, online, outcome.expiredMask);
+        } else {
+            logInfo("Camera online mask changed: 0x%x->0x%x", previousOnline, online);
+        }
+    }
     counters_.online = online;
     if (!online) mosaic_ = {};
     const auto captureNs = mosaic_.advance(captures);
 
     if (counters_.recording && (writer_->failed() || encoder_->failed())) counters_.recording = false;
     if (counters_.recording && online) {
+        ScopedTrace offerTrace("EVCamRender::offer");
         std::optional<int64_t> input;
         if (captureNs && *captureNs >= startNs_) {
             input = *captureNs - startNs_;
@@ -355,14 +376,28 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
             counters_.recording = false;
         }
     }
+    const auto beforeComposite = Clock::now();
     if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
         (captureNs || !counters_.composite)) {
         countPreview(now);
     }
+    const auto afterComposite = Clock::now();
     // A slow auxiliary BufferQueue must not delay this tick's main surface
     // or its recording handoff. Each optional window has its own backoff.
     for (int i = 0; previews && i < kCameraCount; ++i) {
         if ((previews & (1u << i)) && renderer.renderPreview(i, redraw)) ++counters_.previews[i];
+    }
+    const auto tickEnd = Clock::now();
+    const auto totalUs = std::chrono::duration_cast<std::chrono::microseconds>(tickEnd - tickStart).count();
+    if (totalUs >= 33'000 && tickEnd >= nextSlowTickWarn_) {
+        const auto latchUs = std::chrono::duration_cast<std::chrono::microseconds>(afterLatch - tickStart).count();
+        const auto compositeUs = std::chrono::duration_cast<std::chrono::microseconds>(afterComposite - beforeComposite).count();
+        const auto previewUs = std::chrono::duration_cast<std::chrono::microseconds>(tickEnd - afterComposite).count();
+        logWarn("Render tick slow: total=%lld us latch=%lld us composite=%lld us preview=%lld us dirty=0x%x online=0x%x",
+                static_cast<long long>(totalUs), static_cast<long long>(latchUs),
+                static_cast<long long>(compositeUs), static_cast<long long>(previewUs),
+                inputs.dirty, online);
+        nextSlowTickWarn_ = tickEnd + 5s;
     }
     return outcome;
 }

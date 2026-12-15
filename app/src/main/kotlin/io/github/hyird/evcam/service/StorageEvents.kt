@@ -8,6 +8,7 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +49,7 @@ internal class StorageEvents(
 
     override fun onReceive(context: Context, intent: Intent) {
         if (!registered) return
+        AppLog.i(TAG, "media event action=${intent.action} path=${intent.data?.path}")
         events.receive(intent.data?.path, intent.action == Intent.ACTION_MEDIA_MOUNTED)
     }
 
@@ -65,12 +67,16 @@ internal class StorageEvents(
             } ?: return false
             if (!movies.isDirectory || !movies.canWrite()) return false
             val volume = manager.getStorageVolume(movies) ?: return false
-            volume.isRemovable && !volume.isPrimary && !volume.isEmulated &&
+            val ok = volume.isRemovable && !volume.isPrimary && !volume.isEmulated &&
                 volume.state == Environment.MEDIA_MOUNTED && volumeRoot(volume.directory?.path) == root
-        } catch (_: SecurityException) {
+            if (ok) AppLog.i(TAG, "writable USB verified root=$root")
+            ok
+        } catch (error: SecurityException) {
+            AppLog.w(TAG, "USB volume verification denied root=$root", error)
             false
-        } catch (_: IllegalArgumentException) {
+        } catch (error: IllegalArgumentException) {
             // The volume may disappear between the directory and volume lookups.
+            AppLog.w(TAG, "USB volume unavailable during verification root=$root", error)
             false
         }
     }
@@ -80,5 +86,9 @@ internal class StorageEvents(
         registered = false
         events.close()
         context.unregisterReceiver(this)
+    }
+
+    private companion object {
+        const val TAG = "StorageEvents"
     }
 }

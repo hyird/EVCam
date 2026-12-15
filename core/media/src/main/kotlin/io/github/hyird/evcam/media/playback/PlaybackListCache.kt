@@ -1,6 +1,7 @@
 package io.github.hyird.evcam.media.playback
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.AtomicFile
 import io.github.hyird.evcam.domain.storage.PlaybackListEntry
 import io.github.hyird.evcam.media.jni.NativePlayback
@@ -115,6 +116,7 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
     }
 
     private fun scan(context: Context, roots: Array<String>): List<PlaybackListEntry> {
+        val startedMs = SystemClock.elapsedRealtime()
         val files = NativePlayback.scan(roots, photos = false)
         // The writer can reclaim files while a USB directory walk is in progress.
         // Reconcile those deltas before exposing the result; overflow needs a fresh walk.
@@ -128,6 +130,10 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
             }
         }
         val result = publish(context, roots, entries)
+        val elapsedMs = SystemClock.elapsedRealtime() - startedMs
+        if (elapsedMs >= 50L) {
+            AppLog.perf(TAG, "scanVideos", elapsedMs, "count=${result.size} roots=${roots.size} rescan=${removed == null}")
+        }
         onScan()
         return result
     }

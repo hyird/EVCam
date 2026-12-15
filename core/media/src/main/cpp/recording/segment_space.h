@@ -13,7 +13,7 @@ namespace evcam::writer {
 // Directory walks and rolling deletion belong to the storage coroutine. The
 // muxer only revalidates current free space; a stale plan is never a permit.
 inline bool checkSpace(const std::string& directory, int64_t target, bool allowCleanup,
-                       const std::string& protectedPath = {}) {
+                       const std::string& protectedPath = {}, CleanupResult* cleanupOut = nullptr) {
     const char* path = directory.c_str();
     struct stat attributes{};
     struct statvfs space{};
@@ -30,8 +30,11 @@ inline bool checkSpace(const std::string& directory, int64_t target, bool allowC
     }
     const uint64_t blocks = 1 + (target - 1) / blockSize;
     if (space.f_bavail >= blocks) return true;
-    if (allowCleanup && space.f_blocks >= blocks && cleanupStorage(directory, target, protectedPath).available >= target)
-        return true;
+    if (allowCleanup && space.f_blocks >= blocks) {
+        const auto cleaned = cleanupStorage(directory, target, protectedPath);
+        if (cleanupOut) *cleanupOut = cleaned;
+        if (cleaned.available >= target) return true;
+    }
     errno = ENOSPC;
     return false;
 }

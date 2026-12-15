@@ -16,12 +16,12 @@ internal class BlindSpotFlymeWindowChromeController(
         applyAvmCaptionStyle(reason)
         hideSideActionsWithFlyme(reason)
         consumeHiddenActionClicks(reason)
-        suppressHiddenActionViews(reason)
+        suppressHiddenActionViews()
         activity.window.decorView.post {
             if (activity.isFinishing || activity.isDestroyed) return@post
             applyAvmCaptionStyle("$reason/post")
             hideSideActionsWithFlyme("$reason/post")
-            suppressHiddenActionViews("$reason/post")
+            suppressHiddenActionViews()
         }
     }
 
@@ -49,7 +49,6 @@ internal class BlindSpotFlymeWindowChromeController(
                 R.drawable.flyme_avm_small_window_drag,
             )
             setActionState(clazz, dragAction, MINI_WINDOW_ACTION_STATE_NORMAL)
-            AppLog.i(TAG, "apply avm flyme caption style reason=$reason dragAction=$dragAction")
         }.onFailure {
             AppLog.w(TAG, "apply avm flyme caption style failed reason=$reason", it)
         }
@@ -64,7 +63,6 @@ internal class BlindSpotFlymeWindowChromeController(
             hiddenActions.forEach { action ->
                 setActionState(clazz, action, MINI_WINDOW_ACTION_STATE_HIDE)
             }
-            AppLog.i(TAG, "hide avm flyme side actions reason=$reason hidden=$hiddenActions")
         }.onFailure {
             AppLog.w(TAG, "hide avm flyme side actions failed reason=$reason", it)
         }
@@ -106,13 +104,12 @@ internal class BlindSpotFlymeWindowChromeController(
             actionListenerProxy = proxy
             captionManagerClass.getMethod("setMiniWindowActionListener", Context::class.java, listenerClass)
                 .invoke(null, activity, proxy)
-            AppLog.i(TAG, "consume avm flyme hidden action clicks reason=$reason")
         }.onFailure {
             AppLog.w(TAG, "consume avm flyme hidden action clicks failed reason=$reason", it)
         }
     }
 
-    private fun suppressHiddenActionViews(reason: String) {
+    private fun suppressHiddenActionViews() {
         val root = activity.window.decorView
         val hiddenTargets = linkedMapOf<String, View>()
         FLYME_MINI_WINDOW_HIDDEN_VIEW_NAMES.forEach { name ->
@@ -125,17 +122,13 @@ internal class BlindSpotFlymeWindowChromeController(
                 container.findViewById<View>(id)?.let { hiddenTargets["captionId:$name"] = it }
             }
         }
-        val hidden = hiddenTargets.mapNotNull { (name, view) ->
-            if (view.javaClass.name == FLYME_DECOR_CAPTION_VIEW_CLASS) return@mapNotNull null
+        hiddenTargets.values.forEach { view ->
+            if (view.javaClass.name == FLYME_DECOR_CAPTION_VIEW_CLASS) return@forEach
             view.setOnClickListener {}
             view.setOnTouchListener { _, _ -> true }
             view.isClickable = true
             view.isLongClickable = false
             view.visibility = View.GONE
-            "$name/${view.javaClass.simpleName}"
-        }
-        if (hidden.isNotEmpty()) {
-            AppLog.i(TAG, "suppress avm flyme hidden actions reason=$reason hidden=$hidden")
         }
     }
 

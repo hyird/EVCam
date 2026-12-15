@@ -23,7 +23,6 @@ internal object UsbStorageDetector {
             validUntil = 0L
             generation++
         }
-        AppLog.d(TAG, "USB storage detection cache cleared")
     }
 
     fun availableUsbVideoDir(context: Context, childDirName: String): File? =
@@ -87,7 +86,7 @@ internal object UsbStorageDetector {
                 File(mountPoint).takeIf(::isReadableDirectory)
             }.firstOrNull()
         }
-    }.onFailure { AppLog.d(TAG, "read /proc/mounts failed", it) }.getOrNull()
+    }.onFailure { AppLog.w(TAG, "read /proc/mounts failed", it) }.getOrNull()
 
     private fun sdCardFromExternalFilesDirs(context: Context): File? = runCatching {
         context.getExternalFilesDirs(null)
@@ -96,7 +95,7 @@ internal object UsbStorageDetector {
             ?.filterNotNull()
             ?.mapNotNull { dir -> usbRootFromAppDir(dir.absolutePath) }
             ?.firstOrNull { isReadableDirectory(it) }
-    }.onFailure { AppLog.d(TAG, "getExternalFilesDirs USB detection failed", it) }.getOrNull()
+    }.onFailure { AppLog.w(TAG, "getExternalFilesDirs USB detection failed", it) }.getOrNull()
 
     private fun usbRootFromAppDir(path: String): File? {
         val index = path.indexOf("/Android/data/")

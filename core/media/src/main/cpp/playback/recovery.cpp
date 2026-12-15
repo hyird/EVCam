@@ -1,4 +1,5 @@
 #include "staging.h"
+#include "log.h"
 #include "mp4.h"
 #include "recording/recovery_index.h"
 #include "recording/segment_timeline.h"
@@ -9,6 +10,8 @@
 #include <media/NdkMediaMuxer.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
 #include <fcntl.h>
 #include <memory>
 #include <new>
@@ -189,8 +192,13 @@ bool repair(const StagedVideo& file, const mp4::Layout& layout, uint32_t prefix,
 }
 
 void recoverOne(const StagedVideo& file) {
+    const auto started = std::chrono::steady_clock::now();
     const auto layout = mp4::inspect(file.source, file.original.st_size);
-    if (!layout.payload) return;
+    if (!layout.payload) {
+        logWarn("Recovery skipped %s: no media payload (size=%" PRId64 ")",
+                file.name.c_str(), static_cast<int64_t>(file.original.st_size));
+        return;
+    }
     const auto prefix = layout.samples ? extract(file.source, layout.readable, layout.samples) : Extracted{};
     const auto sidecar = file.name + ".recording.idx";
     const int index = openat(file.directory, sidecar.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -199,10 +207,25 @@ void recoverOne(const StagedVideo& file) {
     const bool indexed = index >= 0 && fstat(index, &info) == 0 && S_ISREG(info.st_mode) &&
                          info.st_nlink == 1 && writer::readRecoveryHeader(index, header);
     bool published = false;
-    if (layout.complete && prefix.matches(layout.samples))
+    const char* mode = "none";
+    if (layout.complete && prefix.matches(layout.samples)) {
+        mode = "direct";
         published = file.publish(file.source);
-    else if (prefix.count || indexed)
+    } else if (prefix.count || indexed) {
+        mode = prefix.count ? "extract_remux" : "index_replay";
         published = repair(file, layout, prefix.count, index, header);
+    }
+    const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    if (published) {
+        logInfo("Recovered %s mode=%s size=%" PRId64 "KB samples=%u indexed=%d elapsed=%" PRId64 "ms",
+                file.name.c_str(), mode, static_cast<int64_t>(file.original.st_size >> 10),
+                prefix.count ? prefix.count : layout.samples, indexed ? 1 : 0, elapsedMs);
+    } else {
+        logWarn("Recovery failed %s mode=%s size=%" PRId64 "KB layoutSamples=%u prefix=%u indexed=%d elapsed=%" PRId64 "ms",
+                file.name.c_str(), mode, static_cast<int64_t>(file.original.st_size >> 10),
+                layout.samples, prefix.count, indexed ? 1 : 0, elapsedMs);
+    }
     if (published && indexed) unlinkOpened(file.directory, sidecar.c_str(), index);
     if (index >= 0) close(index);
 }

@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -339,9 +341,22 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_prepareStorage(
         protectedPath = text;
         env->ReleaseStringUTFChars(latest, text);
     }
+    const auto started = std::chrono::steady_clock::now();
     const auto target = writer::spaceTarget(bitrate, duration, reserved, measured, remaining);
-    if (writer::checkSpace(root, target, reserved > 0, protectedPath)) return true;
-    setError("Storage preparation failed for %s: %s", root.c_str(), strerror(errno));
+    CleanupResult cleanup{};
+    const bool ready = writer::checkSpace(root, target, reserved > 0, protectedPath, &cleanup);
+    const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    if (cleanup.count > 0) {
+        logInfo("Storage cleanup in %s: removed=%" PRId64 " freed=%" PRId64 "MB avail=%" PRId64 "MB target=%" PRId64 "MB elapsed=%" PRId64 "ms",
+                root.c_str(), cleanup.count, cleanup.bytes >> 20, cleanup.available >> 20, target >> 20, elapsedMs);
+    } else if (elapsedMs >= 200) {
+        logWarn("Storage prepare slow in %s: ready=%d target=%" PRId64 "MB elapsed=%" PRId64 "ms",
+                root.c_str(), ready ? 1 : 0, target >> 20, elapsedMs);
+    }
+    if (ready) return true;
+    setError("Storage preparation failed for %s (target=%" PRId64 "MB): %s",
+             root.c_str(), target >> 20, strerror(errno));
     return false;
 }
 

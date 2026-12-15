@@ -4,6 +4,7 @@
 #include "encoder_surface.h"
 #include "frame_clock.h"
 #include "scene.h"
+#include "trace.h"
 #include "window_policy.h"
 
 #include <GLES2/gl2ext.h>
@@ -45,6 +46,10 @@ struct Preview {
 struct Camera {
     std::shared_ptr<ImageReaderHandle> input;
     HardwareBufferCache<std::shared_ptr<EglImageSlot>> imageCache;
+    uint64_t imageCacheMisses = 0;
+    uint64_t nextCacheMissWarn = 16;
+    bool bufferFormatLogged = false;
+    Clock::time_point nextFenceWarn{};
     std::shared_ptr<HardwareFrame> currentFrame;
     FrameClock clock;
     InputHealth health;
@@ -52,6 +57,20 @@ struct Camera {
     std::atomic<int64_t> lastSensorNs{0};
     std::array<Preview, 2> previews;
 };
+
+const char* ahbFormatName(uint32_t format) {
+    switch (format) {
+        case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM: return "RGBA_8888";
+        case AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM: return "RGBX_8888";
+        case AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM: return "RGB_888";
+        case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM: return "RGB_565";
+        case AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420: return "YCbCr_420_888";
+        case 0x22: return "IMPLEMENTATION_DEFINED";
+        case 0x11: return "NV21";
+        case 0x32315659: return "YV12";
+        default: return "VENDOR_OR_OTHER";
+    }
+}
 
 bool validSlot(int slot) {
     return slot >= 0 && slot < kCameraCount;
@@ -145,7 +164,17 @@ struct Renderer::Impl {
         }
 
         for (int i = 0; i < kCameraCount; ++i) images[i].lensSlot = i;
-        return scene.initialize(GL_TEXTURE_EXTERNAL_OES, clientVersion);
+        if (!scene.initialize(GL_TEXTURE_EXTERNAL_OES, clientVersion)) return false;
+        const auto* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+        const auto* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        const bool yuvSurfaceExt = hasExtension(eglExts, "EGL_EXT_yuv_surface");
+        const bool yuvImageExt = hasExtension(eglExts, "EGL_EXT_image_dma_buf_import");
+        logInfo("Renderer EGL initialized: gles=%d nativeFence=%d eglWaitSync=%d yuvSurface=%d dmaBuf=%d gpu=\"%s / %s\" ver=\"%s\"",
+                clientVersion, nativeFenceSupported ? 1 : 0, eglWaitSyncSupported ? 1 : 0,
+                yuvSurfaceExt ? 1 : 0, yuvImageExt ? 1 : 0,
+                vendor ? vendor : "?", glRenderer ? glRenderer : "?", version ? version : "?");
+        return true;
     }
 
     bool makeCurrent(EGLSurface surface) {
@@ -257,17 +286,31 @@ struct Renderer::Impl {
         const bool presented = eglSwapBuffers(display, output.surface);
         const auto end = Clock::now();
         const auto elapsed = end - start;
+        const char* target = slot < 0 ? "composite" : secondary ? "secondary" : "primary";
         if (const auto report = output.timing.record(end, elapsed)) {
-            const char* target = slot < 0 ? "composite" : secondary ? "secondary" : "primary";
-            logInfo("EGL swap %s slot=%d count=%u skips=%u p95Us=%" PRId64 " p99Us=%" PRId64 " maxUs=%" PRId64,
-                    target, slot, report->count, report->skips, report->p95Us, report->p99Us, report->maxUs);
+            if (report->p99Us >= 16'000 || report->skips > 0) {
+                logWarn("EGL swap %s slot=%d count=%u skips=%u p95Us=%" PRId64 " p99Us=%" PRId64 " maxUs=%" PRId64,
+                        target, slot, report->count, report->skips, report->p95Us, report->p99Us, report->maxUs);
+            } else {
+                logInfo("EGL swap %s slot=%d count=%u skips=%u p95Us=%" PRId64 " p99Us=%" PRId64 " maxUs=%" PRId64,
+                        target, slot, report->count, report->skips, report->p95Us, report->p99Us, report->maxUs);
+            }
         }
         if (!presented) {
             eglFailure("eglSwapBuffers");
             return failed(output);
         }
         output.retry.presented();
-        if (slot >= 0 && images[slot].online) output.backoff.presented(end, elapsed);
+        if (slot >= 0 && images[slot].online) {
+            const auto transition = output.backoff.presented(end, elapsed);
+            const int64_t swapUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+            if (transition == PreviewBackoff::Transition::Entered) {
+                logWarn("Preview backoff entered: %s slot=%d swapUs=%" PRId64 " delayMs=%" PRId64,
+                        target, slot, swapUs, output.backoff.delayMs());
+            } else if (transition == PreviewBackoff::Transition::Recovered) {
+                logInfo("Preview backoff recovered: %s slot=%d swapUs=%" PRId64, target, slot, swapUs);
+            }
+        }
         return true;
     }
 };
@@ -312,6 +355,10 @@ bool Renderer::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
     auto& camera = r.cameras[slot];
     if (camera.input && camera.input != input) camera.input->disableListener();
     camera.imageCache.clear();
+    camera.imageCacheMisses = 0;
+    camera.nextCacheMissWarn = 16;
+    camera.bufferFormatLogged = false;
+    camera.nextFenceWarn = {};
     camera.currentFrame.reset();
     camera.input = std::move(input);
     camera.clock = {};
@@ -345,6 +392,7 @@ bool Renderer::destroyInput(int slot, const ImageReaderHandle* expected) {
 }
 
 std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
+    ScopedTrace trace("EVCamRender::latch");
     if (!validSlot(slot)) return std::nullopt;
     auto& r = *impl_;
     auto& camera = r.cameras[slot];
@@ -382,16 +430,32 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
             frame->acquireSync = sync;
             if (!(r.eglWaitSyncSupported && ext.waitSyncKHR &&
                   ext.waitSyncKHR(r.display, sync, 0) == EGL_TRUE)) {
+                const auto waitStart = Clock::now();
                 if (ext.clientWaitSyncKHR) {
                     ext.clientWaitSyncKHR(r.display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
                                           2'000'000'000ULL);
                 }
+                const auto waitEnd = Clock::now();
+                const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                    waitEnd - waitStart).count();
+                if (waitUs >= 5'000 && waitEnd >= camera.nextFenceWarn) {
+                    logWarn("Camera %d ISP fence CPU clientWait: %" PRId64 " us", slot, waitUs);
+                    camera.nextFenceWarn = waitEnd + std::chrono::seconds(5);
+                }
                 ext.destroySyncKHR(r.display, std::exchange(frame->acquireSync, EGL_NO_SYNC_KHR));
             }
         } else {
+            const auto waitStart = Clock::now();
             pollfd pfd{.fd = fenceFd, .events = POLLIN, .revents = 0};
             TEMP_FAILURE_RETRY(poll(&pfd, 1, 2000));
             close(fenceFd);
+            const auto waitEnd = Clock::now();
+            const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                waitEnd - waitStart).count();
+            if (waitUs >= 5'000 && waitEnd >= camera.nextFenceWarn) {
+                logWarn("Camera %d ISP fence poll fallback: %" PRId64 " us", slot, waitUs);
+                camera.nextFenceWarn = waitEnd + std::chrono::seconds(5);
+            }
         }
     }
 
@@ -405,7 +469,21 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
         setError("Camera %d AImage_getHardwareBuffer failed", slot);
         return std::nullopt;
     }
+    if (!camera.bufferFormatLogged) {
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahb, &desc);
+        camera.bufferFormatLogged = true;
+        logInfo("Camera %d AHardwareBuffer: %ux%u stride=%u layers=%u format=0x%x(%s) usage=0x%" PRIx64,
+                slot, desc.width, desc.height, desc.stride, desc.layers,
+                desc.format, ahbFormatName(desc.format), static_cast<uint64_t>(desc.usage));
+    }
     auto cachedSlot = camera.imageCache.findOrCreate(ahb, [&]() -> std::shared_ptr<EglImageSlot> {
+        ++camera.imageCacheMisses;
+        if (camera.imageCacheMisses >= camera.nextCacheMissWarn) {
+            logWarn("Camera %d EGLImage cache churn: misses=%" PRIu64 " hits=%" PRIu64,
+                    slot, camera.imageCacheMisses, static_cast<uint64_t>(camera.imageCache.hits()));
+            camera.nextCacheMissWarn *= 2;
+        }
         const EGLClientBuffer clientBuf = ext.getNativeClientBufferANDROID(ahb);
         if (!clientBuf) {
             eglFailure("eglGetNativeClientBufferANDROID");
@@ -510,6 +588,7 @@ bool Renderer::hasPreview(int slot) const {
 bool Renderer::hasComposite() const { return impl_->composite.window != nullptr; }
 
 bool Renderer::renderPreview(int slot, bool redraw) {
+    ScopedTrace trace("EVCamRender::renderPreview");
     if (!validSlot(slot)) return false;
     auto& r = *impl_;
     auto& camera = r.cameras[slot];
@@ -541,6 +620,7 @@ bool Renderer::renderPreview(int slot, bool redraw) {
 }
 
 bool Renderer::renderComposite() {
+    ScopedTrace trace("EVCamRender::renderComposite");
     auto& r = *impl_;
     if (!r.begin(r.composite)) return false;
     r.scene.render(r.images);

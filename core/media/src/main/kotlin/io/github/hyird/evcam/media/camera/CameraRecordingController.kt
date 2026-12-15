@@ -23,6 +23,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 /** One request may outlive several writers. Only the control dispatcher changes ownership. */
 internal class CameraRecordingController(
@@ -74,10 +75,12 @@ internal class CameraRecordingController(
         val active = session ?: return
         active.confirmDestination()
         if (route.eject(ejectedRoot, active.current, active.destination, SystemClock.elapsedRealtime())) {
+            AppLog.w(TAG, "USB removed ($ejectedRoot), interrupting recording on ${active.current.directory}")
             finish()
             retry(RecordingNotice.UsbRemoved, 0)
         } else if (route.affected(ejectedRoot, active.destination)) {
             // Withdraw a previously queued switch immediately, before the next sync sample.
+            AppLog.i(TAG, "USB removed ($ejectedRoot), withdrawing queued switch to ${active.destination.directory}")
             active.destination = active.current
             active.configureNext()
         }
@@ -122,7 +125,7 @@ internal class CameraRecordingController(
             RecordingPhase.RECOVERING -> RecordingNotice.WriteStalled
             else -> null
         }
-        current.update(config, stats, now)
+        current.update(config, stats, slots, now)
     }
 
     private fun cancelProbe() {
@@ -138,10 +141,18 @@ internal class CameraRecordingController(
         val reserved = reserve
         probe = control.async {
             if (encoders.isEmpty()) {
+                val discoverStart = SystemClock.elapsedRealtime()
                 val profiles = withContext(Dispatchers.IO) {
                     EncodingProfiles(config.size.width, config.size.height, fps, config.codec).discover()
                 }
                 encoders = history.filter(profiles)
+                val first = encoders.firstOrNull()
+                AppLog.perf(
+                    TAG,
+                    "discoverEncoders",
+                    SystemClock.elapsedRealtime() - discoverStart,
+                    "size=${config.size.width}x${config.size.height} codec=${config.codec} found=${encoders.size} selected=${first?.codecName ?: "none"} dual=${first?.dual ?: false}",
+                )
             }
             val profile = encoders.firstOrNull() ?: return@async null
             StoragePreparation.prepare(context, location, checked, plan?.bitrate ?: profile.bitrate,
@@ -164,6 +175,7 @@ internal class CameraRecordingController(
                 current.preparedSegment = -1
                 nextProbe = 0
             } else if (!result.writable) {
+                AppLog.w(TAG, "Active recording storage unwritable: ${current.current.directory}")
                 finish()
                 storageFailure(current.current)
                 return false
@@ -172,6 +184,7 @@ internal class CameraRecordingController(
                 // alternative USB volume can be deferred without leaving internal storage.
                 current.destination = if (!result.ready && result.target.location == StorageLocation.USB &&
                     current.current.location != StorageLocation.USB) {
+                    AppLog.w(TAG, "Deferred USB switch: ${result.target.directory} not ready, staying on ${current.current.location}")
                     route.usbFailed(now)
                     current.current
                 } else result.target
@@ -200,6 +213,7 @@ internal class CameraRecordingController(
         probe = null
         val prepared = pending.await()
         if (prepared == null) {
+            AppLog.e(TAG, "No supported encoder for ${config.size.width}x${config.size.height} codec=${config.codec}")
             retry(RecordingNotice.UnsupportedEncoder(config.size.width, config.size.height), RETRY_MS)
             return
         }
@@ -272,6 +286,7 @@ internal class CameraRecordingController(
     }
 
     fun stop() {
+        if (session != null) AppLog.i(TAG, "Recording stop requested")
         finish()
         notice = null
         phase = RecordingPhase.IDLE
@@ -310,10 +325,16 @@ internal class CameraRecordingController(
         private var queued = current
         private var requestedBitrate = profile.bitrate
         private var nextRequest = 0L
-        private var nextReport = progress.startedAt + 10_000L
+        private var lastReportAt = progress.startedAt
+        private var lastStats = RecordingMetrics(0, 0, 0, 0, 0, 0, profile.bitrate)
+        private var nextReport = progress.startedAt + REPORT_INTERVAL_MS
 
         fun confirmDestination() {
-            if (queued != current && native.usingDirectory(queued.directory)) current = queued
+            if (queued != current && native.usingDirectory(queued.directory)) {
+                val previous = current
+                current = queued
+                AppLog.i(TAG, "Recording destination switched: ${previous.location}->${current.location} (${current.directory})")
+            }
         }
 
         fun configureNext() {
@@ -322,7 +343,7 @@ internal class CameraRecordingController(
             changePending = false
         }
 
-        fun update(config: RecordingConfig, stats: RecordingMetrics, now: Long) {
+        fun update(config: RecordingConfig, stats: RecordingMetrics, slots: List<CameraSlot>, now: Long) {
             segment = stats.segmentIndex + 1
             bitrate = stats.bitrate
             val next = profile.adjustedBitrate(bitrate, progress.fps)
@@ -332,12 +353,63 @@ internal class CameraRecordingController(
                 nextRequest = now + RETRY_MS
             }
             if (now >= nextReport) {
-                AppLog.d(TAG, "${profile.codecName} dual=${profile.dual} ${current.location} fps=${progress.fps} $stats")
-                nextReport = now + 10_000L
+                reportWindow(stats, slots, now)
+                nextReport = now + REPORT_INTERVAL_MS
             }
             if (!changePending && queued == destination) return
             durationMs = config.segmentDurationMs
             configureNext()
+        }
+
+        private fun reportWindow(stats: RecordingMetrics, slots: List<CameraSlot>, now: Long) {
+            val elapsedMs = (now - lastReportAt).coerceAtLeast(1L)
+            val dReq = (stats.requestedFrames - lastStats.requestedFrames).coerceAtLeast(0L)
+            val dRen = (stats.renderedFrames - lastStats.renderedFrames).coerceAtLeast(0L)
+            val dWr = (stats.writtenSamples - lastStats.writtenSamples).coerceAtLeast(0L)
+            val dDrop = (stats.droppedFrames - lastStats.droppedFrames).coerceAtLeast(0L)
+            val dGop = (stats.gopRejected - lastStats.gopRejected).coerceAtLeast(0L)
+            val dLate = (stats.lateRejected - lastStats.lateRejected).coerceAtLeast(0L)
+            val dBacklog = (stats.backlogRejected - lastStats.backlogRejected).coerceAtLeast(0L)
+            val dBytes = (stats.bytesWritten - lastStats.bytesWritten).coerceAtLeast(0L)
+            val dIoMs = (stats.ioUs - lastStats.ioUs).coerceAtLeast(0L) / 1_000L
+            val dGopWaitMs = (stats.gopWaitUs - lastStats.gopWaitUs).coerceAtLeast(0L) / 1_000L
+            val windowFps = dWr * 1000.0 / elapsedMs
+            val actualKbps = dBytes * 8L / elapsedMs
+            val targetKbps = stats.bitrate / 1000
+            val cameras = slots.joinToString(" ") { slot ->
+                if (slot.live) "${slot.spec.name}:${String.format(Locale.US, "%.1f", slot.fps)}"
+                else "${slot.spec.name}:off"
+            }
+            val message = String.format(
+                Locale.US,
+                "perf %s dual=%b %s seg=#%d fps=%.1f kbps=%d/%d req=%d ren=%d wr=%d drop=%d(gop=%d,late=%d,backlog=%d) io=%dms sync=%dms rot=%dms gopWait=%dms cams=[%s]",
+                profile.codecName,
+                profile.dual,
+                current.location,
+                stats.segmentIndex + 1,
+                windowFps,
+                actualKbps,
+                targetKbps,
+                dReq,
+                dRen,
+                dWr,
+                dDrop,
+                dGop,
+                dLate,
+                dBacklog,
+                dIoMs,
+                stats.syncUs / 1_000L,
+                stats.rotationUs / 1_000L,
+                dGopWaitMs,
+                cameras,
+            )
+            val degraded = (dReq > 0 && dDrop * 20 >= dReq) ||
+                dIoMs * 5 >= elapsedMs ||
+                stats.syncUs >= 150_000L ||
+                stats.rotationUs >= 500_000L
+            if (degraded) AppLog.w(TAG, message) else AppLog.i(TAG, message)
+            lastReportAt = now
+            lastStats = stats
         }
     }
 
@@ -345,6 +417,7 @@ internal class CameraRecordingController(
         const val TAG = "CameraRecording"
         const val RETRY_MS = 5_000L
         const val PROBE_MS = 5_000L
+        const val REPORT_INTERVAL_MS = 30_000L
         val lifetime = RecordingLifetime(PlaybackCacheMaintainer::setRecordingActive)
         val history = EncoderHistory()
     }

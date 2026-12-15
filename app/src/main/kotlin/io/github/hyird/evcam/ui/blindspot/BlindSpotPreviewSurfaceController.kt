@@ -45,12 +45,15 @@ internal class BlindSpotPreviewSurfaceController(
         val startedMs = SystemClock.elapsedRealtime()
         runCatching { surfaceTexture.setDefaultBufferSize(size.width, size.height) }
             .onSuccess {
-                AppLog.perf(
-                    "BlindSpotPerf",
-                    "setBufferSize",
-                    SystemClock.elapsedRealtime() - startedMs,
-                    "index=$index size=${size.width}x${size.height}"
-                )
+                val elapsedMs = SystemClock.elapsedRealtime() - startedMs
+                if (elapsedMs >= 5L) {
+                    AppLog.perf(
+                        "BlindSpotPerf",
+                        "setBufferSize",
+                        elapsedMs,
+                        "index=$index size=${size.width}x${size.height}"
+                    )
+                }
             }
             .onFailure {
                 AppLog.w(

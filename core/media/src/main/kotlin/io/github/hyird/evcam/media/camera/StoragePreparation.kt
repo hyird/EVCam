@@ -1,6 +1,7 @@
 package io.github.hyird.evcam.media.camera
 
 import android.content.Context
+import android.os.SystemClock
 import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.recording.RecordingMetrics
 import io.github.hyird.evcam.platform.log.AppLog
@@ -37,6 +38,7 @@ internal class StoragePreparation(
         ): StoragePreparation = withContext(
             if (location == StorageLocation.USB || current?.location == StorageLocation.USB) removable else local,
         ) {
+            val startedMs = SystemClock.elapsedRealtime()
             val target = StoragePathHelper.recordingTarget(context, location)
             val writable = current?.location != StorageLocation.USB || current.directory.canWrite()
             ensureActive()
@@ -49,6 +51,15 @@ internal class StoragePreparation(
                     stats?.observedBytesPerSecond ?: 0L, remaining, latestPath).also {
                     if (!it) AppLog.w("RecordingStorage", GlesNative.getLastError())
                 }
+            }
+            val elapsedMs = SystemClock.elapsedRealtime() - startedMs
+            if (elapsedMs >= 200L) {
+                AppLog.perf(
+                    "RecordingStorage",
+                    "prepareSlow",
+                    elapsedMs,
+                    "location=${target.location} writable=$writable ready=$ready dir=${target.directory}",
+                )
             }
             StoragePreparation(target, current, writable, ready)
         }

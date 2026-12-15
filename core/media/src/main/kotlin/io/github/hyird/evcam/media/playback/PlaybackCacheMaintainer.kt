@@ -92,11 +92,14 @@ object PlaybackCacheMaintainer {
         if (!maintenance.requestRecovery()) return
         process.launch(recovery) {
             maintenance.beginRecovery()
+            val startedMs = SystemClock.elapsedRealtime()
             try {
                 requests.attempt(Unit) {
                     if (NativePlayback.isLoaded) NativePlayback.recover(PlaybackListCache.videoRoots(app))
                 }
             } finally {
+                val elapsedMs = SystemClock.elapsedRealtime() - startedMs
+                if (elapsedMs >= 50L) AppLog.perf(TAG, "recoverRecordings", elapsedMs)
                 maintenance.finishRecovery()
                 refresh(app, Refresh.RECOVERY)
             }
@@ -111,7 +114,6 @@ object PlaybackCacheMaintainer {
             val requested = maintenance.beginRefresh(SystemClock.elapsedRealtime()) ?: return@launch
             try {
                 if (requests.attempt(false) { cache.refresh(app) }) {
-                    AppLog.d(TAG, "Playback cache refreshed ($requested)")
                     changeEvents.tryEmit(PlaybackChange.VIDEOS)
                 }
             } finally {
@@ -138,18 +140,37 @@ object PlaybackCacheMaintainer {
 
     suspend fun setLocked(context: Context, file: File, locked: Boolean): Boolean {
         val app = context.applicationContext
-        return edit(PlaybackChange.VIDEOS) { cache.setLocked(app, file, locked) }
+        return edit(PlaybackChange.VIDEOS) {
+            cache.setLocked(app, file, locked).also { ok ->
+                if (ok) AppLog.i(TAG, "Video lock changed: ${file.name} locked=$locked")
+                else AppLog.w(TAG, "Video lock failed: ${file.name} locked=$locked")
+            }
+        }
     }
 
     suspend fun deleteVideo(context: Context, file: File): Boolean {
         val app = context.applicationContext
-        return edit(PlaybackChange.VIDEOS) { cache.deleteVideo(app, file) }
+        return edit(PlaybackChange.VIDEOS) {
+            cache.deleteVideo(app, file).also { ok ->
+                if (ok) AppLog.i(TAG, "Video deleted: ${file.name}")
+                else AppLog.w(TAG, "Video delete failed: ${file.name}")
+            }
+        }
     }
 
     suspend fun saveSnapshot(context: Context, file: File, positionMs: Int): Boolean {
         val app = context.applicationContext
         return edit(PlaybackChange.PHOTOS) {
-            PlaybackImages.saveSnapshot(app, file, positionMs).also { if (it) photoRevision++ }
+            val startedMs = SystemClock.elapsedRealtime()
+            PlaybackImages.saveSnapshot(app, file, positionMs).also { ok ->
+                val elapsedMs = SystemClock.elapsedRealtime() - startedMs
+                if (ok) {
+                    photoRevision++
+                    AppLog.perf(TAG, "saveSnapshot", elapsedMs, "video=${file.name} posMs=$positionMs")
+                } else {
+                    AppLog.w(TAG, "Snapshot failed: ${file.name} posMs=$positionMs elapsed=${elapsedMs}ms")
+                }
+            }
         }
     }
 

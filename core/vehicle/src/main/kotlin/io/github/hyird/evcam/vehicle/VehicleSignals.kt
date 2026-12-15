@@ -27,6 +27,7 @@ class VehicleSignals internal constructor(
     private val worker: CoroutineDispatcher,
     private val open: (VehicleInputs, () -> Boolean) -> VehicleStream,
     private val warn: (String) -> Unit,
+    private val info: (String) -> Unit = {},
 ) : AutoCloseable {
     constructor(scope: CoroutineScope, onTurnSignal: (String, Boolean) -> Unit, onCustomKey: () -> Unit) : this(
         scope,
@@ -35,6 +36,7 @@ class VehicleSignals internal constructor(
         Dispatchers.IO.limitedParallelism(1),
         ::GrpcVehicleStream,
         { AppLog.w("VehicleSignals", it) },
+        { AppLog.i("VehicleSignals", it) },
     )
 
     // Identity, not value equality: a quick sleep/wake must still invalidate the old subscription.
@@ -110,6 +112,9 @@ class VehicleSignals internal constructor(
                 warn("Vehicle stream stopped: $status")
                 return
             }
+            if (!status.isOk) {
+                warn("Vehicle stream disconnected ($status), retrying in ${request.retryMs}ms")
+            }
             delay(request.retryMs)
             request.retryMs = (request.retryMs * 2).coerceAtMost(MAX_RETRY_MS)
         }
@@ -118,9 +123,14 @@ class VehicleSignals internal constructor(
     private suspend fun listen(request: Request, stream: VehicleStream): Status = coroutineScope {
         transport({ return@coroutineScope it }) { stream.start() }
         val snapshots = launch { requestSnapshot(request, stream) }
+        var connected = false
         try {
             while (isActive && requested.value === request) {
                 val batch = transport({ return@coroutineScope it }) { stream.next() } ?: break
+                if (!connected) {
+                    connected = true
+                    info("Vehicle stream connected")
+                }
                 request.retryMs = INITIAL_RETRY_MS
                 val actions = events.accept(batch)
                 if (actions.isEmpty()) continue

@@ -104,7 +104,6 @@ class SignalSettingsSection(
                 return false
             }
             writer(switch.isChecked, inputPropId)
-            AppLog.i(TAG, "$logPrefix enabled=${switch.isChecked} propId=$inputPropId")
             if (showToast) Toast.makeText(activity, successToast, Toast.LENGTH_SHORT).show()
             return true
         }

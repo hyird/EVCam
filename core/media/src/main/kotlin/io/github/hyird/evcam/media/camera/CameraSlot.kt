@@ -26,6 +26,8 @@ internal class CameraSlot(
     private var camera = 0L
     private val monitor = InputMonitor()
     private var advertisedFps = 0
+    private var openedAtMs = 0L
+    private var firstFrameLogged = false
     val live get() = monitor.live
     val fps get() = monitor.fps
     val rateHint get() = monitor.rateHint(advertisedFps)
@@ -37,7 +39,13 @@ internal class CameraSlot(
         if (transition?.isCompleted == false) return
         val latched = metrics.latched(index)
         if (camera != 0L) {
-            if (!monitor.stalled(now, metrics.online(index), latched)) return
+            if (!monitor.stalled(now, metrics.online(index), latched)) {
+                if (!firstFrameLogged && monitor.live && openedAtMs > 0L) {
+                    firstFrameLogged = true
+                    AppLog.perf(TAG, "firstFrame", now - openedAtMs, "${spec.name}/${spec.cameraId}")
+                }
+                return
+            }
             AppLog.w(TAG, "No fresh frames: ${spec.name}/${spec.cameraId}")
             monitor.failed(now)
             transition = control.launch { releaseCamera() }
@@ -45,7 +53,13 @@ internal class CameraSlot(
             transition = control.launch {
                 open(manager, requestedSize)
                 val finishedAt = SystemClock.elapsedRealtime()
-                if (camera != 0L) monitor.opened(finishedAt, latched) else monitor.failed(finishedAt)
+                if (camera != 0L) {
+                    openedAtMs = finishedAt
+                    firstFrameLogged = false
+                    monitor.opened(finishedAt, latched)
+                } else {
+                    monitor.failed(finishedAt)
+                }
             }
         }
     }
@@ -68,6 +82,7 @@ internal class CameraSlot(
             return
         }
         unsupportedSize = null
+        val openStartedMs = SystemClock.elapsedRealtime()
         try {
             withContext(hardware) {
                 // Record ownership before the cancellable dispatch back. close() joins
@@ -84,7 +99,15 @@ internal class CameraSlot(
                     AppLog.e(TAG, "Cannot open ${spec.name}/${spec.cameraId}: ${compositor.lastError()}")
                 }
             }
-            if (camera != 0L) advertisedFps = inputConfig.rateHint
+            if (camera != 0L) {
+                advertisedFps = inputConfig.rateHint
+                AppLog.perf(
+                    TAG,
+                    "openCamera",
+                    SystemClock.elapsedRealtime() - openStartedMs,
+                    "${spec.name}/${spec.cameraId} size=$requestedSize fps=${inputConfig.minFps}-${inputConfig.maxFps}",
+                )
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: RuntimeException) {

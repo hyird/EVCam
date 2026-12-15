@@ -2,6 +2,7 @@
 
 #include "recording/gop_order.h"
 #include "recording/segment_writer.h"
+#include "trace.h"
 #include "window_policy.h"
 
 #include <GLES2/gl2ext.h>
@@ -9,6 +10,7 @@
 #include <pthread.h>
 #include <sys/resource.h>
 
+#include <cinttypes>
 #include <cstring>
 #include <system_error>
 #include <utility>
@@ -26,6 +28,20 @@ void storeFlippedRgba(SegmentWriter& writer, const uint8_t* src) {
                     src + static_cast<std::size_t>(kH - 1 - row) * kStride, kStride);
     }
     writer.setThumbnail(std::move(topDown));
+}
+
+const char* windowFormatName(int format) {
+    switch (format) {
+        case 1: return "RGBA_8888";
+        case 2: return "RGBX_8888";
+        case 3: return "RGB_888";
+        case 4: return "RGB_565";
+        case 0x11: return "NV21";
+        case 0x22: return "IMPLEMENTATION_DEFINED";
+        case 0x23: return "YCbCr_420_888";
+        case 0x32315659: return "YV12";
+        default: return format < 0 ? "UNKNOWN" : "VENDOR_OR_NV12_AFBC";
+    }
 }
 
 EGLint configAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint fallback = 0) {
@@ -180,6 +196,7 @@ bool EncoderSurface::ensureThumbnailTarget() {
 
 void EncoderSurface::harvestThumbnail(SegmentWriter& writer, bool wait) {
     if (!thumbSync_) return;
+    ScopedTrace trace("EVCamEncode::harvestThumbnail");
     const GLbitfield flags = wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0;
     const GLuint64 timeout = wait ? 200'000'000ULL : 0;
     const GLenum status = glClientWaitSync(thumbSync_, flags, timeout);
@@ -193,11 +210,14 @@ void EncoderSurface::harvestThumbnail(SegmentWriter& writer, bool wait) {
             glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         }
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    } else if (wait && status == GL_TIMEOUT_EXPIRED) {
+        logWarn("Thumbnail PBO readback timed out");
     }
     while (glGetError() != GL_NO_ERROR) {}
 }
 
 void EncoderSurface::startThumbnailReadback(SegmentWriter& writer, const CameraImages& images) {
+    ScopedTrace trace("EVCamEncode::thumbnail");
     if (thumbSync_) harvestThumbnail(writer, true);
     if (!ensureThumbnailTarget()) return;
     constexpr int kW = SegmentWriter::kThumbnailWidth;
@@ -221,8 +241,14 @@ void EncoderSurface::startThumbnailReadback(SegmentWriter& writer, const CameraI
         }
         while (glGetError() != GL_NO_ERROR) {}
     } else {
+        const auto start = SwapTiming::Clock::now();
         thumbScratch_.resize(SegmentWriter::kThumbnailBytes);
         glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, thumbScratch_.data());
+        const int64_t elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            SwapTiming::Clock::now() - start).count();
+        if (elapsedUs >= 20'000) {
+            logWarn("Thumbnail sync glReadPixels slow: %" PRId64 " us", elapsedUs);
+        }
         if (glGetError() == GL_NO_ERROR) storeFlippedRgba(writer, thumbScratch_.data());
         else while (glGetError() != GL_NO_ERROR) {}
     }
@@ -231,6 +257,8 @@ void EncoderSurface::startThumbnailReadback(SegmentWriter& writer, const CameraI
 }
 
 bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame) {
+    ScopedTrace trace("EVCamEncode::present");
+    const auto presentStart = SwapTiming::Clock::now();
     if (thumbSync_) harvestThumbnail(writer, false);
     auto& capture = frame.image;
     const auto& ext = EglExt::get();
@@ -249,7 +277,16 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
                 if (!(eglWaitSyncSupported_ && ext.waitSyncKHR &&
                       ext.waitSyncKHR(display_, hw.acquireSync, 0) == EGL_TRUE) &&
                     ext.clientWaitSyncKHR) {
+                    const auto waitStart = SwapTiming::Clock::now();
                     ext.clientWaitSyncKHR(display_, hw.acquireSync, 0, 2'000'000'000ULL);
+                    const auto waitEnd = SwapTiming::Clock::now();
+                    const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        waitEnd - waitStart).count();
+                    ++cpuSyncWaits_;
+                    if (waitUs >= 5'000 && waitEnd >= nextSlowWarn_) {
+                        logWarn("Encode ISP fence CPU clientWait: slot=%d %" PRId64 " us", i, waitUs);
+                        nextSlowWarn_ = waitEnd + std::chrono::seconds(5);
+                    }
                 }
             }
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTextures_[i]);
@@ -267,13 +304,42 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
     auto read = GpuFence::create(display_, clientVersion_);
     if (!read) return false;
     // BufferQueue backpressure belongs exclusively to this thread.
+    const auto swapStart = SwapTiming::Clock::now();
     if (!eglSwapBuffers(display_, surface)) {
         eglFailure("eglSwapBuffers (encoder)");
         read.destroy(display_);
         return false;
     }
+    const auto presentEnd = SwapTiming::Clock::now();
+    const int64_t swapUs = std::chrono::duration_cast<std::chrono::microseconds>(presentEnd - swapStart).count();
+    swapMaxUs_ = std::max(swapMaxUs_, swapUs);
     capture.readFence = read;
     ++presented_;
+    if (const auto report = presentTiming_.record(presentEnd, presentEnd - presentStart)) {
+        const int64_t curSkipped = skipped_.load(std::memory_order_relaxed);
+        const int64_t curGop = gopRejected_.load(std::memory_order_relaxed);
+        const int64_t curBacklog = backlogRejected_.load(std::memory_order_relaxed);
+        const int64_t dSkipped = curSkipped - lastReportedSkipped_;
+        const int64_t dGop = curGop - lastReportedGopRej_;
+        const int64_t dBacklog = curBacklog - lastReportedBacklogRej_;
+        lastReportedSkipped_ = curSkipped;
+        lastReportedGopRej_ = curGop;
+        lastReportedBacklogRej_ = curBacklog;
+        const bool degraded = dSkipped > 0 || dGop > 0 || dBacklog > 0 ||
+                              report->p99Us >= 25'000 || fenceMaxUs_ >= 30'000;
+        if (degraded) {
+            logWarn("Encode perf: count=%u skipped=%" PRId64 " gopRej=%" PRId64 " backlogRej=%" PRId64
+                    " presentP95Us=%" PRId64 " presentP99Us=%" PRId64 " presentMaxUs=%" PRId64
+                    " swapMaxUs=%" PRId64 " fenceMaxUs=%" PRId64 " cpuSync=%" PRId64,
+                    report->count, dSkipped, dGop, dBacklog, report->p95Us, report->p99Us, report->maxUs,
+                    swapMaxUs_, fenceMaxUs_, cpuSyncWaits_);
+        } else {
+            logInfo("Encode perf: count=%u presentP95Us=%" PRId64 " presentP99Us=%" PRId64
+                    " presentMaxUs=%" PRId64 " swapMaxUs=%" PRId64 " fenceMaxUs=%" PRId64,
+                    report->count, report->p95Us, report->p99Us, report->maxUs, swapMaxUs_, fenceMaxUs_);
+        }
+        swapMaxUs_ = fenceMaxUs_ = cpuSyncWaits_ = 0;
+    }
     return true;
 }
 
@@ -350,11 +416,27 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
                     current = true;
                     auto* primary = writer.window(0);
                     const int activeFormat = primary ? ANativeWindow_getFormat(primary) : -1;
-                    logInfo("Encoder EGL config: tier=%d rgb=%d/%d/%d alpha=%d yuv=%d visual=0x%x "
-                            "windowFormat=0x%x->0x%x rgbaFallback=%d",
-                            candidate.tier(initialFormat), candidate.red, candidate.green, candidate.blue,
-                            candidate.alpha, candidate.colorBufferType == kEglYuvBufferExt ? 1 : 0,
-                            candidate.visualId, initialFormat, activeFormat, candidate.alpha > 0 ? 1 : 0);
+                    const bool rgbaFallback = candidate.alpha > 0 || activeFormat == 1;
+                    const int yuvCount = static_cast<int>(std::count_if(
+                        candidates.begin(), candidates.end(),
+                        [](const EncoderConfigAttr& c) { return c.colorBufferType == kEglYuvBufferExt; }));
+                    if (rgbaFallback) {
+                        logWarn("Encoder EGL config (RGBA fallback): tier=%d rgb=%d/%d/%d alpha=%d yuv=%d(avail=%d) "
+                                "visual=0x%x(%s) windowFormat=0x%x(%s)->0x%x(%s)",
+                                candidate.tier(initialFormat), candidate.red, candidate.green, candidate.blue,
+                                candidate.alpha, candidate.colorBufferType == kEglYuvBufferExt ? 1 : 0, yuvCount,
+                                candidate.visualId, windowFormatName(candidate.visualId),
+                                initialFormat, windowFormatName(initialFormat),
+                                activeFormat, windowFormatName(activeFormat));
+                    } else {
+                        logInfo("Encoder EGL config (native/YUV/RGBX): tier=%d rgb=%d/%d/%d alpha=%d yuv=%d(avail=%d) "
+                                "visual=0x%x(%s) windowFormat=0x%x(%s)->0x%x(%s)",
+                                candidate.tier(initialFormat), candidate.red, candidate.green, candidate.blue,
+                                candidate.alpha, candidate.colorBufferType == kEglYuvBufferExt ? 1 : 0, yuvCount,
+                                candidate.visualId, windowFormatName(candidate.visualId),
+                                initialFormat, windowFormatName(initialFormat),
+                                activeFormat, windowFormatName(activeFormat));
+                    }
                     break;
                 }
                 failedOp = "eglMakeCurrent (encoder)";
@@ -405,8 +487,18 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
         const auto finish = [this](Frames::Frame& frame) {
             bool ok = true;
             if (frame.image.readFence) {
+                ScopedTrace fenceTrace("EVCamEncode::fenceWait");
+                const auto waitStart = SwapTiming::Clock::now();
                 auto fence = std::exchange(frame.image.readFence, {});
                 ok = fence.clientWait(display_, 2'000'000'000ULL);
+                const auto waitEnd = SwapTiming::Clock::now();
+                const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                    waitEnd - waitStart).count();
+                fenceMaxUs_ = std::max(fenceMaxUs_, waitUs);
+                if (waitUs >= 30'000 && waitEnd >= nextSlowWarn_) {
+                    logWarn("Encode readFence wait slow: %" PRId64 " us", waitUs);
+                    nextSlowWarn_ = waitEnd + std::chrono::seconds(5);
+                }
             }
             frame.image.clear(display_);
             return ok;

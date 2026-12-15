@@ -24,6 +24,13 @@ void setError(const char* format, ...) {
     __android_log_write(ANDROID_LOG_ERROR, kTag, message.data());
 }
 
+void logWarn(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    __android_log_vprint(ANDROID_LOG_WARN, kTag, format, args);
+    va_end(args);
+}
+
 void logInfo(const char* format, ...) {
     va_list args;
     va_start(args, format);

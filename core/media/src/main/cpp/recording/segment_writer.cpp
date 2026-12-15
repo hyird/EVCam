@@ -9,6 +9,7 @@
 #include "segment_file.h"
 #include "segment_space.h"
 #include "segment_timeline.h"
+#include "trace.h"
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
@@ -20,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -87,7 +89,10 @@ bool validateSegment(int fd, int64_t mediaBytes, uint32_t expectedSamples) {
     const auto layout = mp4::inspect(fd, file.st_size);
     if (file.st_size < mediaBytes || !layout.complete || !layout.startsWithSync ||
         layout.samples != expectedSamples) {
-        setError("Invalid MP4: incomplete media or missing video sync sample");
+        setError("Invalid MP4: size=%" PRId64 " mediaBytes=%" PRId64 " complete=%d sync=%d samples=%u expected=%u",
+                 static_cast<int64_t>(file.st_size), mediaBytes,
+                 layout.complete ? 1 : 0, layout.startsWithSync ? 1 : 0,
+                 layout.samples, expectedSamples);
         return false;
     }
     return true;
@@ -144,7 +149,10 @@ struct SegmentWriter::Impl {
     Muxer muxer;
     ssize_t track = -1;
     uint32_t segmentSamples = 0;
-    int64_t segmentBytes = 0, hintedBytes = 0, firstUs = 0, checkpointUs = 0, nextEstimateUs = 0;
+    int64_t segmentBytes = 0, hintedBytes = 0, firstUs = 0, lastSegmentUs = 0, checkpointUs = 0, nextEstimateUs = 0;
+    int64_t segMaxWriteUs = 0, segMaxSyncUs = 0;
+    std::size_t segMaxQueueDepth = 0, segMaxQueueBytes = 0;
+    Clock::time_point nextQueueFullWarn{}, nextSlowIoWarn{};
 
     void enter(Stage value) { stage.store(value, std::memory_order_relaxed); }
 
@@ -191,7 +199,14 @@ struct SegmentWriter::Impl {
             setError("AMediaCodec_createInputSurface failed: %d", status);
             return false;
         }
-        return check(AMediaCodec_start(codec.get()), "AMediaCodec_start");
+        if (!check(AMediaCodec_start(codec.get()), "AMediaCodec_start")) return false;
+        Format inputFormat(AMediaCodec_getInputFormat(codec.get()));
+        const int32_t winFmt = ANativeWindow_getFormat(lane.surface.get());
+        const char* inStr = inputFormat ? AMediaFormat_toString(inputFormat.get()) : nullptr;
+        logInfo("Encoder started: codec=%s mime=%s surfaceFormat=0x%x inputFormat=%s",
+                config.codecName.empty() ? "default" : config.codecName.c_str(),
+                mime, winFmt, inStr ? inStr : "(null)");
+        return true;
     }
 
     bool start(const RecordingConfig& config) {
@@ -264,6 +279,9 @@ struct SegmentWriter::Impl {
                 timeline.requireSync();
             }
         }
+        const char* outStr = AMediaFormat_toString(next.get());
+        logInfo("Encoder output format: %dx%d csd0=%zu csd1=%zu format=%s",
+                actualWidth, actualHeight, buffers[0].size, buffers[1].size, outStr ? outStr : "(null)");
         outputFormat = std::move(next);
         csd = buffers;
         lane.formatted = true;
@@ -297,6 +315,8 @@ struct SegmentWriter::Impl {
 
     bool finishSegment(std::optional<int64_t> nextStartUs = std::nullopt) {
         if (!muxer) return true;
+        ScopedTrace trace("EVCamMux::finishSegment");
+        const auto finishStart = Clock::now();
         enter(Stage::Index);
         if (!flushIndex()) {
             muxer.reset();
@@ -304,18 +324,46 @@ struct SegmentWriter::Impl {
             return storageError();
         }
         enter(Stage::Publish);
+        const auto stopStart = Clock::now();
         const auto status = AMediaMuxer_stop(muxer.get());
         muxer.reset();
+        const auto stopMs = elapsedUsSince(stopStart) / 1000;
         file.trimPreallocation();
         if (!segmentBytes || !segmentSamples) setError("Cannot publish an empty segment");
-        if (!check(status, "AMediaMuxer_stop") || !segmentBytes || !segmentSamples ||
-            !validateSegment(file.fd(), segmentBytes, segmentSamples)) {
+        const auto validateStart = Clock::now();
+        const bool valid = check(status, "AMediaMuxer_stop") && segmentBytes && segmentSamples &&
+                           validateSegment(file.fd(), segmentBytes, segmentSamples);
+        const auto validateMs = elapsedUsSince(validateStart) / 1000;
+        if (!valid) {
             file.retain();
             return storageError();
         }
+        const auto publishStart = Clock::now();
         if (!file.publish()) {
             setError("Cannot publish MP4 in %s: %s", options.directory.c_str(), strerror(errno));
             return storageError();
+        }
+        const auto publishMs = elapsedUsSince(publishStart) / 1000;
+        const auto totalMs = elapsedUsSince(finishStart) / 1000;
+        const int64_t durMs = std::max<int64_t>(0, (lastSegmentUs - firstUs) / 1000);
+        const int64_t kbps = durMs > 0 ? (segmentBytes * 8) / durMs : 0;
+        const std::string& publishedPath = file.path();
+        const auto slash = publishedPath.rfind('/');
+        const char* fileName = slash == std::string::npos ? publishedPath.c_str() : publishedPath.c_str() + slash + 1;
+        if (totalMs >= 500 || segMaxSyncUs >= 150'000) {
+            logWarn("Segment finalized #%d %s: samples=%u size=%" PRId64 "KB dur=%" PRId64 "ms kbps=%" PRId64
+                    " stop=%" PRId64 "ms validate=%" PRId64 "ms publish=%" PRId64 "ms total=%" PRId64 "ms"
+                    " maxWrite=%" PRId64 "ms maxSync=%" PRId64 "ms maxQueue=%zu/%zuKB",
+                    segment.load() + 1, fileName, segmentSamples, segmentBytes >> 10, durMs, kbps,
+                    stopMs, validateMs, publishMs, totalMs, segMaxWriteUs / 1000, segMaxSyncUs / 1000,
+                    segMaxQueueDepth, segMaxQueueBytes >> 10);
+        } else {
+            logInfo("Segment finalized #%d %s: samples=%u size=%" PRId64 "KB dur=%" PRId64 "ms kbps=%" PRId64
+                    " stop=%" PRId64 "ms validate=%" PRId64 "ms publish=%" PRId64 "ms total=%" PRId64 "ms"
+                    " maxWrite=%" PRId64 "ms maxSync=%" PRId64 "ms maxQueue=%zu/%zuKB",
+                    segment.load() + 1, fileName, segmentSamples, segmentBytes >> 10, durMs, kbps,
+                    stopMs, validateMs, publishMs, totalMs, segMaxWriteUs / 1000, segMaxSyncUs / 1000,
+                    segMaxQueueDepth, segMaxQueueBytes >> 10);
         }
         std::vector<uint8_t> thumbnail;
         {
@@ -389,7 +437,9 @@ struct SegmentWriter::Impl {
         if (rotating) wantThumbnail.store(true, std::memory_order_release);
         segmentSamples = 0;
         segmentBytes = hintedBytes = checkpointUs = nextEstimateUs = 0;
-        firstUs = elapsedUs;
+        firstUs = lastSegmentUs = elapsedUs;
+        segMaxWriteUs = segMaxSyncUs = 0;
+        segMaxQueueDepth = segMaxQueueBytes = 0;
         return true;
     }
 
@@ -447,13 +497,25 @@ struct SegmentWriter::Impl {
             }
             const auto status = AMediaCodec_releaseOutputBuffer(lane.codec.get(), index, false);
             if (!copied || !check(status, "AMediaCodec_releaseOutputBuffer")) return false;
-            if (sample) ++dequeued;
+            if (sample) {
+                ++dequeued;
+                segMaxQueueDepth = std::max(segMaxQueueDepth, lane.queue.size());
+                segMaxQueueBytes = std::max(segMaxQueueBytes, lane.queue.bufferedBytes());
+            }
             if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
                 lane.codecEos = true;
                 if (!lane.queue.pushEos(info.presentationTimeUs, info.flags)) {
                     setError("Encoder EOS queue overflow");
                     return false;
                 }
+            }
+        }
+        if (!lane.codecEos && !lane.queue.writable()) {
+            const auto now = Clock::now();
+            if (now >= nextQueueFullWarn) {
+                logWarn("Mux sample queue full: lane=%d depth=%zu bytes=%zuKB",
+                        slot, lane.queue.size(), lane.queue.bufferedBytes() >> 10);
+                nextQueueFullWarn = now + std::chrono::seconds(5);
             }
         }
         return true;
@@ -478,10 +540,11 @@ struct SegmentWriter::Impl {
         // emit TRAIL_R or open-GOP slices tagged with BUFFER_FLAG_KEY_FRAME.
         const bool idr = (info.flags & kSyncSample) && writer::startsWithIdr(payload, hevc);
         const auto sample = timeline.next(info.presentationTimeUs, idr);
+        ScopedTrace trace("EVCamMux::writeSample");
         if (syncRequest && sample.requestSync && drainMs.load() < 0) {
             const auto status = AMediaCodec_setParameters(lane.codec.get(), syncRequest.get());
             if (status != AMEDIA_OK) {
-                logInfo("Video sync request rejected (%d); using periodic keyframes", status);
+                logWarn("Video sync request rejected (%d); using periodic keyframes", status);
                 syncRequest.reset();
             }
         }
@@ -500,11 +563,23 @@ struct SegmentWriter::Impl {
         }
         enter(Stage::Write);
 
+        const int64_t rawPtsUs = info.presentationTimeUs;
         info.offset = 0;
         info.presentationTimeUs = sample.presentationUs;
         info.flags = idr ? kSyncSample : 0;
+        const auto writeStart = Clock::now();
         if (!check(AMediaMuxer_writeSampleData(muxer.get(), track, payload.data(), &info),
                    "AMediaMuxer_writeSampleData")) return storageError();
+        const auto writeUs = elapsedUsSince(writeStart);
+        segMaxWriteUs = std::max(segMaxWriteUs, writeUs);
+        if (writeUs >= 50'000) {
+            const auto now = Clock::now();
+            if (now >= nextSlowIoWarn) {
+                logWarn("Mux writeSampleData slow: %" PRId64 " ms size=%d", writeUs / 1000, info.size);
+                nextSlowIoWarn = now + std::chrono::seconds(5);
+            }
+        }
+        lastSegmentUs = rawPtsUs;
         segmentBytes += info.size;
         ++segmentSamples;
         bytes += info.size;
@@ -521,12 +596,18 @@ struct SegmentWriter::Impl {
         if (sample.presentationUs - checkpointUs >= kCheckpointUs) {
             if (!flushIndex()) return storageError();
             enter(Stage::Sync);
+            ScopedTrace syncTrace("EVCamMux::checkpoint");
             const auto checkpoint = Clock::now();
             if (!file.checkpoint()) {
                 setError("Cannot flush active recording: %s", strerror(errno));
                 return storageError();
             }
-            syncUs.store(elapsedUsSince(checkpoint), std::memory_order_relaxed);
+            const auto syncElapsedUs = elapsedUsSince(checkpoint);
+            syncUs.store(syncElapsedUs, std::memory_order_relaxed);
+            segMaxSyncUs = std::max(segMaxSyncUs, syncElapsedUs);
+            if (syncElapsedUs >= 150'000) {
+                logWarn("Mux checkpoint slow: %" PRId64 " ms", syncElapsedUs / 1000);
+            }
             checkpointUs = sample.presentationUs;
         }
         ioUs.fetch_add(elapsedUsSince(started), std::memory_order_relaxed);
@@ -554,17 +635,19 @@ struct SegmentWriter::Impl {
         if (!bitrateRequest) bitrateRequest.reset(AMediaFormat_new());
         if (!bitrateRequest) return true;
         AMediaFormat_setInt32(bitrateRequest.get(), "video-bitrate", target);
+        const int previous = bitrate.load();
         for (int i = 0; i < laneCount; ++i) {
             if (AMediaCodec_setParameters(lanes[i].codec.get(), bitrateRequest.get()) != AMEDIA_OK) {
                 if (i > 0) {
                     setError("Parallel encoders could not agree on bitrate %d", target);
                     return false;
                 }
-                logInfo("Cannot change video bitrate to %d; keeping %d", target, bitrate.load());
+                logWarn("Cannot change video bitrate to %d; keeping %d", target, previous);
                 return true;
             }
         }
         bitrate = target;
+        logInfo("Video bitrate adjusted: %d->%d bps", previous, target);
         return true;
     }
 
