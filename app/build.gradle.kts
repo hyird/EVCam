@@ -60,6 +60,7 @@ android {
 dependencies {
     implementation(project(":core:domain"))
     implementation(project(":core:platform"))
+    implementation(project(":core:vehicle"))
     implementation(project(":core:media"))
 
     implementation(libs.appcompat)

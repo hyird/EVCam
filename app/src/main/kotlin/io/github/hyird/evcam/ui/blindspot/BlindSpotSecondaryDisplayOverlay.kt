@@ -25,6 +25,9 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
     private var onSurfaceDestroyed: (() -> Unit)? = null
     private var generation = 0
 
+    val currentSurface: Surface?
+        get() = surface
+
     fun show(
         config: SecondaryDisplay,
         onSurfaceReady: (Surface, Int) -> Unit,
@@ -48,7 +51,7 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
         display.getRealMetrics(metrics)
 
         val container = FrameLayout(displayContext)
-        // Rotation is handled at the native GL level, not via View.rotation
+        // Rotation and correction are handled at the native GL level.
         val sv = SurfaceView(displayContext)
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -104,9 +107,9 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
     fun updateLayout(next: SecondaryDisplay): Boolean {
         val previous = config ?: return false
         if (previous.displayId != next.displayId) return false
-        if (previous == next) return true
         val view = rootView ?: return false
         val wm = windowManager ?: return false
+        if (previous == next) return true
         val params = view.layoutParams as WindowManager.LayoutParams
         if (updateBounds(params, next)) {
             try {

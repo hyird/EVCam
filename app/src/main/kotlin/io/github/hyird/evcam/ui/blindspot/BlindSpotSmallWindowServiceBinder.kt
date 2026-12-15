@@ -7,6 +7,7 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.view.TextureView
 import androidx.appcompat.app.AppCompatActivity
+import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.service.BlindSpotPreviewServiceApi
 import io.github.hyird.evcam.service.CameraForegroundService
@@ -19,6 +20,7 @@ internal class BlindSpotSmallWindowServiceBinder(
     private var bound = false
     private var service: BlindSpotPreviewServiceApi? = null
     private var surfaceController: BlindSpotPreviewSurfaceController? = null
+    private var latestCorrection = BlindSpotCorrection()
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -27,13 +29,13 @@ internal class BlindSpotSmallWindowServiceBinder(
             detach()
             service = camera
             surfaceController = BlindSpotPreviewSurfaceController(
-                attachPreview = camera::attachBlindSpotPreviewSurface,
+                attachPreview = { index, surface -> camera.attachBlindSpotPreviewSurface(index, surface, latestCorrection) },
                 detachPreview = camera::detachBlindSpotPreviewSurface,
                 previewInputSize = camera::previewInputSize,
             )
             onConnected()
             val target = currentTarget()
-            AppLog.i(TAG, "service connected side=${target.side} index=${target.cameraIndex}")
+            AppLog.i(TAG, "service connected session=${target.sessionId} side=${target.side} index=${target.cameraIndex}")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -65,11 +67,21 @@ internal class BlindSpotSmallWindowServiceBinder(
 
     fun previewIndexForPosition(side: String): Int? = service?.previewIndexForPosition(side)
 
-    fun attachIfReady(cameraIndex: Int, textureView: TextureView?) {
+    fun attachIfReady(cameraIndex: Int, textureView: TextureView?, correction: BlindSpotCorrection) {
+        latestCorrection = correction
         val texture = textureView ?: return
         if (cameraIndex < 0 || !texture.isAvailable) return
         val surfaceTexture = texture.surfaceTexture ?: return
-        surfaceController?.attach(cameraIndex, surfaceTexture)
+        val controller = surfaceController ?: return
+        val alreadyAttached = controller.isAttached(cameraIndex)
+        controller.attach(cameraIndex, surfaceTexture)
+        if (alreadyAttached) {
+            service?.updateBlindSpotPreviewCorrection(cameraIndex, correction)
+        }
+    }
+
+    fun dismissSession(sessionId: Long) {
+        service?.dismissBlindSpotSession(sessionId)
     }
 
     fun detach() {

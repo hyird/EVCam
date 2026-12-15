@@ -50,37 +50,57 @@ constexpr Corners rotatedImage(int angle) {
 }
 
 inline Quad preview(int slot, PreviewOptions options, Correction c) {
-    // Slot order is front, rear, left, right. Apply the mount rotation exactly once.
+    // 1. Rotate sensor UVs by camera mount orientation (front, rear, left, right) into upright space.
     constexpr std::array<int, kCameraCount> mount{0, 0, 270, 90};
-    const int display = degrees(options.rotation);
-    Quad result{kScreen, rotatedImage(degrees(mount[slot] + display))};
+    Corners uv = rotatedImage(mount[slot]);
 
-    // The primary overlay mirrors its vertices *after* translation and rotation.
-    // The secondary display mirrors UVs instead, so compensate in screen space first.
-    if (c.mirrorH) c.translateX = -c.translateX;
-    if (c.mirrorV) c.translateY = -c.translateY;
-    if (c.mirrorH != c.mirrorV) c.rotation = -c.rotation;
-
-    if (display == 90 || display == 180 || display == 270) {
-        if (display != 180) std::swap(c.translateX, c.translateY);
-        if (display != 90) c.translateX = -c.translateX;
-        if (display != 270) c.translateY = -c.translateY;
-        c.rotation = -c.rotation;
-        std::swap(c.mirrorH, c.mirrorV);
+    // 2. Mirror in upright content space (strip order: TL=0, TR=2, BL=4, BR=6).
+    if (c.mirrorH) {
+        std::swap(uv[0], uv[2]);
+        std::swap(uv[1], uv[3]);
+        std::swap(uv[4], uv[6]);
+        std::swap(uv[5], uv[7]);
+    }
+    if (c.mirrorV) {
+        std::swap(uv[0], uv[4]);
+        std::swap(uv[1], uv[5]);
+        std::swap(uv[2], uv[6]);
+        std::swap(uv[3], uv[7]);
     }
 
-    const float angle = c.rotation * (3.14159265f / 180.f);
+    // 3. Transform upright screen vertices: scale -> clockwise rotation -> translation (+X right, +Y down).
+    const float angle = c.rotation * (3.14159265358979323846f / 180.f);
     const float cosine = std::cos(angle);
     const float sine = std::sin(angle);
+    const int display = degrees(options.rotation);
+
+    Corners position{};
     for (int i = 0; i < 8; i += 2) {
-        const float x = kScreen[i] * c.scaleX;
-        const float y = kScreen[i + 1] * c.scaleY;
-        result.position[i] = x * cosine - y * sine + 2 * c.translateX;
-        result.position[i + 1] = x * sine + y * cosine - 2 * c.translateY;
-        if (c.mirrorH) result.uv[i] = 1 - result.uv[i];
-        if (c.mirrorV) result.uv[i + 1] = 1 - result.uv[i + 1];
+        const float sx = kScreen[i] * c.scaleX;
+        const float sy = kScreen[i + 1] * c.scaleY;
+        const float ux = sx * cosine + sy * sine + 2.f * c.translateX;
+        const float uy = -sx * sine + sy * cosine - 2.f * c.translateY;
+        // 4. Rotate upright coordinates into the physical display orientation.
+        switch (display) {
+            case 90:
+                position[i] = uy;
+                position[i + 1] = -ux;
+                break;
+            case 180:
+                position[i] = -ux;
+                position[i + 1] = -uy;
+                break;
+            case 270:
+                position[i] = -uy;
+                position[i + 1] = ux;
+                break;
+            default:
+                position[i] = ux;
+                position[i + 1] = uy;
+                break;
+        }
     }
-    return result;
+    return {position, uv};
 }
 
 }  // namespace evcam::geometry

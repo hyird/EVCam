@@ -11,11 +11,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.platform.settings.CustomKeySettings
-import io.github.hyird.evcam.service.CameraServiceCommands
 
 class SignalSettingsSection(
     private val activity: SettingsActivity,
@@ -35,10 +33,8 @@ class SignalSettingsSection(
             invalidToast = "转向灯属性ID无效",
             successToast = "补盲设置已生效",
             logPrefix = "blindSpot",
-            settingsCategory = SettingsCategory.BLIND_SPOT,
             propIdReader = { BlindSpotSettings.turnSignalPropId(activity) },
-            propIdWriter = { BlindSpotSettings.setTurnSignalPropId(activity, it) },
-            enabledWriter = { BlindSpotSettings.setEnabled(activity, it) }
+            writer = { enabled, nextPropId -> BlindSpotSettings.configureSignal(activity, enabled, nextPropId) },
         ) {
             LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -60,10 +56,8 @@ class SignalSettingsSection(
         invalidToast = "属性ID无效",
         successToast = "定制键设置已生效",
         logPrefix = "customKey",
-        settingsCategory = SettingsCategory.CUSTOM_KEY,
         propIdReader = { CustomKeySettings.buttonPropId(activity) },
-        propIdWriter = { CustomKeySettings.setButtonPropId(activity, it) },
-        enabledWriter = { CustomKeySettings.setEnabled(activity, it) }
+        writer = { enabled, nextPropId -> CustomKeySettings.configure(activity, enabled, nextPropId) },
     )
 
     private fun propIdSwitchCard(
@@ -75,10 +69,8 @@ class SignalSettingsSection(
         invalidToast: String,
         successToast: String,
         logPrefix: String,
-        settingsCategory: SettingsCategory,
         propIdReader: () -> Int,
-        propIdWriter: (Int) -> Unit,
-        enabledWriter: (Boolean) -> Unit,
+        writer: (Boolean, Int) -> Unit,
         extraContent: (() -> View)? = null
     ): View {
         val row = cards.cardContainer()
@@ -111,10 +103,8 @@ class SignalSettingsSection(
                 propEdit.setText(propIdReader().toString())
                 return false
             }
-            propIdWriter(inputPropId)
-            enabledWriter(switch.isChecked)
+            writer(switch.isChecked, inputPropId)
             AppLog.i(TAG, "$logPrefix enabled=${switch.isChecked} propId=$inputPropId")
-            CameraServiceCommands.notifySettingsChanged(activity, settingsCategory)
             if (showToast) Toast.makeText(activity, successToast, Toast.LENGTH_SHORT).show()
             return true
         }
@@ -161,7 +151,6 @@ class SignalSettingsSection(
                 label.text = "关闭延迟：${seconds} 秒"
                 if (fromUser) {
                     BlindSpotSettings.setHideDelaySeconds(activity, seconds)
-                    CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
@@ -174,7 +163,6 @@ class SignalSettingsSection(
                 slider.progress = clamped - minDelay
                 label.text = "关闭延迟：${clamped} 秒"
                 BlindSpotSettings.setHideDelaySeconds(activity, clamped)
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
                 null
             }
         }

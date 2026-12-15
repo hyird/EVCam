@@ -9,6 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -17,8 +20,11 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
     private val notifications = CameraNotificationHelper(service)
     private val toasts = ToastDebouncer(service)
     private var current = RecordingUiState(CameraStatus("相机服务启动中", notice = "相机服务启动中"))
+    private val uiFlow = MutableStateFlow(current)
+    val uiState: StateFlow<RecordingUiState> = uiFlow.asStateFlow()
+
     private var foreground: StatusDelivery? = null
-    private var ui: StatusDelivery? = null
+    private val ui: StatusDelivery = delivery(UI_INTERVAL_MS) { delivered -> uiFlow.value = delivered }
     private var closed = false
 
     fun startForeground() {
@@ -31,13 +37,6 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
         if (!closed) toasts.show(message)
     }
 
-    fun observe(listener: ((RecordingUiState) -> Unit)?) {
-        if (closed) return
-        ui?.close()
-        ui = listener?.let { delivery(UI_INTERVAL_MS, it) }
-        listener?.invoke(current)
-    }
-
     fun updateIntent(wanted: Boolean, requested: Boolean) {
         val suspended = wanted && !requested
         if (!closed && (current.wanted != wanted || current.suspended != suspended)) {
@@ -45,10 +44,22 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
         }
     }
 
+    fun updatePreviewPaused(paused: Boolean) {
+        if (!closed && current.previewPaused != paused) {
+            update(current.copy(previewPaused = paused))
+        }
+    }
+
     fun publish(next: CameraSnapshot) {
         if (closed) return
         val camera = next.present()
-        if (camera != current.camera) update(current.copy(camera = camera))
+        val candidate = current.copy(
+            camera = camera,
+            previewSizeLabel = next.compositeSizeLabel,
+            previewFrames = next.compositeFrames,
+            previewFpsMilli = next.compositeFpsMilli,
+        )
+        if (candidate != current) update(candidate)
     }
 
     private fun delivery(intervalMs: Long, emit: (RecordingUiState) -> Unit) = StatusDelivery(
@@ -58,14 +69,13 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
     private fun update(next: RecordingUiState) {
         current = next
         foreground?.offer(next)
-        ui?.offer(next)
+        ui.offer(next)
     }
 
     fun close() {
         if (closed) return
         closed = true
-        ui?.close()
-        ui = null
+        ui.close()
         toasts.close()
         foreground?.close() ?: return
         foreground = null

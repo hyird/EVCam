@@ -1,10 +1,8 @@
 package io.github.hyird.evcam.media
 
 import android.graphics.Color
-import android.graphics.SurfaceTexture
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.os.Handler
 import android.os.SystemClock
 import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -32,15 +30,12 @@ class RecordingRotationTest {
         val first = directory("first")
         val second = directory("second")
         val handle = GlesNative.create()
-        var input: SurfaceTexture? = null
         var surface: Surface? = null
         try {
             check(handle != 0L) { GlesNative.getLastError() }
-            input = SurfaceTexture(GlesNative.createTexture(handle, 0))
-            input.setDefaultBufferSize(160, 120)
-            check(GlesNative.bindInput(handle, 0, input)) { GlesNative.getLastError() }
-            input.setOnFrameAvailableListener({ GlesNative.signalFrame(handle, 0) }, Handler(GlesNative.frameLooper(handle)))
-            val producer = Surface(input)
+            val producer = checkNotNull(GlesNative.createInputSurface(handle, 0, 160, 120)) {
+                GlesNative.getLastError()
+            }
             surface = producer
             val listener = PlaybackCacheMaintainer.SegmentListener(context)
             val metrics = NativeMetricsSnapshot()
@@ -103,10 +98,8 @@ class RecordingRotationTest {
                 }
             }
         } finally {
-            input?.setOnFrameAvailableListener(null)
-            if (handle != 0L) GlesNative.release(handle)
             surface?.release()
-            input?.release()
+            if (handle != 0L) GlesNative.release(handle)
             root.deleteRecursively()
         }
     }

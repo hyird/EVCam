@@ -2,31 +2,46 @@
 
 #include "gl.h"
 
-#include <jni.h>
+#include <array>
+#include <cstdint>
+#include <vector>
 
 namespace evcam {
 
-// The class is borrowed only during synchronous encoder startup. The worker
-// keeps its own JNI local references until it detaches from the VM.
-struct WatermarkSource {
-    JavaVM* vm;
-    jclass type;
+struct WatermarkAtlas {
+    static constexpr int kGlyphCount = 14;
+    static constexpr int kMetricCount = 3 + kGlyphCount * 3;
+
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
+    std::array<float, kMetricCount> metrics{};
 };
 
 class Watermark {
 public:
-    bool initialize(JNIEnv* env, jclass type, int width, int height);
-    bool drawTime(JNIEnv* env);
+    static constexpr int kGlyphCount = WatermarkAtlas::kGlyphCount;
+    static constexpr int kMaxVisibleChars = 18;
+    static constexpr int kMaxVertices = kMaxVisibleChars * 6;
+
+    bool initialize(const WatermarkAtlas& atlas, int clientVersion, int canvasWidth, int canvasHeight);
+    bool drawTime();
     void release();
 
 private:
-    bool upload(JNIEnv* env, jlong wallMs);
-    jobject source_ = nullptr;
-    jmethodID draw_ = nullptr;
-    GLuint texture_ = 0, program_ = 0;
+    struct Glyph {
+        float u0 = 0, u1 = 0, advance = 0;
+    };
+    void rebuildVertices(int64_t epochSeconds);
+
+    int clientVersion_ = 2;
+    GLuint texture_ = 0, program_ = 0, vbo_ = 0, vao_ = 0;
     int width_ = 0, height_ = 0;
+    float cellHeight_ = 0, spaceAdvance_ = 0, padX_ = 0;
+    std::array<Glyph, kGlyphCount> glyphs_{};
+    std::array<InterleavedVertex, kMaxVertices> vertices_{};
+    GLsizei vertexCount_ = 0;
     int64_t second_ = -1;
-    geometry::Quad quad_{};
 };
 
 }  // namespace evcam

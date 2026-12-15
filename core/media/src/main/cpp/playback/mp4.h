@@ -25,6 +25,7 @@ struct Layout {
     off_t end = 0;
     off_t readable = 0;
     uint32_t samples = 0;
+    bool startsWithSync = false;
     bool complete = false;
 };
 
@@ -59,24 +60,67 @@ struct Box {
     }
 };
 
+struct TrackTable {
+    uint32_t samples = 0;
+    bool startsWithSync = false;
+};
+
 // MediaExtractor reports the same end condition for a truncated sample and
-// clean EOS. Read the single video track's declared sample count independently.
-inline uint32_t sampleCount(int fd, off_t start, off_t end) {
-    for (const auto wanted : {"trak", "mdia", "minf", "stbl", "stsz"}) {
+// clean EOS. Read the single video track's declared sample count and sync table
+// directly in-process without a Binder round-trip to media.extractor.
+inline TrackTable inspectMovie(int fd, off_t start, off_t end) {
+    off_t trakStart = 0, trakEnd = 0;
+    unsigned tracks = 0;
+    for (unsigned i = 0; start < end; ++i) {
+        Box child;
+        if (i == 1024 || !child.read(fd, start, end)) return {};
+        if (child.type() == "trak") {
+            if (++tracks > 1) return {};
+            trakStart = child.payload;
+            trakEnd = child.end;
+        }
+        start = child.end;
+    }
+    if (tracks != 1) return {};
+    for (const auto wanted : {"mdia", "minf", "stbl"}) {
         Box child;
         for (unsigned i = 0; ; ++i) {
-            if (i == 1024 || !child.read(fd, start, end)) return 0;
+            if (i == 1024 || !child.read(fd, trakStart, trakEnd)) return {};
             if (child.type() == wanted) break;
-            start = child.end;
+            trakStart = child.end;
         }
-        start = child.payload;
-        end = child.end;
+        trakStart = child.payload;
+        trakEnd = child.end;
     }
-    uint8_t fields[12];
-    if (end - start < 12 || !readAt(fd, fields, sizeof(fields), start)) return 0;
-    const auto samples = word(fields + 8);
-    if (!word(fields + 4) && samples > (end - start - 12) / 4) return 0;
-    return samples;
+    uint32_t samples = 0;
+    bool foundStsz = false, foundStss = false, startsWithSync = false;
+    for (unsigned i = 0; trakStart < trakEnd; ++i) {
+        Box child;
+        if (i == 1024 || !child.read(fd, trakStart, trakEnd)) return {};
+        if (child.type() == "stsz") {
+            if (foundStsz) return {};
+            uint8_t fields[12];
+            if (child.end - child.payload < 12 || !readAt(fd, fields, sizeof(fields), child.payload)) return {};
+            samples = word(fields + 8);
+            if (!word(fields + 4) && samples > (child.end - child.payload - 12) / 4) return {};
+            foundStsz = true;
+        } else if (child.type() == "stss") {
+            if (foundStss) return {};
+            uint8_t fields[12];
+            if (child.end - child.payload < 8 || !readAt(fd, fields, 8, child.payload)) return {};
+            const auto entries = word(fields + 4);
+            if (entries > (child.end - child.payload - 8) / 4) return {};
+            if (entries >= 1) {
+                if (!readAt(fd, fields + 8, 4, child.payload + 8)) return {};
+                startsWithSync = word(fields + 8) == 1;
+            }
+            foundStss = true;
+        }
+        trakStart = child.end;
+    }
+    if (!foundStsz || !samples) return {};
+    if (!foundStss) startsWithSync = true;
+    return {samples, startsWithSync};
 }
 
 }  // namespace detail
@@ -98,12 +142,14 @@ inline Layout inspect(int fd, off_t length) {
             truncated = box.truncated;
         } else if (box.type() == "moov") {
             if (layout.samples) return {};
-            layout.samples = detail::sampleCount(fd, box.payload, box.end);
+            const auto table = detail::inspectMovie(fd, box.payload, box.end);
+            layout.samples = table.samples;
+            layout.startsWithSync = table.startsWithSync;
         } else if (box.type() == "moof" || box.type() == "ftyp") {
             return {};
         }
     }
-    layout.complete = layout.payload && layout.samples && !truncated;
+    layout.complete = layout.payload && layout.samples && layout.startsWithSync && !truncated;
     return layout;
 }
 

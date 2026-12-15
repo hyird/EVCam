@@ -107,7 +107,10 @@ internal class CameraRecordingController(
                 fault.storage -> storageFailure(current.current)
                 fault == RecordingStage.CAPTURE || fault == RecordingStage.PRESENT ->
                     retry(RecordingNotice.WriteStalled, 0)
-                else -> encoderFailure(if (!metrics.active || overloaded) EncoderFailureCause.INTERRUPTED else EncoderFailureCause.STALLED)
+                else -> encoderFailure(
+                    if (!metrics.active || overloaded) EncoderFailureCause.INTERRUPTED else EncoderFailureCause.STALLED,
+                    fault,
+                )
             }
             return
         }
@@ -219,7 +222,7 @@ internal class CameraRecordingController(
             when {
                 fault.storage -> storageFailure(target)
                 fault == RecordingStage.CAPTURE -> retry(RecordingNotice.WriteStalled, RETRY_MS)
-                else -> encoderFailure(EncoderFailureCause.START_FAILED)
+                else -> encoderFailure(EncoderFailureCause.START_FAILED, fault)
             }
             return
         }
@@ -239,13 +242,22 @@ internal class CameraRecordingController(
         } else retry(RecordingNotice.StorageUnavailable, RETRY_MS)
     }
 
-    private fun encoderFailure(reason: EncoderFailureCause) {
+    private fun encoderFailure(reason: EncoderFailureCause, fault: RecordingStage = RecordingStage.NONE) {
         val failed = encoders.removeFirst()
         ++encoderFailures
-        AppLog.w(TAG, "Encoder failure #$encoderFailures ${failed.codecName} hevc=${failed.hevc} dual=${failed.dual} ${failed.width}×${failed.height}")
-        history.rejectDual(failed)
+        AppLog.w(TAG, "Encoder failure #$encoderFailures $fault ${failed.codecName} hevc=${failed.hevc} dual=${failed.dual} ${failed.width}×${failed.height}")
+        if (failed.dual) {
+            history.rejectDual(failed)
+        } else if (fault == RecordingStage.KEYFRAME) {
+            history.preferDual(failed)
+        } else if (reason == EncoderFailureCause.START_FAILED &&
+            encoders.firstOrNull()?.let { it.dual && it.codecName == failed.codecName && it.hevc == failed.hevc } == true) {
+            encoders.removeFirst()
+        }
+        val next = encoders.firstOrNull()
         val recovery = when {
-            failed.dual -> EncoderRecovery.SINGLE
+            failed.dual && next != null && !next.dual && next.codecName == failed.codecName && next.hevc == failed.hevc ->
+                EncoderRecovery.SINGLE
             encoders.isNotEmpty() -> EncoderRecovery.SWITCH
             else -> EncoderRecovery.EXHAUSTED
         }

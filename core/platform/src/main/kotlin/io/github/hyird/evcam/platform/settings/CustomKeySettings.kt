@@ -1,24 +1,36 @@
 package io.github.hyird.evcam.platform.settings
 
 import android.content.Context
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.Preferences.CustomKey
 
 object CustomKeySettings {
-    const val DEFAULT_BUTTON_PROP_ID = 557872183
+    const val DEFAULT_BUTTON_PROP_ID = SettingsSnapshot.DEFAULT_BUTTON_PROP_ID
 
-    fun isEnabled(context: Context): Boolean = Preferences.open(context).getBoolean(CustomKey.ENABLED, true)
+    fun isEnabled(context: Context): Boolean =
+        SettingsStore.current(context).customKey.enabled
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        Preferences.open(context).edit().putBoolean(CustomKey.ENABLED, enabled).apply()
+        SettingsStore.update(context) {
+            it.copy(customKey = it.customKey.copy(enabled = enabled))
+        }
         AppLog.i("CustomKeySettings", "enabled=$enabled")
     }
 
     fun buttonPropId(context: Context): Int =
-        Preferences.open(context).getInt(CustomKey.BUTTON_PROPERTY, DEFAULT_BUTTON_PROP_ID)
+        SettingsStore.current(context).customKey.buttonPropId
 
     fun setButtonPropId(context: Context, propId: Int) {
-        Preferences.open(context).edit().putInt(CustomKey.BUTTON_PROPERTY, propId).apply()
+        SettingsStore.update(context) {
+            it.copy(customKey = it.customKey.copy(buttonPropId = propId))
+        }
         AppLog.i("CustomKeySettings", "buttonPropId=$propId")
+    }
+
+    fun configure(context: Context, enabled: Boolean, propId: Int) {
+        SettingsStore.update(context) {
+            it.copy(customKey = SettingsSnapshot.CustomKey(enabled = enabled, buttonPropId = propId))
+        }
+        AppLog.i("CustomKeySettings", "enabled=$enabled buttonPropId=$propId")
     }
 }

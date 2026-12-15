@@ -128,8 +128,12 @@
 
         <service
             android:name="io.github.hyird.evcam.service.CameraForegroundService"
-            android:exported="false"
-            android:foregroundServiceType="camera" />
+            android:exported="true"
+            android:foregroundServiceType="camera">
+            <intent-filter>
+                <action android:name="io.github.hyird.evcam.action.KEEP_ALIVE" />
+            </intent-filter>
+        </service>
 
         <service
             android:name="io.github.hyird.evcam.plugin.FlymeStatusBarPlugin"

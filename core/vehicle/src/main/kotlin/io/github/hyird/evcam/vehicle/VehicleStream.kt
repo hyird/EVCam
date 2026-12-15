@@ -1,6 +1,5 @@
-package io.github.hyird.evcam.platform.vehicle
+package io.github.hyird.evcam.vehicle
 
-import com.kooo.evcam.VhalNative
 import io.grpc.CallOptions
 import io.grpc.ClientCall
 import io.grpc.ManagedChannel
@@ -22,39 +21,34 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 /** One channel per attempt. A null batch means the stream ended, not just an unrelated property. */
 internal interface VehicleStream : AutoCloseable {
     val status: Status?
-    fun start(button: Int?)
+    fun start()
     suspend fun next(): IntArray?
     suspend fun snapshot(): Status
 }
 
-internal class GrpcVehicleStream(private val current: () -> Boolean) : VehicleStream {
+internal class GrpcVehicleStream(
+    private val inputs: VehicleInputs,
+    private val current: () -> Boolean,
+) : VehicleStream {
     private var channel: ManagedChannel? = null
     private lateinit var stream: ClientCall<ByteArray, ByteArray>
     private val responses = Channel<ByteArray>(1)
     @Volatile override var status: Status? = null
         private set
 
-    override fun start(button: Int?) {
-        if (!VhalNative.isLoaded) {
-            throw Status.FAILED_PRECONDITION.withDescription("Vehicle decoder unavailable").asRuntimeException()
-        }
-        // JNI configuration is process-wide. A previous service can still be winding down.
-        synchronized(VhalNative) {
-            if (!current()) return
-            if (button != null) VhalNative.configureCustomKey(SPEED_PROPERTY, button, 0f)
-        }
+    override fun start() {
+        if (!current()) return
         val headers = Metadata().apply {
             put(SESSION, UUID.randomUUID().toString())
-            put(CLIENT, "evcam_vhal_shared_stream")
+            put(CLIENT, CLIENT_ID)
         }
-        val transport = OkHttpChannelBuilder.forAddress(VhalNative.getGrpcHost(), VhalNative.getGrpcPort())
+        val transport = OkHttpChannelBuilder.forAddress(VhalProtoDecoder.HOST, VhalProtoDecoder.PORT)
             .usePlaintext()
             .intercept(MetadataUtils.newAttachHeadersInterceptor(headers))
             .build()
         channel = transport
         if (!current()) return
-        val method = method(VhalNative.getStreamMethod(), MethodDescriptor.MethodType.SERVER_STREAMING)
-        stream = transport.newCall(method, CallOptions.DEFAULT)
+        stream = transport.newCall(STREAM_DESCRIPTOR, CallOptions.DEFAULT)
         stream.start(object : ClientCall.Listener<ByteArray>() {
             override fun onMessage(message: ByteArray) {
                 // One outstanding request, so the slot is always available unless already cancelled.
@@ -74,16 +68,13 @@ internal class GrpcVehicleStream(private val current: () -> Boolean) : VehicleSt
         if (status != null || !current()) return null
         stream.request(1)
         val bytes = responses.receiveCatching().getOrNull() ?: return null
-        return synchronized(VhalNative) {
-            if (!current()) return null
-            VhalNative.decode(bytes) ?: NO_EVENTS
-        }
+        if (!current()) return null
+        return VhalProtoDecoder.decode(bytes, inputs)
     }
 
     override suspend fun snapshot(): Status {
-        val method = method(VhalNative.getSendAllMethod(), MethodDescriptor.MethodType.UNARY)
         val options = CallOptions.DEFAULT.withWaitForReady().withDeadlineAfter(3, SECONDS)
-        val call = checkNotNull(channel).newCall(method, options)
+        val call = checkNotNull(channel).newCall(SEND_ALL_DESCRIPTOR, options)
         // The enclosing attempt always shuts down both RPCs in its worker-side finally block.
         return suspendCancellableCoroutine { continuation ->
             ClientCalls.asyncUnaryCall(call, EMPTY, object : StreamObserver<ByteArray> {
@@ -106,14 +97,21 @@ internal class GrpcVehicleStream(private val current: () -> Boolean) : VehicleSt
     }
 
     private companion object {
-        const val SPEED_PROPERTY = 291504647
-        val SESSION = Metadata.Key.of("session_id", Metadata.ASCII_STRING_MARSHALLER)
-        val CLIENT = Metadata.Key.of("client_id", Metadata.ASCII_STRING_MARSHALLER)
+        const val CLIENT_ID = "evcam_vhal_shared_stream"
+        val SESSION: Metadata.Key<String> = Metadata.Key.of("session_id", Metadata.ASCII_STRING_MARSHALLER)
+        val CLIENT: Metadata.Key<String> = Metadata.Key.of("client_id", Metadata.ASCII_STRING_MARSHALLER)
         val EMPTY = ByteArray(0)
-        val NO_EVENTS = IntArray(0)
-        fun method(name: String, type: MethodDescriptor.MethodType): MethodDescriptor<ByteArray, ByteArray> =
+        val STREAM_DESCRIPTOR: MethodDescriptor<ByteArray, ByteArray> =
+            method(VhalProtoDecoder.STREAM_METHOD, MethodDescriptor.MethodType.SERVER_STREAMING)
+        val SEND_ALL_DESCRIPTOR: MethodDescriptor<ByteArray, ByteArray> =
+            method(VhalProtoDecoder.SEND_ALL_METHOD, MethodDescriptor.MethodType.UNARY)
+
+        private fun method(name: String, type: MethodDescriptor.MethodType): MethodDescriptor<ByteArray, ByteArray> =
             MethodDescriptor.newBuilder<ByteArray, ByteArray>()
-                .setType(type).setFullMethodName(name)
-                .setRequestMarshaller(Bytes).setResponseMarshaller(Bytes).build()
+                .setType(type)
+                .setFullMethodName(name)
+                .setRequestMarshaller(Bytes)
+                .setResponseMarshaller(Bytes)
+                .build()
     }
 }

@@ -54,6 +54,9 @@ data class CameraSnapshot(
     val fallingBack: Boolean = false,
     val recording: RecordingStats? = null,
     val cameras: List<CameraHealth> = emptyList(),
+    val compositeSizeLabel: String = "--×--",
+    val compositeFrames: Long = 0L,
+    val compositeFpsMilli: Long = 0L,
 ) {
     companion object {
         fun offline(reason: CameraUnavailable, requested: Boolean) = CameraSnapshot(
@@ -63,7 +66,14 @@ data class CameraSnapshot(
     }
 }
 
-internal fun cameraStatus(slots: List<CameraSlot>, recorder: CameraRecordingController, now: Long): CameraSnapshot {
+internal fun cameraStatus(
+    slots: List<CameraSlot>,
+    recorder: CameraRecordingController,
+    now: Long,
+    compositeSizeLabel: String,
+    compositeFrames: Long,
+    compositeFpsMilli: Long,
+): CameraSnapshot {
     val profile = recorder.profile
     val progress = recorder.progress
     val recording = if (profile == null || progress == null) null else RecordingStats(
@@ -98,5 +108,8 @@ internal fun cameraStatus(slots: List<CameraSlot>, recorder: CameraRecordingCont
                 add(CameraHealth(slot.index, slot.spec, slot.live, slot.fps, size))
             }
         },
+        compositeSizeLabel = compositeSizeLabel,
+        compositeFrames = compositeFrames,
+        compositeFpsMilli = compositeFpsMilli,
     )
 }

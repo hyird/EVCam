@@ -3,38 +3,46 @@ package io.github.hyird.evcam.platform.settings
 import android.content.Context
 import android.util.Size
 import io.github.hyird.evcam.domain.settings.RecordingCodec
-import io.github.hyird.evcam.platform.settings.Preferences.Recording
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 
 data class RecordingConfig(val size: Size, val segmentMinutes: Int, val codec: RecordingCodec) {
     val segmentDurationMs = segmentMinutes * 60_000L
 }
 
 object RecordingSettings {
-    val segmentMinuteOptions = listOf(1, 3, 5, 10)
+    val segmentMinuteOptions = SettingsSnapshot.segmentMinuteOptions
+    private val fallbackSize = Size(1280, 720)
 
-    internal suspend fun config(context: Context, available: List<Size>?): RecordingConfig {
-        val prefs = Preferences.open(context)
-        // A temporarily missing camera must not change a resolution the user selected.
-        val saved = prefs.getString(Recording.RESOLUTION, null)
-        val size = if (saved != null) Size.parseSize(saved)
-            else (available ?: loadResolutionOptions(context)).firstOrNull() ?: Size(1280, 720)
-        return RecordingConfig(size, prefs.getInt(Recording.SEGMENT_MINUTES, segmentMinuteOptions.first()),
-            Recording.codec(prefs.getString(Recording.CODEC, null)))
+    fun resolveConfig(settings: SettingsSnapshot.Recording, available: List<Size>): RecordingConfig {
+        val size = if (settings.hasExplicitResolution) {
+            Size(settings.resolutionWidth, settings.resolutionHeight)
+        } else {
+            available.firstOrNull() ?: fallbackSize
+        }
+        return RecordingConfig(size, settings.segmentMinutes, settings.codec)
     }
 
-    suspend fun loadResolutionOptions(context: Context): List<Size> =
-        CameraCapabilityResolver.loadSurfaceTextureSizes(context)
+    fun explicitResolution(context: Context): Size? {
+        val rec = SettingsStore.current(context).recording
+        return if (rec.hasExplicitResolution) Size(rec.resolutionWidth, rec.resolutionHeight) else null
+    }
 
     fun setResolution(context: Context, size: Size) {
-        Preferences.open(context).edit().putString(Recording.RESOLUTION, size.toString()).apply()
+        SettingsStore.update(context) {
+            it.copy(recording = it.recording.copy(resolutionWidth = size.width, resolutionHeight = size.height))
+        }
     }
 
     fun setCodec(context: Context, codec: RecordingCodec) {
-        Preferences.open(context).edit().putString(Recording.CODEC, codec.name).apply()
+        SettingsStore.update(context) {
+            it.copy(recording = it.recording.copy(codec = codec))
+        }
     }
 
     fun setSegmentMinutes(context: Context, value: Int) {
         require(value in segmentMinuteOptions)
-        Preferences.open(context).edit().putInt(Recording.SEGMENT_MINUTES, value).apply()
+        SettingsStore.update(context) {
+            it.copy(recording = it.recording.copy(segmentMinutes = value))
+        }
     }
 }

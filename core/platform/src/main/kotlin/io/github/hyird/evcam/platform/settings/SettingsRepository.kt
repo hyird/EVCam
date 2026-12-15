@@ -1,20 +1,28 @@
 package io.github.hyird.evcam.platform.settings
 
 import android.content.Context
-import android.util.Size
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import kotlinx.coroutines.flow.StateFlow
 
 object SettingsRepository {
-    fun vehicleConfig(context: Context) = VehicleModelSettings.getModel(context)
+    fun flow(context: Context): StateFlow<SettingsSnapshot.All> = SettingsStore.flow(context)
 
-    suspend fun recordingConfig(context: Context, available: List<Size>? = null) =
-        RecordingSettings.config(context, available)
+    fun snapshot(context: Context): SettingsSnapshot.All = SettingsStore.current(context)
 
-    fun fisheyeConfig(context: Context) = FisheyeSettings.config(context)
+    fun vehicleConfig(context: Context): SettingsSnapshot.Vehicle =
+        SettingsStore.current(context).vehicle.resolve()
 
-    fun avoidanceConfig(context: Context) = AvoidanceSettings.config(context)
+    fun recordingSettings(context: Context): SettingsSnapshot.Recording =
+        SettingsStore.current(context).recording
 
-    fun blindSpotConfig(context: Context) = BlindSpotSettings.config(context)
+    fun fisheyeConfig(context: Context): SettingsSnapshot.Fisheye =
+        SettingsStore.current(context).fisheye
+
+    fun avoidanceConfig(context: Context): SettingsSnapshot.Avoidance =
+        SettingsStore.current(context).avoidance
+
+    fun blindSpotConfig(context: Context): SettingsSnapshot.BlindSpot =
+        SettingsStore.current(context).blindSpot
 
     fun blindSpotOverlayConfig(
         context: Context,
@@ -23,15 +31,13 @@ object SettingsRepository {
         defaultY: Int,
         defaultWidth: Int,
         defaultHeight: Int,
-    ) = BlindSpotSettings.overlayConfig(context, side, defaultX, defaultY, defaultWidth, defaultHeight)
+    ): SettingsSnapshot.BlindSpotOverlay =
+        SettingsStore.current(context).blindSpot.overlayFor(side)
+            ?: SettingsSnapshot.BlindSpotOverlay(defaultX, defaultY, defaultWidth, defaultHeight)
 
-    fun customKeyConfig(context: Context) = SettingsSnapshot.CustomKey(
-        enabled = CustomKeySettings.isEnabled(context),
-        buttonPropId = CustomKeySettings.buttonPropId(context),
-    )
+    fun customKeyConfig(context: Context): SettingsSnapshot.CustomKey =
+        SettingsStore.current(context).customKey
 
-    fun startupPolicy(context: Context) = SettingsSnapshot.Startup(
-        autoStartOnBoot = StartupSettings.isAutoStartOnBoot(context),
-        autoStartRecording = StartupSettings.isAutoStartRecording(context),
-    )
+    fun startupPolicy(context: Context): SettingsSnapshot.Startup =
+        SettingsStore.current(context).startup
 }

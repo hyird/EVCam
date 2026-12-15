@@ -64,7 +64,19 @@ inline bool readAll(int fd, void* data, size_t size) {
 }
 
 inline uint32_t fingerprint(const uint8_t* data, size_t size, uint32_t hash = 2166136261u) {
-    for (size_t i = 0; i < size; ++i) hash = (hash ^ data[i]) * 16777619u;
+    constexpr uint32_t kPrime = 16777619u;
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        hash = (hash ^ data[i]) * kPrime;
+        hash = (hash ^ data[i + 1]) * kPrime;
+        hash = (hash ^ data[i + 2]) * kPrime;
+        hash = (hash ^ data[i + 3]) * kPrime;
+        hash = (hash ^ data[i + 4]) * kPrime;
+        hash = (hash ^ data[i + 5]) * kPrime;
+        hash = (hash ^ data[i + 6]) * kPrime;
+        hash = (hash ^ data[i + 7]) * kPrime;
+    }
+    for (; i < size; ++i) hash = (hash ^ data[i]) * kPrime;
     return hash;
 }
 
@@ -97,7 +109,10 @@ inline bool readRecoveryHeader(int fd, RecoveryHeader& result) {
            index::readAll(fd, result.csd1.data(), result.csd1.size());
 }
 
-inline bool writeRecoverySample(int fd, int64_t ptsUs, bool sync, const uint8_t* data, size_t size) {
+inline constexpr size_t kRecoverySampleRecordBytes = 20;
+
+inline bool encodeRecoverySample(uint8_t (&out)[kRecoverySampleRecordBytes], int64_t ptsUs, bool sync,
+                                 const uint8_t* data, size_t size) {
     if (!size || size > index::kMaxSample || ptsUs < 0) {
         errno = EINVAL;
         return false;
@@ -113,7 +128,14 @@ inline bool writeRecoverySample(int fd, int64_t ptsUs, bool sync, const uint8_t*
                       index::fingerprint(data, size, index::fingerprint(index::kStart, 4));
     const uint32_t sample[] = {static_cast<uint32_t>(ptsUs), static_cast<uint32_t>(ptsUs >> 32),
                                sync, static_cast<uint32_t>(length), hash};
-    return index::writeAll(fd, sample, sizeof(sample));
+    std::memcpy(out, sample, sizeof(sample));
+    return true;
+}
+
+inline bool writeRecoverySample(int fd, int64_t ptsUs, bool sync, const uint8_t* data, size_t size) {
+    uint8_t encoded[kRecoverySampleRecordBytes];
+    return encodeRecoverySample(encoded, ptsUs, sync, data, size) &&
+           index::writeAll(fd, encoded, sizeof(encoded));
 }
 
 inline bool readRecoverySample(int fd, RecoverySample& result) {

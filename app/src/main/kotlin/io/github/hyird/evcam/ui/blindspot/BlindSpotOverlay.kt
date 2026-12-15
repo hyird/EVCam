@@ -14,15 +14,17 @@ import androidx.core.view.doOnAttach
 import androidx.core.view.doOnDetach
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class BlindSpotOverlay(
     private val context: Context,
-    private val attachPreview: (Int, Surface) -> Unit,
+    private val parentScope: CoroutineScope,
+    private val attachPreview: (Int, Surface, BlindSpotCorrection) -> Unit,
+    private val updateCorrectionInEngine: (Int, BlindSpotCorrection) -> Unit,
     private val detachPreview: (Int, Surface) -> Unit,
     private val previewInputSize: (Int) -> Size?,
     private val renderedFrames: (Int) -> Long,
@@ -31,15 +33,15 @@ class BlindSpotOverlay(
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val overlayStyle = BlindSpotOverlayStyle(context)
     private val overlayViewFactory = BlindSpotOverlayViewFactory(context, overlayStyle)
+    private var correction = BlindSpotCorrection()
     private val previewSurfaceController = BlindSpotPreviewSurfaceController(
-        attachPreview = attachPreview,
+        attachPreview = { index, surface -> attachPreview(index, surface, correction) },
         detachPreview = detachPreview,
         previewInputSize = previewInputSize,
     )
     private var previewTexture: SurfaceTexture? = null
     private var surfaceScope: CoroutineScope? = null
     private val windowLayout = BlindSpotWindowLayoutController(context, windowManager, { surfaceScope }) {
-        applyPreviewTransform(textureView)
         updateMetricsText()
     }
     private val gestureController = BlindSpotOverlayGestureController(
@@ -48,11 +50,10 @@ class BlindSpotOverlay(
         resizeButtonView = { resizeButtonView },
         currentSide = { currentSide },
         shouldHandleRootTouch = ::shouldHandleRootTouch,
-        onPreviewTransformNeeded = { applyPreviewTransform(textureView) },
+        onPreviewTransformNeeded = {},
     )
     private var root: FrameLayout? = null
     private var textureView: TextureView? = null
-    private var correction = BlindSpotCorrection()
     private var cameraIndex: Int = -1
     private var dragHandleView: View? = null
     private var closeButtonView: View? = null
@@ -68,10 +69,10 @@ class BlindSpotOverlay(
         if (previewTexture === surface && previewSurfaceController.isAttached(cameraIndex)) return
         detachSurface()
         previewTexture = surface
-        applyPreviewTransform(texture)
         previewSurfaceController.attach(cameraIndex, surface)
         resetMetricsCounter()
-        surfaceScope = MainScope().also { scope ->
+        val parentJob = parentScope.coroutineContext[Job]
+        surfaceScope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentJob)).also { scope ->
             scope.launch { overlayMetrics.samplePeriodically { updateMetricsText() } }
         }
     }
@@ -83,14 +84,14 @@ class BlindSpotOverlay(
         previewSurfaceController.detach()
     }
 
-    fun show(side: String, index: Int) {
+    fun show(side: String, index: Int, nextCorrection: BlindSpotCorrection) {
         val startedMs = SystemClock.elapsedRealtime()
+        correction = nextCorrection
         if (root != null) {
             val previousSide = currentSide
             currentSide = side
-            loadTransformForSide(side)
-            applyPreviewTransform(textureView)
             if (cameraIndex == index && previewSurfaceController.isAttached(index)) {
+                updateCorrectionInEngine(index, correction)
                 return
             }
             cameraIndex = index
@@ -102,7 +103,6 @@ class BlindSpotOverlay(
         hide()
         currentSide = side
         cameraIndex = index
-        loadTransformForSide(side)
         val overlayViews = overlayViewFactory.create(
             rootTouchListener = gestureController.rootDragTouchListener,
             dragHandleTouchListener = gestureController.dragHandleTouchListener,
@@ -117,7 +117,6 @@ class BlindSpotOverlay(
         resizeButtonView = overlayViews.resizeButtonView
         resizeCornerView = overlayViews.resizeCornerView
         metricsView = overlayViews.metricsView
-        applyPreviewTransform(textureView)
         windowLayout.createParams(currentSide)
         if (!windowLayout.addView(overlayViews.root)) {
             overlayViews.textureView.surfaceTextureListener = null
@@ -140,7 +139,9 @@ class BlindSpotOverlay(
     internal fun updateCorrection(side: String, next: BlindSpotCorrection) {
         if (side != currentSide || correction == next) return
         correction = next
-        applyPreviewTransform(textureView)
+        if (cameraIndex >= 0 && previewSurfaceController.isAttached(cameraIndex)) {
+            updateCorrectionInEngine(cameraIndex, next)
+        }
     }
 
     fun hide() {
@@ -168,9 +169,7 @@ class BlindSpotOverlay(
                 attachSurface(surfaceTexture)
             }
 
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                if (previewTexture === surface) applyPreviewTransform(textureView)
-            }
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
 
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
                 if (previewTexture === surface) overlayMetrics.onFrameDisplayed()
@@ -208,16 +207,8 @@ class BlindSpotOverlay(
         overlayMetrics.updateText(windowLayout.currentParams, cameraIndex, metricsView, fps)
     }
 
-    private fun loadTransformForSide(side: String) {
-        correction = BlindSpotSettings.previewCorrection(context, side)
-    }
-
     private fun hideFromCloseButton() {
         onClose?.invoke() ?: hide()
-    }
-
-    private fun applyPreviewTransform(texture: TextureView?) {
-        BlindSpotTransform.apply(texture, correction)
     }
 
     private fun shouldHandleRootTouch(x: Float, y: Float): Boolean {

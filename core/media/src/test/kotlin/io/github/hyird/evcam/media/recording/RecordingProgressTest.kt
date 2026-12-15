@@ -66,6 +66,15 @@ class RecordingProgressTest {
         dual.update(7_000, sample(6).copy(requestedFrames = 210, renderedFrames = 138, writtenSamples = 138,
             dequeuedSamples = 138, bytesWritten = 800_000))
         assertFalse(dual.overloaded)
+
+        // Moderate 13% sustained codec-side rejection (4 drops/30 fps) also triggers dual fallback.
+        val moderate = RecordingProgress(0)
+        for (s in 1L..6L) {
+            moderate.update(1_000 * s, RecordingMetrics(30 * s, 26 * s, 26 * s, 4 * s, 0, 150_000 * s,
+                2_000_000, gopRejected = 2 * s, backlogRejected = 2 * s, ioUs = 4_000 * s))
+            if (s < 6) assertFalse(moderate.overloaded)
+        }
+        assertTrue(moderate.overloaded)
     }
 
     @Test fun sustainedOverloadAdjustsBitrateWithoutRestartingOrChangingSize() {

@@ -1,4 +1,4 @@
-package io.github.hyird.evcam.platform.vehicle
+package io.github.hyird.evcam.vehicle
 
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.BlindSpot
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.CustomKey
@@ -25,11 +25,15 @@ class VehicleSignals internal constructor(
     private val onTurnSignal: (String, Boolean) -> Unit,
     private val onCustomKey: () -> Unit,
     private val worker: CoroutineDispatcher,
-    private val open: (() -> Boolean) -> VehicleStream,
+    private val open: (VehicleInputs, () -> Boolean) -> VehicleStream,
     private val warn: (String) -> Unit,
 ) : AutoCloseable {
     constructor(scope: CoroutineScope, onTurnSignal: (String, Boolean) -> Unit, onCustomKey: () -> Unit) : this(
-        scope, onTurnSignal, onCustomKey, Dispatchers.IO.limitedParallelism(1), ::GrpcVehicleStream,
+        scope,
+        onTurnSignal,
+        onCustomKey,
+        Dispatchers.IO.limitedParallelism(1),
+        ::GrpcVehicleStream,
         { AppLog.w("VehicleSignals", it) },
     )
 
@@ -65,7 +69,7 @@ class VehicleSignals internal constructor(
         requested.value = next?.let(::Request)
         if (next != null && runner == null) runner = scope.launch(worker) {
             // collectLatest cancels and joins the previous attempt (including its snapshot job)
-            // before configuring JNI for a new one. Disabled services never launch this collector.
+            // before opening a new stream. Disabled services never launch this collector.
             requested.collectLatest { request ->
                 events.disconnected()
                 events.configure(request?.inputs)
@@ -92,7 +96,7 @@ class VehicleSignals internal constructor(
     private suspend fun subscribe(request: Request) {
         val job = currentCoroutineContext().job
         while (job.isActive && requested.value === request) {
-            val stream = open { job.isActive && requested.value === request }
+            val stream = open(request.inputs) { job.isActive && requested.value === request }
             val status = try {
                 listen(request, stream)
             } finally {
@@ -112,7 +116,7 @@ class VehicleSignals internal constructor(
     }
 
     private suspend fun listen(request: Request, stream: VehicleStream): Status = coroutineScope {
-        transport({ return@coroutineScope it }) { stream.start(request.inputs.button) }
+        transport({ return@coroutineScope it }) { stream.start() }
         val snapshots = launch { requestSnapshot(request, stream) }
         try {
             while (isActive && requested.value === request) {
@@ -160,8 +164,6 @@ class VehicleSignals internal constructor(
         operation()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (error: LinkageError) {
-        failed(Status.FAILED_PRECONDITION.withCause(error))
     } catch (error: RuntimeException) {
         failed(Status.fromThrowable(error))
     }

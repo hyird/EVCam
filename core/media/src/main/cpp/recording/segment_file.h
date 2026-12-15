@@ -43,18 +43,72 @@ public:
     SegmentFile() = default;
     SegmentFile(const SegmentFile&) = delete;
     SegmentFile& operator=(const SegmentFile&) = delete;
+    SegmentFile(SegmentFile&& other) noexcept
+        : fd_(std::exchange(other.fd_, -1)),
+          indexFd_(std::exchange(other.indexFd_, -1)),
+          suffix_(std::exchange(other.suffix_, 0)),
+          preallocated_(std::exchange(other.preallocated_, false)),
+          flushedEnd_(std::exchange(other.flushedEnd_, 0)),
+          hintedEnd_(std::exchange(other.hintedEnd_, 0)),
+          identity_(other.identity_),
+          stem_(std::move(other.stem_)),
+          staging_(std::move(other.staging_)),
+          index_(std::move(other.index_)),
+          path_(std::move(other.path_)) {}
+    SegmentFile& operator=(SegmentFile&& other) noexcept {
+        if (this != &other) {
+            discard();
+            fd_ = std::exchange(other.fd_, -1);
+            indexFd_ = std::exchange(other.indexFd_, -1);
+            suffix_ = std::exchange(other.suffix_, 0);
+            preallocated_ = std::exchange(other.preallocated_, false);
+            flushedEnd_ = std::exchange(other.flushedEnd_, 0);
+            hintedEnd_ = std::exchange(other.hintedEnd_, 0);
+            identity_ = other.identity_;
+            stem_ = std::move(other.stem_);
+            staging_ = std::move(other.staging_);
+            index_ = std::move(other.index_);
+            path_ = std::move(other.path_);
+        }
+        return *this;
+    }
     ~SegmentFile() { discard(); }
 
     int fd() const { return fd_; }
     int indexFd() const { return indexFd_; }
     const std::string& path() const { return path_; }
 
-    bool checkpoint() const {
-        return matches(staging_, identity_) && TEMP_FAILURE_RETRY(fdatasync(fd_)) == 0 &&
-               TEMP_FAILURE_RETRY(fdatasync(indexFd_)) == 0;
+    // Wait only for the previous window while starting asynchronous writeback on
+    // new dirty pages, avoiding multi-hundred-ms full-file stalls on USB flash.
+    bool checkpoint() {
+        if (!matches(staging_, identity_)) return false;
+#if defined(__linux__) || defined(__ANDROID__)
+        struct stat current{};
+        if (fstat(fd_, &current) != 0) return false;
+        const off_t end = current.st_size;
+        if (flushedEnd_ > 0 &&
+            TEMP_FAILURE_RETRY(sync_file_range(fd_, 0, flushedEnd_, SYNC_FILE_RANGE_WAIT_BEFORE |
+                                               SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER)) != 0) {
+            if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+            return fullSync();
+        }
+        if (end > flushedEnd_ &&
+            TEMP_FAILURE_RETRY(sync_file_range(fd_, flushedEnd_, end - flushedEnd_, SYNC_FILE_RANGE_WRITE)) != 0) {
+            if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+            return fullSync();
+        }
+        flushedEnd_ = hintedEnd_ = end;
+        if (TEMP_FAILURE_RETRY(sync_file_range(indexFd_, 0, 0, SYNC_FILE_RANGE_WRITE)) != 0 &&
+            errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+            return false;
+        }
+        return true;
+#else
+        return fullSync();
+#endif
     }
 
-    bool create(const std::string& directory, int64_t wallMs) {
+    bool create(const std::string& directory, int64_t wallMs, int64_t preallocateBytes = 0) {
         const time_t seconds = wallMs / 1000;
         std::tm local{};
         char timestamp[16];
@@ -95,7 +149,18 @@ public:
                 errno = error;
                 return false;
             }
+            preallocated_ = false;
+#if defined(__linux__) || defined(__ANDROID__)
+            if (preallocateBytes > 0 &&
+                TEMP_FAILURE_RETRY(fallocate(fd_, FALLOC_FL_KEEP_SIZE, 0,
+                                             static_cast<off_t>(preallocateBytes))) == 0) {
+                preallocated_ = true;
+            }
+#else
+            (void)preallocateBytes;
+#endif
             suffix_ = suffix;
+            flushedEnd_ = hintedEnd_ = 0;
             path_ = std::move(candidate);
             staging_ = std::move(staging);
             index_ = std::move(index);
@@ -104,6 +169,29 @@ public:
         }
         errno = EEXIST;
         return false;
+    }
+
+    // Release unused unwritten extents reserved with FALLOC_FL_KEEP_SIZE before final fsync.
+    void trimPreallocation() {
+        if (!preallocated_ || fd_ < 0) return;
+        struct stat current{};
+        if (fstat(fd_, &current) == 0 && current.st_size > 0) {
+            (void)TEMP_FAILURE_RETRY(ftruncate(fd_, current.st_size));
+        }
+        preallocated_ = false;
+    }
+
+    void hintWriteback(int64_t minStepBytes = 512 << 10) {
+#if defined(__linux__) || defined(__ANDROID__)
+        struct stat current{};
+        if (fd_ < 0 || fstat(fd_, &current) != 0 || current.st_size - hintedEnd_ < minStepBytes) return;
+        if (TEMP_FAILURE_RETRY(sync_file_range(fd_, hintedEnd_, current.st_size - hintedEnd_,
+                                               SYNC_FILE_RANGE_WRITE)) == 0) {
+            hintedEnd_ = current.st_size;
+        }
+#else
+        (void)minStepBytes;
+#endif
     }
 
     // Discard only an aborted start. Once writing begins, preserve both files
@@ -193,7 +281,13 @@ private:
         close(std::exchange(indexFd_, -1));
     }
 
+    bool fullSync() const {
+        return TEMP_FAILURE_RETRY(fdatasync(fd_)) == 0 && TEMP_FAILURE_RETRY(fdatasync(indexFd_)) == 0;
+    }
+
     int fd_ = -1, indexFd_ = -1, suffix_ = 0;
+    bool preallocated_ = false;
+    off_t flushedEnd_ = 0, hintedEnd_ = 0;
     struct stat identity_{};
     std::string stem_, staging_, index_, path_;
 };

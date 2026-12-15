@@ -1,7 +1,6 @@
 package io.github.hyird.evcam.media
 
 import android.graphics.Color
-import android.graphics.SurfaceTexture
 import android.media.MediaExtractor
 import android.os.SystemClock
 import android.view.Surface
@@ -33,14 +32,12 @@ class RecordingRecoveryTest {
         val directory = File(root, "EVCam_Video/recordings").apply { check(mkdirs()) }
         val roots = arrayOf(directory.absolutePath)
         val handle = GlesNative.create()
-        var input: SurfaceTexture? = null
         var surface: Surface? = null
         try {
             check(handle != 0L) { GlesNative.getLastError() }
-            input = SurfaceTexture(GlesNative.createTexture(handle, 0))
-            input.setDefaultBufferSize(160, 120)
-            check(GlesNative.bindInput(handle, 0, input)) { GlesNative.getLastError() }
-            surface = Surface(input)
+            surface = checkNotNull(GlesNative.createInputSurface(handle, 0, 160, 120)) {
+                GlesNative.getLastError()
+            }
             check(GlesNative.startRecording(handle, directory.absolutePath, 320, 240, 2_000_000, 30,
                 60_000, 1_704_067_200_000L, 0, "", false, PlaybackCacheMaintainer.SegmentListener(context))) {
                 GlesNative.getLastError()
@@ -52,7 +49,6 @@ class RecordingRecoveryTest {
                 val canvas = surface.lockCanvas(null)
                 canvas.drawColor(if (frame++ % 2 == 0) Color.RED else Color.BLUE)
                 surface.unlockCanvasAndPost(canvas)
-                GlesNative.signalFrame(handle, 0)
                 SystemClock.sleep(32)
                 metrics.read(handle)
                 check(SystemClock.elapsedRealtime() < deadline && metrics.active) { GlesNative.recordingError(handle) }
@@ -120,9 +116,8 @@ class RecordingRecoveryTest {
             assertTimestamps(samples.dropLast(1), repaired)
             assertArrayEquals(complete, broken.readBytes())
         } finally {
-            if (handle != 0L) GlesNative.release(handle)
             surface?.release()
-            input?.release()
+            if (handle != 0L) GlesNative.release(handle)
             root.deleteRecursively()
         }
     }

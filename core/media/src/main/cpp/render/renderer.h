@@ -7,7 +7,6 @@
 #include <optional>
 
 struct ANativeWindow;
-struct ASurfaceTexture;
 
 namespace evcam {
 
@@ -35,28 +34,27 @@ struct Correction {
 };
 
 class EncoderSurface;
-
 struct CapturedInputs;
+struct ImageReaderHandle;
 
-// All methods, including construction and destruction, run on the EGL thread.
+// All mutating methods run on the EGL render thread.
 class Renderer {
 public:
     Renderer();
     ~Renderer();
     bool initialize();
     void configure(const Scene& scene);
-    unsigned createTexture(int slot);
-    // Takes ownership of the ASurfaceTexture reference on success only.
-    bool bindInput(int slot, ASurfaceTexture* texture);
-    void destroyInput(int slot);
+    bool bindInput(int slot, std::shared_ptr<ImageReaderHandle> input);
+    bool destroyInput(int slot, const ImageReaderHandle* expected = nullptr);
     std::optional<int64_t> latch(int slot, int64_t arrivalNs);
+    int64_t inputTimestamp(int slot) const;
 
     // Windows are borrowed. Acquire a reference while attached; null detaches.
     bool setPreview(int slot, bool secondary, ANativeWindow* window, PreviewOptions options);
-    void setCorrection(int slot, Correction correction);
+    void setCorrection(int slot, bool secondary, Correction correction);
     bool setComposite(ANativeWindow* window);
     std::unique_ptr<EncoderSurface> prepareEncoder(int width, int height);
-    bool capture(CapturedInputs& bank);
+    void capture(CapturedInputs& bank) const;
     bool expireInput(int slot, std::chrono::steady_clock::time_point now);
     std::chrono::steady_clock::time_point inputDeadline(int slot) const;
     bool hasPreview(int slot) const;

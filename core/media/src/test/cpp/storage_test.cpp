@@ -201,7 +201,19 @@ void testContainer(const fs::path& scratch) {
     const auto movie = box("moov", box("trak", box("mdia", box("minf", box("stbl", sizes)))));
     const auto bytes = ftyp + movie + box("mdat", "123456712345678");
     const auto good = inspect(bytes);
-    assert(good.complete && good.samples == 2 && good.end - good.payload == 15);
+    assert(good.complete && good.startsWithSync && good.samples == 2 && good.end - good.payload == 15);
+    const auto syncFirst = box("stss", word(0) + word(1) + word(1));
+    const auto withStss = ftyp + box("moov", box("trak", box("mdia", box("minf", box("stbl", sizes + syncFirst))))) +
+                          box("mdat", "123456712345678");
+    assert(inspect(withStss).complete && inspect(withStss).startsWithSync);
+    const auto syncSecond = box("stss", word(0) + word(1) + word(2));
+    const auto missingOpeningSync = ftyp + box("moov", box("trak", box("mdia", box("minf", box("stbl", sizes + syncSecond))))) +
+                                    box("mdat", "123456712345678");
+    assert(!inspect(missingOpeningSync).complete && !inspect(missingOpeningSync).startsWithSync);
+    const auto twoTracks = ftyp + box("moov", box("trak", box("mdia", box("minf", box("stbl", sizes)))) +
+                                      box("trak", box("mdia", box("minf", box("stbl", sizes))))) +
+                           box("mdat", "123456712345678");
+    assert(!inspect(twoTracks).complete);
     const auto shortRead = inspect(bytes.substr(0, bytes.size() - 3));
     assert(!shortRead.complete && shortRead.samples == 2 && shortRead.end - shortRead.payload == 12);
     const auto interrupted = inspect(ftyp + box("free", "reserved") + word(1) + "mdat" + word(0) + word(0) + "data");

@@ -12,7 +12,6 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.service.CameraServiceCommands
 import java.util.Locale
@@ -79,7 +78,6 @@ internal class BlindSpotCorrectionSettingsSection(
                     BlindSpotSettings.WINDOW_MODE_SYSTEM_SMALL_WINDOW
                 }
                 BlindSpotSettings.setWindowMode(activity, mode)
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
                 Toast.makeText(activity, "补盲窗口已切换为${labels[position]}", Toast.LENGTH_SHORT).show()
             },
             widthDp = 240,
@@ -99,7 +97,6 @@ internal class BlindSpotCorrectionSettingsSection(
         val enableSwitch = cards.settingSwitch(BlindSpotSettings.isCorrectionEnabled(activity)) { enabled ->
             BlindSpotSettings.setCorrectionEnabled(activity, enabled)
             paramsContainer.visibility = if (enabled) View.VISIBLE else View.GONE
-            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
         }
         enableRow.addView(enableSwitch)
         return enableRow
@@ -107,7 +104,6 @@ internal class BlindSpotCorrectionSettingsSection(
 
     private fun resetButton(onReset: () -> Unit): View = cards.actionButton("恢复默认参数", {
         BlindSpotSettings.resetAllCorrections(activity)
-        CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
         Toast.makeText(activity, "补盲矫正参数已恢复默认", Toast.LENGTH_SHORT).show()
         onReset()
     }, minWidthDp = 220, minHeightDp = 80).apply {
@@ -141,7 +137,6 @@ internal class BlindSpotCorrectionSettingsSection(
             if (next == current) return
             current = next
             BlindSpotSettings.setCorrection(activity, side, next)
-            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
         }
         container.addView(sliderRow(
             "缩放X",

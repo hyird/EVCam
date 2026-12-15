@@ -62,7 +62,7 @@ internal class RecordingProgress(val startedAt: Long) {
         val congested = phase == RecordingPhase.RECORDING && sample.writtenSamples > 0 &&
             metrics.segmentIndex == sample.segmentIndex && !metrics.muxStage.storage &&
             metrics.ioUs - sample.ioUs < elapsed * 200 && arrivals >= 10 &&
-            saved * 5 < arrivals * 4 && dropped * 5 >= arrivals && (gop + backlog) * 10 >= arrivals
+            saved * 10 < arrivals * 9 && dropped * 10 >= arrivals && (gop + backlog) * 10 >= arrivals
         overloadedSince = if (congested) overloadedSince ?: sampledAt else null
         sampledAt = now
         sample = metrics

@@ -2,7 +2,6 @@ package io.github.hyird.evcam.ui.settings
 
 import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
 import io.github.hyird.evcam.domain.settings.FisheyeParams
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.platform.settings.FisheyeSettings
 import io.github.hyird.evcam.service.CameraServiceCommands
 
@@ -68,9 +67,7 @@ internal class FisheyeSettingsController(
         CameraServiceCommands.showBlindSpotPreview(activity, blindSpotSideForIndex(index))
     }
 
-    private fun refreshFisheye() {
-        CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.FISHEYE)
-    }
+    private fun refreshFisheye() = Unit
 
     private fun blindSpotSideForIndex(index: Int): String = if (index == RIGHT_INDEX) "right" else "left"
 

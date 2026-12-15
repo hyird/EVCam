@@ -6,15 +6,16 @@
 #
 
 # ==================== 配置区域 ====================
+PACKAGE_NAME="io.github.hyird.evcam"
 EXPECTED_DEVICE="e245"
+DEFAULT_CAR_USER="11"
+BACKUP_DIR="/data/media/${DEFAULT_CAR_USER}/${PACKAGE_NAME}/backup"
+RESTORE_SELINUX=0
 
 # 文件路径
 LIFECTL_FILE="/system/etc/geely_lifectl_start_list.xml"
 WHITELIST_FILE="/system/etc/ecarx_str_policies.xml"
 BGMS_FILE="/vendor/etc/bgms_config.xml"
-
-# 备份目录
-BACKUP_DIR="/data/media/11/io.github.hyird.evcam/backup"
 
 # ==================== 工具函数 ====================
 
@@ -39,6 +40,39 @@ print_step() {
     echo "===== $1 ====="
 }
 
+cleanup_environment() {
+    if [ "$RESTORE_SELINUX" = "1" ]; then
+        setenforce 1 2>/dev/null
+        if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+            print_info "已恢复 SELinux 为 Enforcing 模式"
+        else
+            print_warning "尝试恢复 SELinux Enforcing 未成功"
+        fi
+    fi
+}
+
+trap cleanup_environment EXIT
+
+resolve_backup_dir() {
+    current_user=$(am get-current-user 2>/dev/null | tr -d '[:space:]')
+    case "$current_user" in
+        ''|0|*[!0-9]*) current_user="" ;;
+    esac
+    if [ -n "$current_user" ] && [ -d "/data/media/${current_user}/${PACKAGE_NAME}/backup" ]; then
+        BACKUP_DIR="/data/media/${current_user}/${PACKAGE_NAME}/backup"
+    elif [ -d "/data/media/${DEFAULT_CAR_USER}/${PACKAGE_NAME}/backup" ]; then
+        BACKUP_DIR="/data/media/${DEFAULT_CAR_USER}/${PACKAGE_NAME}/backup"
+    else
+        for candidate in /data/media/*/"${PACKAGE_NAME}"/backup; do
+            if [ -d "$candidate" ]; then
+                BACKUP_DIR="$candidate"
+                break
+            fi
+        done
+    fi
+    print_info "备份检索目录: $BACKUP_DIR"
+}
+
 # ==================== 步骤 1：检查设备型号 ====================
 
 check_device_model() {
@@ -57,6 +91,7 @@ check_device_model() {
 
     if echo "$DEVICE_PRODUCT $DEVICE_MODEL $DEVICE_NAME $BUILD_PRODUCT" | grep -qi "$EXPECTED_DEVICE"; then
         print_success "设备型号匹配：检测到 E245 设备"
+        resolve_backup_dir
         return 0
     else
         print_error "设备型号不匹配！"
@@ -77,14 +112,14 @@ check_write_permission() {
     fi
     print_success "已确认 ADB shell 具有 root 权限（UID 0）"
 
-    # 将 SELinux 设为宽容模式，避免 "inaccessible or not found" 错误
     SELINUX_STATUS=$(getenforce 2>/dev/null)
     print_info "当前 SELinux 状态: $SELINUX_STATUS"
     if [ "$SELINUX_STATUS" = "Enforcing" ]; then
         setenforce 0 2>/dev/null
         NEW_STATUS=$(getenforce 2>/dev/null)
         if [ "$NEW_STATUS" = "Permissive" ]; then
-            print_success "SELinux 已设为 Permissive（宽容模式）"
+            RESTORE_SELINUX=1
+            print_success "SELinux 已临时设为 Permissive（脚本退出时自动恢复）"
         else
             print_warning "SELinux 设置失败，后续操作可能受 SELinux 拦截"
         fi
@@ -141,7 +176,6 @@ check_backup_files() {
 
     FOUND_ANY=0
 
-    # 检查 bgms_config.xml 备份（最关键）
     BGMS_LATEST=$(ls -t "$BACKUP_DIR"/bgms_config.xml.bak.* 2>/dev/null | head -1)
     if [ -n "$BGMS_LATEST" ] && [ -f "$BGMS_LATEST" ]; then
         print_success "找到 bgms_config.xml 备份: $(basename "$BGMS_LATEST")"
@@ -156,7 +190,6 @@ check_backup_files() {
         print_warning "未找到 bgms_config.xml 备份"
     fi
 
-    # 检查 geely_lifectl_start_list.xml 备份
     LIFECTL_LATEST=$(ls -t "$BACKUP_DIR"/geely_lifectl_start_list.xml.bak.* 2>/dev/null | head -1)
     if [ -n "$LIFECTL_LATEST" ] && [ -f "$LIFECTL_LATEST" ]; then
         print_success "找到 geely_lifectl_start_list.xml 备份: $(basename "$LIFECTL_LATEST")"
@@ -171,7 +204,6 @@ check_backup_files() {
         print_warning "未找到 geely_lifectl_start_list.xml 备份"
     fi
 
-    # 检查 ecarx_str_policies.xml 备份
     WHITELIST_LATEST=$(ls -t "$BACKUP_DIR"/ecarx_str_policies.xml.bak.* 2>/dev/null | head -1)
     if [ -n "$WHITELIST_LATEST" ] && [ -f "$WHITELIST_LATEST" ]; then
         print_success "找到 ecarx_str_policies.xml 备份: $(basename "$WHITELIST_LATEST")"
@@ -303,65 +335,39 @@ verify_restore() {
     return 0
 }
 
-# ==================== 主函数 ====================
-
 main() {
     echo ""
     echo "=============================================="
-    echo "  EVCam 白名单配置恢复脚本"
-    echo "  从备份恢复系统白名单配置"
+    echo "  EVCam 车机白名单配置恢复脚本"
     echo "=============================================="
     echo ""
-    echo "将恢复以下文件（如有备份）："
-    echo "  1. $LIFECTL_FILE (服务启动列表)"
-    echo "  2. $WHITELIST_FILE (Ecarx STR白名单)"
-    echo "  3. $BGMS_FILE (BGMS后台白名单)"
-    echo ""
-    echo "备份目录：$BACKUP_DIR"
+    echo "将从备份恢复以下文件："
+    echo "  1. $BGMS_FILE (BGMS后台白名单)"
+    echo "  2. $LIFECTL_FILE (服务启动列表)"
+    echo "  3. $WHITELIST_FILE (Ecarx STR白名单)"
     echo ""
 
-    # 步骤 1：检查设备型号
-    check_device_model
-    if [ $? -ne 0 ]; then
-        exit 1
-    fi
+    check_device_model || exit 1
+    check_write_permission || exit 1
+    check_backup_files || exit 1
 
-    # 步骤 2：检查写入权限
-    check_write_permission
-    if [ $? -ne 0 ]; then
-        exit 1
-    fi
-
-    # 步骤 3：检查备份文件
-    check_backup_files
-    if [ $? -ne 0 ]; then
-        exit 1
-    fi
-
-    # 步骤 4：恢复文件
-    restore_files
-    if [ $? -ne 0 ]; then
+    restore_files || {
         print_error "恢复失败！"
         exit 1
-    fi
+    }
 
-    # 步骤 5：验证恢复
-    verify_restore
-    if [ $? -ne 0 ]; then
+    verify_restore || {
         print_error "验证失败！"
         exit 1
-    fi
+    }
 
-    # 完成
     echo ""
     echo "=============================================="
-    print_success "恢复完成！请重启车机使配置生效"
+    print_success "配置恢复完成！"
     echo "=============================================="
     echo ""
-    print_info "恢复后 EVCam 的白名单配置将被移除"
-    print_info "如需重新配置，请再次使用「一键配置」功能"
+    print_info "请重启车机使恢复的配置生效"
     echo ""
 }
 
-# 执行主函数
 main "$@"

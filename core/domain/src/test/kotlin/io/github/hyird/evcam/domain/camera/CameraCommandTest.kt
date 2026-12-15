@@ -1,22 +1,16 @@
 package io.github.hyird.evcam.domain.camera
 
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CameraCommandTest {
-    @Test fun staleBootRequestsCannotForceRecording() {
+    @Test fun staleBootAndLegacySettingsCommandsAreRejected() {
         assertNull(CameraCommand.decode("camera.auto-record"))
-        assertEquals(CameraCommand.ToggleRecording, CameraCommand.decode(CameraCommand.ToggleRecording.action))
-    }
-
-    @Test fun settingsRequireAnExplicitKnownCategory() {
-        val action = CameraCommand.SettingsChanged(SettingsCategory.AVOIDANCE).action
-        assertEquals(CameraCommand.SettingsChanged(SettingsCategory.BLIND_SPOT), CameraCommand.decode(action, "BLIND_SPOT"))
-        listOf(null, "", "all", "OTHER").forEach { assertNull(CameraCommand.decode(action, it)) }
+        assertNull(CameraCommand.decode("camera.settings", "BLIND_SPOT"))
         assertNull(CameraCommand.decode("io.github.hyird.evcam.action.REFRESH_FISHEYE"))
         assertNull(CameraCommand.decode(null))
+        assertEquals(CameraCommand.ToggleRecording, CameraCommand.decode(CameraCommand.ToggleRecording.action))
     }
 
     @Test fun malformedPreviewCommandsDoNotOpenAnotherCamera() {

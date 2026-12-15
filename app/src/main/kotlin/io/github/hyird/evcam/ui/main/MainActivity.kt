@@ -18,22 +18,18 @@ import io.github.hyird.evcam.service.CameraServiceCommands
 import io.github.hyird.evcam.service.CameraServiceUiApi
 import io.github.hyird.evcam.service.keepalive.ManualExit
 import io.github.hyird.evcam.ui.playback.VideoPlaybackActivity
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
-    companion object {
-        const val EXTRA_AUTO_START_FROM_BOOT = "auto_start_from_boot"
-        const val EXTRA_SILENT_MODE = "silent_mode"
-    }
-
     private lateinit var binding: ActivityMainBinding
     private lateinit var previewBinder: MainPreviewBinder
     private lateinit var recordingUi: MainRecordingUiController
     private val smallWindowGuard = MainSmallWindowGuard(this)
     private val serviceBinder = MainCameraServiceBinder(this, ::onServiceChanged)
     private var service: CameraServiceUiApi? = null
-    private var hideWhenRecording = false
+    private var uiStateCollector: Job? = null
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) {
             recordingUi.render(null, "相机权限未授予，点按录制按钮重新授权")
@@ -57,7 +53,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
         setContentView(binding.root)
-        previewBinder = MainPreviewBinder(binding, lifecycleScope) { service }
+        previewBinder = MainPreviewBinder(binding) { service }
         recordingUi = MainRecordingUiController(binding, lifecycleScope)
         recordingUi.render(null)
         TimeWatermark.applyStyle(binding.tvDatetime)
@@ -71,7 +67,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         binding.btnStartRecord.setOnClickListener {
-            hideWhenRecording = false
             if (!hasCameraPermission()) requestCamera.launch(Manifest.permission.CAMERA)
             else service?.toggleRecording() ?: Toast.makeText(this, "相机服务启动中", Toast.LENGTH_SHORT).show()
         }
@@ -107,22 +102,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun acceptLaunch(intent: Intent, fresh: Boolean): Boolean {
-        val boot = intent.getBooleanExtra(EXTRA_AUTO_START_FROM_BOOT, false)
-        val silent = intent.getBooleanExtra(EXTRA_SILENT_MODE, false)
-        if (fresh && !boot && !silent && !MainActivityLauncher.isServiceLaunch(intent)) {
+        if (fresh && !MainActivityLauncher.isServiceLaunch(intent)) {
             ManualExit.resume(this)
         }
         if (ManualExit.isActive(this)) {
             finish()
             return false
         }
-        // Boot is an automatic launch, never a manual recording command.
-        hideWhenRecording = boot && silent
         return true
     }
 
     override fun onStop() {
-        // 返回回看页时，暂停后的实时画面仍参与转场。等页面不可见再解绑预览和录制状态。
         serviceBinder.unbind()
         super.onStop()
     }
@@ -136,8 +126,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun onServiceChanged(camera: CameraServiceUiApi?) {
         if (service === camera) return
+        uiStateCollector?.cancel()
+        uiStateCollector = null
         service?.let { previous ->
-            previous.setUiStatusListener(null)
             previewBinder.unbind()
             previous.setUiVisibility(false, null)
             recordingUi.render(null)
@@ -147,12 +138,10 @@ class MainActivity : AppCompatActivity() {
         camera.ensureReadyAfterPermissions()
         camera.setUiVisibility(true) { moveTaskToBack(true) }
         previewBinder.bind()
-        camera.setUiStatusListener { status ->
-            recordingUi.render(status)
-            previewBinder.updatePlaceholders()
-            if (hideWhenRecording && (status.camera.recording || !status.wanted)) {
-                hideWhenRecording = false
-                moveTaskToBack(true)
+        uiStateCollector = lifecycleScope.launch {
+            camera.uiState.collect { state ->
+                recordingUi.render(state)
+                previewBinder.render(state)
             }
         }
     }

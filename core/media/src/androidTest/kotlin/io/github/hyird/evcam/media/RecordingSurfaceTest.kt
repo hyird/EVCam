@@ -3,7 +3,6 @@ package io.github.hyird.evcam.media
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.SurfaceTexture
 import android.media.ImageReader
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -35,7 +34,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-/** Exercise the real SurfaceTexture → EGL → MediaCodec → MP4 path without a four-camera HAL. */
+/** Exercise the real AImageReader/AHardwareBuffer → EGLImage → MediaCodec → MP4 path without a four-camera HAL. */
 @RunWith(AndroidJUnit4::class)
 class RecordingSurfaceTest {
     private companion object { const val GOP_FRAMES = 30 }
@@ -82,12 +81,10 @@ class RecordingSurfaceTest {
                     pixels[offset + 2].toInt() and 255))
             }
         }, Handler(Looper.getMainLooper()))
-        val inputs = mutableListOf<SurfaceTexture>()
         val surfaces = mutableListOf<Surface>()
         val handle = GlesNative.create()
         try {
             check(handle != 0L) { GlesNative.getLastError() }
-            val frameHandler = Handler(GlesNative.frameLooper(handle))
             val metrics = NativeMetricsSnapshot()
             fun send(slot: Int, color: Int) {
                 val surface = surfaces[slot]
@@ -110,12 +107,10 @@ class RecordingSurfaceTest {
             // Prime all slots before attaching a consumer, then vary only the top-left camera.
             val initial = intArrayOf(Color.BLUE, Color.GREEN, Color.BLUE, Color.YELLOW)
             for (i in initial.indices) {
-                val input = SurfaceTexture(GlesNative.createTexture(handle, i))
-                inputs += input
-                input.setDefaultBufferSize(160, 120)
-                check(GlesNative.bindInput(handle, i, input)) { GlesNative.getLastError() }
-                input.setOnFrameAvailableListener({ GlesNative.signalFrame(handle, i) }, frameHandler)
-                surfaces += Surface(input)
+                val surface = checkNotNull(GlesNative.createInputSurface(handle, i, 160, 120)) {
+                    GlesNative.getLastError()
+                }
+                surfaces += surface
                 send(i, initial[i])
             }
             val primingDeadline = SystemClock.elapsedRealtime() + 3_000
@@ -147,7 +142,7 @@ class RecordingSurfaceTest {
                 val color = if (index % 2 == 0) Color.RED else Color.GREEN
                 send(0, color)
                 expectPreview(color)
-                captures += inputs.first().timestamp
+                captures += GlesNative.inputTimestamp(handle, 0)
                 // Don't overwrite a pending image: this case tests timestamp fidelity, not saturation.
                 val deadline = SystemClock.elapsedRealtime() + 2_000
                 while (true) {
@@ -175,10 +170,8 @@ class RecordingSurfaceTest {
             assertTrue(thumbnail.width > 0 && thumbnail.height > 0)
             thumbnail.recycle()
         } finally {
-            inputs.forEach { it.setOnFrameAvailableListener(null) }
-            if (handle != 0L) GlesNative.release(handle)
             surfaces.forEach(Surface::release)
-            inputs.forEach(SurfaceTexture::release)
+            if (handle != 0L) GlesNative.release(handle)
             preview.close()
             root.deleteRecursively()
         }

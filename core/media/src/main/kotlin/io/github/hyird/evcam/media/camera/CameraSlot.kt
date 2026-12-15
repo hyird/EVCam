@@ -1,13 +1,10 @@
 package io.github.hyird.evcam.media.camera
 
-import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraManager
 import android.os.SystemClock
 import android.util.Size
-import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CameraSpec
-import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeCompositor
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.platform.concurrent.MediaParallelism
@@ -26,9 +23,6 @@ internal class CameraSlot(
     private val compositor: NativeCompositor,
 ) {
     private var transition: Job? = null
-    private val signalLock = Any()
-    private var texture: SurfaceTexture? = null
-    private var surface: Surface? = null
     private var camera = 0L
     private val monitor = InputMonitor()
     private var advertisedFps = 0
@@ -38,8 +32,7 @@ internal class CameraSlot(
     var unsupportedSize: Size? = null
         private set
 
-    // Polling never joins a slow HAL. Slots share the serialized control dispatcher for
-    // compositor calls, but issue independent device queries, opens and closes in parallel.
+    // Polling never joins a slow HAL. Independent camera opens and closes run on cameraIo.
     fun poll(control: CoroutineScope, manager: CameraManager, requestedSize: Size, metrics: NativeMetricsSnapshot, now: Long) {
         if (transition?.isCompleted == false) return
         val latched = metrics.latched(index)
@@ -75,39 +68,27 @@ internal class CameraSlot(
             return
         }
         unsupportedSize = null
-        val id = compositor.createTexture(index)
-        if (id == 0) {
-            AppLog.e(TAG, "Cannot create ${spec.name} input: ${compositor.lastError()}")
-            return
-        }
         try {
-            val input = SurfaceTexture(id)
-            synchronized(signalLock) { texture = input }
-            input.setDefaultBufferSize(requestedSize.width, requestedSize.height)
-            if (!compositor.bindInput(index, input)) {
-                AppLog.e(TAG, "Cannot bind ${spec.name} input: ${compositor.lastError()}")
-                return
-            }
-            input.setOnFrameAvailableListener({ source ->
-                synchronized(signalLock) {
-                    if (source === texture) compositor.signalFrame(index)
-                }
-            }, compositor.frameHandler)
-            val output = Surface(input)
-            surface = output
             withContext(hardware) {
                 // Record ownership before the cancellable dispatch back. close() joins
                 // this job and must see even a handle returned during cancellation.
-                camera = GlesNative.openCamera(spec.cameraId, output, inputConfig.minFps, inputConfig.maxFps)
-                if (camera == 0L) AppLog.e(TAG, "Cannot open ${spec.name}/${spec.cameraId}: ${GlesNative.getLastError()}")
+                camera = compositor.openCameraInput(
+                    index,
+                    spec.cameraId,
+                    requestedSize.width,
+                    requestedSize.height,
+                    inputConfig.minFps,
+                    inputConfig.maxFps,
+                )
+                if (camera == 0L) {
+                    AppLog.e(TAG, "Cannot open ${spec.name}/${spec.cameraId}: ${compositor.lastError()}")
+                }
             }
             if (camera != 0L) advertisedFps = inputConfig.rateHint
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: RuntimeException) {
             AppLog.e(TAG, "Cannot prepare ${spec.name}/${spec.cameraId}", error)
-        } finally {
-            if (camera == 0L) closeInput()
         }
     }
 
@@ -118,23 +99,13 @@ internal class CameraSlot(
     }
 
     private suspend fun releaseCamera() {
-        if (camera == 0L) return
+        val active = camera
+        if (active == 0L) return
         withContext(NonCancellable) {
-            withContext(hardware) { GlesNative.closeCamera(camera) }
             camera = 0L
-            closeInput()
+            advertisedFps = 0
+            withContext(hardware) { compositor.closeCameraInput(index, active) }
         }
-    }
-
-    private fun closeInput() {
-        // Wait for any in-flight signal before freeing the texture or the native owner.
-        val input = synchronized(signalLock) { texture.also { texture = null } }
-        input?.setOnFrameAvailableListener(null)
-        compositor.destroyInput(index)
-        surface?.release()
-        surface = null
-        input?.release()
-        advertisedFps = 0
     }
 
     private companion object {

@@ -6,25 +6,53 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
+/** Diagnostic runtime timestamps kept purely in memory without disk churn. */
 object KeepAliveStatus {
-    private val format = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.US)
-    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences("keep_alive_status", Context.MODE_PRIVATE)
+    private data class Snapshot(
+        val trigger: String = "无",
+        val triggerMs: Long = 0L,
+        val workerMs: Long = 0L,
+        val createdMs: Long = 0L,
+        val destroyedMs: Long = 0L,
+    )
 
-    fun recordTrigger(context: Context, source: String, reason: String) {
-        prefs(context).edit().putString("trigger", "$source/$reason").putLong("trigger_ms", System.currentTimeMillis()).apply()
+    private val format = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.US)
+    private val state = AtomicReference(Snapshot())
+
+    private inline fun update(transform: (Snapshot) -> Snapshot) {
+        while (true) {
+            val prev = state.get()
+            if (state.compareAndSet(prev, transform(prev))) return
+        }
     }
 
-    fun recordWorker(context: Context) = prefs(context).edit().putLong("worker_ms", System.currentTimeMillis()).apply()
-    fun recordServiceCreated(context: Context) = prefs(context).edit().putLong("created_ms", System.currentTimeMillis()).apply()
-    fun recordServiceDestroyed(context: Context) = prefs(context).edit().putLong("destroyed_ms", System.currentTimeMillis()).apply()
+    fun recordTrigger(context: Context, source: String, reason: String) {
+        val now = System.currentTimeMillis()
+        update { it.copy(trigger = "$source/$reason", triggerMs = now) }
+    }
+
+    fun recordWorker(context: Context) {
+        val now = System.currentTimeMillis()
+        update { it.copy(workerMs = now) }
+    }
+
+    fun recordServiceCreated(context: Context) {
+        val now = System.currentTimeMillis()
+        update { it.copy(createdMs = now) }
+    }
+
+    fun recordServiceDestroyed(context: Context) {
+        val now = System.currentTimeMillis()
+        update { it.copy(destroyedMs = now) }
+    }
 
     fun summary(context: Context): String {
-        val prefs = prefs(context)
-        fun time(key: String): String {
-            val value = prefs.getLong(key, 0L)
-            return if (value == 0L) "无" else format.format(Instant.ofEpochMilli(value).atZone(ZoneId.systemDefault()))
-        }
+        val current = state.get()
+        fun time(ms: Long): String =
+            if (ms == 0L) "无" else format.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
+
         val wake = when {
             !ManualExit.canRestart(context) -> "已关闭"
             CameraForegroundService.isRunning -> "服务运行中"
@@ -33,8 +61,8 @@ object KeepAliveStatus {
         }
         val accessibility = KeepAliveAccessibilityService.runningMinutes()?.let { "运行 $it 分钟" } ?: "未连接"
         return "后台恢复：$wake；无障碍：$accessibility\n" +
-            "最后触发：${prefs.getString("trigger", "无")} ${time("trigger_ms")}\n" +
-            "定期检查：${time("worker_ms")}\n" +
-            "服务创建：${time("created_ms")}；销毁：${time("destroyed_ms")}"
+            "最后触发：${current.trigger} ${time(current.triggerMs)}\n" +
+            "定期检查：${time(current.workerMs)}\n" +
+            "服务创建：${time(current.createdMs)}；销毁：${time(current.destroyedMs)}"
     }
 }

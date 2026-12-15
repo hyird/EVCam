@@ -4,36 +4,44 @@ import android.content.Context
 import android.provider.Settings
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.SettingsRepository
+import io.github.hyird.evcam.platform.settings.SettingsStore
 
 internal object ManualExit {
-    private const val PREFS = "manual_exit"
-    private const val EXIT_BOOT = "boot"
-    private const val GENERATION = "generation"
-
-    fun generation(context: Context): Long = prefs(context).getLong(GENERATION, 0L)
+    fun generation(context: Context): Long =
+        SettingsStore.current(context).runtime.manualExitGeneration
 
     fun isActive(context: Context): Boolean {
-        val p = prefs(context)
-        return p.contains(EXIT_BOOT) && LaunchRules.exitApplies(p.getInt(EXIT_BOOT, LaunchRules.UNKNOWN_BOOT), bootCount(context))
+        val runtime = SettingsStore.current(context).runtime
+        return runtime.manualExitActive && LaunchRules.exitApplies(runtime.manualExitBoot, bootCount(context))
     }
 
-    // apply() publishes the boot marker and generation together before stopSelf. Android
-    // flushes pending preference writes at lifecycle boundaries without a main-thread commit.
     fun mark(context: Context) {
-        prefs(context).edit().putInt(EXIT_BOOT, bootCount(context)).putLong(GENERATION, generation(context) + 1).apply()
+        val boot = bootCount(context)
+        SettingsStore.update(context, immediateFlush = true) { current ->
+            current.copy(
+                runtime = current.runtime.copy(
+                    manualExitActive = true,
+                    manualExitBoot = boot,
+                    manualExitGeneration = current.runtime.manualExitGeneration + 1L,
+                ),
+            )
+        }
         KeepAliveStarter.setEnabled(context, false)
     }
 
     fun resume(context: Context) {
-        val p = prefs(context)
-        if (p.contains(EXIT_BOOT)) p.edit().remove(EXIT_BOOT).apply()
+        if (!SettingsStore.current(context).runtime.manualExitActive) return
+        SettingsStore.update(context, immediateFlush = true) { current ->
+            current.copy(runtime = current.runtime.copy(manualExitActive = false))
+        }
     }
 
     fun onBootCompleted(context: Context) {
-        val p = prefs(context)
-        if (!p.contains(EXIT_BOOT)) return
-        val exitBoot = p.getInt(EXIT_BOOT, LaunchRules.UNKNOWN_BOOT)
-        if (!LaunchRules.exitApplies(exitBoot, bootCount(context), bootCompleted = true)) resume(context)
+        val runtime = SettingsStore.current(context).runtime
+        if (!runtime.manualExitActive) return
+        if (!LaunchRules.exitApplies(runtime.manualExitBoot, bootCount(context), bootCompleted = true)) {
+            resume(context)
+        }
     }
 
     fun canRestart(context: Context, requestedGeneration: Long = generation(context)): Boolean =
@@ -46,8 +54,6 @@ internal object ManualExit {
         automatic = automatic,
         restartEnabled = automatic && SettingsRepository.startupPolicy(context).autoStartOnBoot,
     )
-
-    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun bootCount(context: Context): Int = try {
         Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, LaunchRules.UNKNOWN_BOOT)

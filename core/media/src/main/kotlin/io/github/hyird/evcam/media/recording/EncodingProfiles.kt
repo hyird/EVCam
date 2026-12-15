@@ -96,15 +96,20 @@ internal class EncodingProfiles(
         profiles.sortWith(compareByDescending<EncodingProfile> { it.hardware }
             .thenByDescending { it.rateHint == inputFps }
             .thenByDescending { it.rateHint }
-            .thenByDescending { it.dual }
             // Prefer HEVC on hardware and the less CPU-intensive AVC on software.
-            .thenByDescending { it.hevc == it.hardware })
-        // The instance count is only a hint. Retry the exact same format and
-        // dimensions on one instance before moving on to a different codec.
+            .thenByDescending { it.hevc == it.hardware }
+            .thenByDescending { it.dual })
+        // Start on a single instance for continuous VBR rate control and zero
+        // surface switches; keep dual 30-frame GOP mode immediately behind for
+        // drivers that fail to emit closed-GOP IDRs on runtime sync requests.
         val candidates = ArrayDeque<EncodingProfile>()
         for (profile in profiles) {
-            candidates.add(profile)
-            if (profile.dual) candidates.add(profile.copy(dual = false))
+            if (profile.dual) {
+                candidates.add(profile.copy(dual = false))
+                candidates.add(profile)
+            } else {
+                candidates.add(profile)
+            }
         }
         return candidates
     }

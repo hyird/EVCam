@@ -11,17 +11,13 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.CameraMapping
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.StartupSettings
 import io.github.hyird.evcam.platform.settings.VehicleModelSettings
-import io.github.hyird.evcam.service.CameraServiceCommands
 import io.github.hyird.evcam.service.keepalive.KeepAliveStatus
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class GeneralSettingsSection(
     private val activity: SettingsActivity,
@@ -41,12 +37,8 @@ class GeneralSettingsSection(
         val row = cards.cardRow()
         val texts = cards.cardTexts("保活状态", "正在读取保活状态…", 0)
         val summaryText = texts.getChildAt(1) as TextView
-        var refreshJob: Job? = null
         fun refresh() {
-            refreshJob?.cancel()
-            refreshJob = activity.homeScope.launch {
-                summaryText.text = withContext(Dispatchers.IO) { KeepAliveStatus.summary(activity.applicationContext) }
-            }
+            summaryText.text = KeepAliveStatus.summary(activity.applicationContext)
         }
         row.addView(texts)
         row.addView(cards.actionButton("刷新", ::refresh, minWidthDp = 168, minHeightDp = 88))
@@ -75,7 +67,6 @@ class GeneralSettingsSection(
         val summaryText = texts.getChildAt(1) as TextView
 
         fun applyVehicle() {
-            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.VEHICLE)
             summaryText.text = vehicleModelSubtitle()
             onChanged()
         }
@@ -186,7 +177,6 @@ class GeneralSettingsSection(
         checked = StartupSettings.isAutoStartOnBoot(activity),
         onCheckedChange = { enabled ->
             StartupSettings.setAutoStartOnBoot(activity, enabled)
-            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STARTUP)
             AppLog.i(TAG, "autoStartOnBoot=$enabled")
         }
     )
@@ -197,7 +187,6 @@ class GeneralSettingsSection(
         checked = StartupSettings.isAutoStartRecording(activity),
         onCheckedChange = { enabled ->
             StartupSettings.setAutoStartRecording(activity, enabled)
-            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STARTUP)
             AppLog.i(TAG, "autoStartRecording=$enabled")
         }
     )

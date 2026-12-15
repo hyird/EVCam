@@ -13,7 +13,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.service.CameraServiceCommands
 
@@ -273,9 +272,7 @@ internal class BlindSpotSecondaryDisplaySettingsSection(
         notifyChanged()
     }
 
-    private fun notifyChanged() {
-        CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.BLIND_SPOT)
-    }
+    private fun notifyChanged() = Unit
 
     private fun dp(value: Int): Int = cards.dp(value)
 }

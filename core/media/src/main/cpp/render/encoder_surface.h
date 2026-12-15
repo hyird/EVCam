@@ -1,37 +1,90 @@
 #pragma once
 
+#include "camera/camera_input.h"
 #include "frame_handoff.h"
 #include "scene.h"
 #include "watermark.h"
 
 #include <EGL/eglext.h>
+#include <media/NdkImage.h>
 
+#include <array>
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <vector>
 
 namespace evcam {
 
 class SegmentWriter;
 
-// Four independent, uncorrected captures, never a flattened preview. Only the
-// preview context uses the FBOs. The encoder reads the shared textures.
+// Cached per-AHardwareBuffer EGLImageKHR shared across reusable BufferQueue slots.
+// Outlives in-flight encoder frames even if the camera session detaches its cache.
+struct EglImageSlot {
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLImageKHR image = EGL_NO_IMAGE_KHR;
+
+    EglImageSlot(EGLDisplay d, EGLImageKHR img) noexcept : display(d), image(img) {}
+    EglImageSlot(const EglImageSlot&) = delete;
+    EglImageSlot& operator=(const EglImageSlot&) = delete;
+    ~EglImageSlot() {
+        const auto& ext = EglExt::get();
+        if (image != EGL_NO_IMAGE_KHR && display != EGL_NO_DISPLAY && ext.destroyImageKHR) {
+            ext.destroyImageKHR(display, image);
+        }
+    }
+};
+
+// Cross-context zero-copy AHardwareBuffer + EGLImageKHR wrapper.
+// `owner` is declared first so AImageReader outlives AImage_delete() and `eglSlot`.
+struct HardwareFrame {
+    std::shared_ptr<ImageReaderHandle> owner;
+    std::shared_ptr<EglImageSlot> eglSlot;
+    AImage* image = nullptr;
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLImageKHR eglImage = EGL_NO_IMAGE_KHR;
+    EGLSyncKHR acquireSync = EGL_NO_SYNC_KHR;
+    uint64_t id = 0;
+
+    HardwareFrame() = default;
+    HardwareFrame(const HardwareFrame&) = delete;
+    HardwareFrame& operator=(const HardwareFrame&) = delete;
+    ~HardwareFrame() {
+        const auto& ext = EglExt::get();
+        if (acquireSync != EGL_NO_SYNC_KHR && display != EGL_NO_DISPLAY && ext.destroySyncKHR) {
+            ext.destroySyncKHR(display, acquireSync);
+        }
+        if (image) AImage_delete(image);
+    }
+};
+
+// Four independent zero-copy hardware frames, never an intermediate RGBA FBO copy.
 struct CapturedInputs {
-    CameraImages images{};
-    std::array<GLuint, kCameraCount> framebuffers{};
-    std::array<uint64_t, kCameraCount> versions{};
-    // The producer publishes a capture fence. After presentation the encoder
-    // replaces it with the read fence guarding reuse of this bank.
-    EGLSyncKHR fence = EGL_NO_SYNC_KHR;
-    int width = 0, height = 0;
+    std::array<std::shared_ptr<HardwareFrame>, kCameraCount> frames{};
+    std::shared_ptr<const LensTable> lenses;
+    uint64_t lensRevision = 0;
+    uint8_t enableMask = 0;
+    // Guards release of `frames` back to Camera HAL until the encoder GPU finishes sampling.
+    GpuFence readFence{};
+
+    void clear(EGLDisplay display) {
+        readFence.destroy(display);
+        for (auto& frame : frames) frame.reset();
+        lenses.reset();
+        enableMask = 0;
+    }
 };
 
 class EncoderSurface final {
 public:
-    EncoderSurface(EGLDisplay display, EGLConfig config, EGLContext shared, int width, int height);
+    EncoderSurface(EGLDisplay display, EGLConfig config, int clientVersion, int width, int height);
     ~EncoderSurface();
-    bool start(SegmentWriter& writer, WatermarkSource source, std::function<void()> resume);
+    bool start(SegmentWriter& writer, WatermarkAtlas atlas, std::function<void()> resume);
     bool stop(const std::function<void()>& interrupt = {});
     bool failed() const { return failed_.load(); }
     int64_t presented() const { return presented_.load(); }
@@ -40,24 +93,33 @@ public:
     int64_t backlogRejected() const { return backlogRejected_.load(); }
     int64_t gopWaitUs() const { return gopWaitUs_.load(); }
 
-    // Producer only. No GPU/codec waits, no recording draw, no allocation on the CPU.
-    bool offer(Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer, int64_t& dropped);
-    void releaseInputs(); // Preview context, after stop() has joined.
+    // Producer only. Pure pointer handoff: zero GL calls, zero waits, zero allocations.
+    bool offer(const Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer, int64_t& dropped);
 
 private:
     using Frames = FrameHandoff<CapturedInputs>;
-    void run(SegmentWriter& writer, WatermarkSource source, const std::function<void()>& resume);
-    bool initialize(JNIEnv* env, jclass watermark);
-    bool waitForCapture(EGLSyncKHR fence);
-    bool present(JNIEnv* env, EGLSurface surface, Frames::Frame& frame);
+    void run(SegmentWriter& writer, WatermarkAtlas atlas, const std::function<void()>& resume);
+    bool initialize(const WatermarkAtlas& atlas);
+    bool ensureThumbnailTarget();
+    void startThumbnailReadback(SegmentWriter& writer, const CameraImages& images);
+    void harvestThumbnail(SegmentWriter& writer, bool wait);
+    bool present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame);
+    void clearBanks();
 
     const EGLDisplay display_;
     const EGLConfig config_;
-    const EGLContext shared_;
+    const int clientVersion_;
     const int width_, height_;
     SceneProgram scene_;
     Watermark watermark_;
-    bool gpuWait_ = false;
+    std::array<GLuint, kCameraCount> oesTextures_{};
+    std::array<uint64_t, kCameraCount> boundFrameIds_{};
+    CameraImages images_{};
+    uint64_t appliedLensRevision_ = 0;
+    GLuint thumbFbo_ = 0, thumbTex_ = 0, thumbPbo_ = 0;
+    GLsync thumbSync_ = nullptr;
+    std::vector<uint8_t> thumbScratch_;
+    bool eglWaitSyncSupported_ = false;
     Frames frames_;
     CodecBacklog backlog_;
     int extraFrames_ = 0;

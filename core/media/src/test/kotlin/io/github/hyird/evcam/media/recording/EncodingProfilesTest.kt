@@ -2,11 +2,12 @@ package io.github.hyird.evcam.media.recording
 
 import io.github.hyird.evcam.domain.settings.RecordingCodec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EncodingProfilesTest {
-    @Test fun manualFormatSurvivesDualFailureAndAllSubsequentRetries() {
+    @Test fun manualFormatStartsSingleAndKeepsDualFallbackBeforeOtherCodecs() {
         for (selection in listOf(RecordingCodec.AVC, RecordingCodec.HEVC)) {
             val encoders = EncodingProfiles(1920, 1080, 30, selection)
             val hevc = selection == RecordingCodec.HEVC
@@ -16,16 +17,16 @@ class EncodingProfilesTest {
             encoders.add("software", hevc, false, 1..30_000_000, 4) { _, _ -> 1..30 }
             val candidates = encoders.ranked()
             val first = candidates.removeFirst()
-            assertTrue(first.dual)
+            assertFalse(first.dual)
             assertEquals("primary", first.codecName)
             assertEquals(hevc, first.hevc)
-            assertEquals(first.copy(dual = false), candidates.removeFirst())
+            assertEquals(first.copy(dual = true), candidates.removeFirst())
             assertEquals(listOf("secondary", "software"), candidates.map { it.codecName })
             assertTrue(candidates.all { !it.dual && it.hevc == hevc })
         }
     }
 
-    @Test fun dualRejectionSurvivesRediscoveryButNotADifferentCodecFormatOrResolution() {
+    @Test fun historyPromotesDualOnMissingIdrAndDropsDualOnRejectionWithoutEmptyingCandidates() {
         fun discover(width: Int = 1920): ArrayDeque<EncodingProfile> {
             val encoders = EncodingProfiles(width, 1080, 30)
             for (name in listOf("primary", "other")) for (hevc in listOf(true, false)) {
@@ -34,19 +35,28 @@ class EncodingProfilesTest {
             return encoders.ranked()
         }
         val history = EncoderHistory()
-        val failed = discover().first()
-        history.rejectDual(failed)
+        val single = discover().first()
+        assertFalse(single.dual)
+        history.preferDual(single)
         val rediscovered = discover()
-        val expected = rediscovered.drop(1)
-        val retry = history.filter(rediscovered)
-        assertEquals(expected, retry.toList())
-        assertEquals(failed.codecName, retry.first().codecName)
-        assertEquals(failed.hevc, retry.first().hevc)
-        assertEquals(false, retry.first().dual)
-        assertTrue(retry.any { it.dual && it.codecName == failed.codecName && it.hevc != failed.hevc })
-        assertTrue(retry.any { it.dual && it.codecName != failed.codecName && it.hevc == failed.hevc })
-        assertTrue(history.filter(discover(1440)).first().dual)
-        assertTrue(EncoderHistory().filter(discover()).first().dual)
+        val expectedSingle = rediscovered.first()
+        val expectedDual = rediscovered.elementAt(1)
+        val promoted = history.filter(rediscovered)
+        assertEquals(expectedDual, promoted.first())
+        assertEquals(expectedSingle, promoted.elementAt(1))
+        assertFalse(history.filter(discover(1440)).first().dual)
+
+        // If the promoted dual mode later congests or fails, rejection overrides preference.
+        val failedDual = promoted.first()
+        history.rejectDual(failedDual)
+        val afterRejection = discover()
+        val expectedFallback = afterRejection.first()
+        val retry = history.filter(afterRejection)
+        assertEquals(expectedFallback, retry.first())
+        assertFalse(retry.any { it.dual && it.codecName == failedDual.codecName && it.hevc == failedDual.hevc })
+        assertTrue(retry.any { it.dual && it.codecName == failedDual.codecName && it.hevc != failedDual.hevc })
+        assertTrue(retry.any { it.dual && it.codecName != failedDual.codecName && it.hevc == failedDual.hevc })
+        assertFalse(EncoderHistory().filter(discover()).first().dual)
     }
 
     @Test fun manualSelectionDoesNotSubstituteAnotherFormatWhenUnavailable() {
@@ -56,13 +66,13 @@ class EncodingProfilesTest {
         assertTrue(encoders.ranked().isEmpty())
     }
 
-    @Test fun autoTriesParallelHardwareAndItsSingleFallbackBeforeSwitchingFormats() {
+    @Test fun autoPrefersHardwareHevcThenPairsSingleAndDualForMultiInstanceCodecs() {
         val encoders = EncodingProfiles(1280, 720, 30)
         encoders.add("hevc", true, true, 1..20_000_000, 1) { _, _ -> 1..30 }
         encoders.add("avc", false, true, 1..20_000_000, 2) { _, _ -> 1..30 }
         val candidates = encoders.ranked()
-        assertEquals(listOf("avc", "avc", "hevc"), candidates.map { it.codecName })
-        assertEquals(listOf(true, false, false), candidates.map { it.dual })
+        assertEquals(listOf("hevc", "avc", "avc"), candidates.map { it.codecName })
+        assertEquals(listOf(false, false, true), candidates.map { it.dual })
     }
 
     @Test fun recoveryCanOnlySwitchCodecsAtTheRequestedResolution() {

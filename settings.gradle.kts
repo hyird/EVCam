@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "EVCam"
 include(":app")
-include(":core:domain", ":core:platform", ":core:media")
+include(":core:domain", ":core:platform", ":core:vehicle", ":core:media")

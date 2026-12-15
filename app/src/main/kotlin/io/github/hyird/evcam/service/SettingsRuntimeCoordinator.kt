@@ -1,14 +1,18 @@
 package io.github.hyird.evcam.service
 
 import android.content.Context
-import io.github.hyird.evcam.domain.settings.SettingsCategory
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.camera.CameraEngine
 import io.github.hyird.evcam.platform.settings.SettingsRepository
-import io.github.hyird.evcam.platform.vehicle.VehicleSignals
 import io.github.hyird.evcam.service.avoidance.AvoidanceController
 import io.github.hyird.evcam.service.keepalive.KeepAliveOrchestrator
 import io.github.hyird.evcam.service.preview.BlindSpotController
+import io.github.hyird.evcam.vehicle.VehicleSignals
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
+/** Observes the in-memory [SettingsRepository.flow] directly without disk round-trips or broadcast categories. */
 internal class SettingsRuntimeCoordinator(
     private val context: Context,
     private val engine: CameraEngine,
@@ -18,28 +22,64 @@ internal class SettingsRuntimeCoordinator(
     private val keepAlive: KeepAliveOrchestrator,
     private val onAutoRecordingChanged: (Boolean) -> Unit,
 ) {
-    fun refreshVehicleSignals() = signals.configure(blindSpot.config, SettingsRepository.customKeyConfig(context))
+    private var applied: SettingsSnapshot.All = SettingsRepository.snapshot(context)
+    private var collector: Job? = null
 
-    fun onSettingsChanged(category: SettingsCategory) = when (category) {
-        SettingsCategory.STARTUP -> {
-            onAutoRecordingChanged(SettingsRepository.startupPolicy(context).autoStartRecording)
-            keepAlive.refresh()
+    fun start(scope: CoroutineScope) {
+        applied = SettingsRepository.snapshot(context)
+        signals.configure(applied.blindSpot, applied.customKey)
+        collector?.cancel()
+        collector = scope.launch {
+            SettingsRepository.flow(context).collect { next ->
+                applyDiff(applied, next)
+                applied = next
+            }
         }
-        SettingsCategory.RECORDING -> engine.reloadRecording()
-        SettingsCategory.STORAGE -> engine.reloadStorage()
-        SettingsCategory.VEHICLE -> engine.reloadCameras()
-        SettingsCategory.FISHEYE -> engine.applyFisheyeSettings()
-        SettingsCategory.BLIND_SPOT -> updateBlindSpot()
-        SettingsCategory.CUSTOM_KEY -> refreshVehicleSignals()
-        SettingsCategory.AVOIDANCE -> avoidance.updateConfig(SettingsRepository.avoidanceConfig(context))
     }
 
-    private fun updateBlindSpot() {
-        val old = blindSpot.config
-        val next = SettingsRepository.blindSpotConfig(context)
-        blindSpot.updateConfig(next)
-        if (old.enabled != next.enabled || old.turnSignalPropId != next.turnSignalPropId ||
-            old.leftValue != next.leftValue || old.rightValue != next.rightValue || old.offValue != next.offValue
-        ) refreshVehicleSignals()
+    fun stop() {
+        collector?.cancel()
+        collector = null
+    }
+
+    private fun applyDiff(old: SettingsSnapshot.All, next: SettingsSnapshot.All) {
+        if (old === next) return
+        if (old.startup != next.startup) {
+            onAutoRecordingChanged(next.startup.autoStartRecording)
+            keepAlive.refresh()
+        }
+        if (old.vehicle != next.vehicle) {
+            engine.reloadCameras()
+            if (!next.recording.hasExplicitResolution) engine.reloadRecording()
+        }
+        if (old.recording != next.recording) {
+            engine.reloadRecording()
+        }
+        if (old.storage != next.storage) {
+            engine.reloadStorage()
+        }
+        if (old.fisheye != next.fisheye) {
+            engine.applyFisheyeSettings(next.fisheye)
+        }
+        if (old.avoidance != next.avoidance) {
+            avoidance.updateConfig(next.avoidance)
+        }
+        if (old.blindSpot != next.blindSpot) {
+            blindSpot.updateConfig(next.blindSpot)
+        }
+        if (signalInputsChanged(old, next)) {
+            signals.configure(next.blindSpot, next.customKey)
+        }
+    }
+
+    private fun signalInputsChanged(old: SettingsSnapshot.All, next: SettingsSnapshot.All): Boolean {
+        if (old.customKey != next.customKey) return true
+        val a = old.blindSpot
+        val b = next.blindSpot
+        return a.enabled != b.enabled ||
+            a.turnSignalPropId != b.turnSignalPropId ||
+            a.leftValue != b.leftValue ||
+            a.rightValue != b.rightValue ||
+            a.offValue != b.offValue
     }
 }

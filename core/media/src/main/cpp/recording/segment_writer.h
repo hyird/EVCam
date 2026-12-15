@@ -3,10 +3,12 @@
 #include "recording_health.h"
 
 #include <android/native_window.h>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace evcam {
 
@@ -26,13 +28,19 @@ struct SegmentOptions {
 // One MP4 track per recording, with one or two hardware input surfaces.
 class SegmentWriter {
 public:
-    using Finalized = std::function<void(const std::string&)>;
+    static constexpr int kThumbnailWidth = 320;
+    static constexpr int kThumbnailHeight = 180;
+    static constexpr std::size_t kThumbnailBytes = kThumbnailWidth * kThumbnailHeight * 4;
+    using Finalized = std::function<void(const std::string&, const std::vector<uint8_t>&)>;
+
     static std::unique_ptr<SegmentWriter> start(const RecordingConfig& config, Finalized finalized,
                                                 const std::shared_ptr<RecordingFault>& fault);
     ~SegmentWriter();
     ANativeWindow* window(int lane) const;
     // Encoder thread only. A negative lane means both groups are still in use.
     int submitInput(int64_t ptsNs);
+    bool takeThumbnailRequest();
+    void setThumbnail(std::vector<uint8_t> rgba);
     int64_t dequeuedSamples() const;
     bool canSubmit() const;
     bool failed() const;

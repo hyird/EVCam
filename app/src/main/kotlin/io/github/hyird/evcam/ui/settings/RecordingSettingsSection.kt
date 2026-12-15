@@ -10,11 +10,9 @@ import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.domain.camera.RecordingBitrate
 import io.github.hyird.evcam.domain.settings.RecordingCodec
-import io.github.hyird.evcam.domain.settings.SettingsCategory
+import io.github.hyird.evcam.media.camera.CameraDeviceCapabilities
 import io.github.hyird.evcam.platform.settings.RecordingConfig
 import io.github.hyird.evcam.platform.settings.RecordingSettings
-import io.github.hyird.evcam.platform.settings.SettingsRepository
-import io.github.hyird.evcam.service.CameraServiceCommands
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -31,8 +29,8 @@ class RecordingSettingsSection(
         val header = cards.cardTexts("录制设置", "正在读取摄像头分辨率…", 0, useWeight = false)
         row.addView(header)
         loadJob = activity.homeScope.launch {
-            val available = RecordingSettings.loadResolutionOptions(activity.applicationContext)
-            val config = SettingsRepository.recordingConfig(activity, available)
+            val available = CameraDeviceCapabilities.loadSupportedSizes(activity.applicationContext)
+            val config = CameraDeviceCapabilities.resolveRecordingConfig(activity, available = available)
             val sizes = if (config.size in available) available else listOf(config.size) + available
             val summary = header.getChildAt(1) as TextView
             summary.text = summaryFor(config.size)
@@ -62,7 +60,6 @@ class RecordingSettingsSection(
                 val size = sizes[index]
                 RecordingSettings.setResolution(activity, size)
                 summary.text = summaryFor(size)
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.RECORDING)
             },
         ))
         controls.addView(dropdownCell(
@@ -77,7 +74,6 @@ class RecordingSettingsSection(
             selectedIndex = RecordingCodec.entries.indexOf(config.codec),
             onSelected = { index ->
                 RecordingSettings.setCodec(activity, RecordingCodec.entries[index])
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.RECORDING)
             },
         ))
         controls.addView(dropdownCell(
@@ -86,7 +82,6 @@ class RecordingSettingsSection(
             selectedIndex = RecordingSettings.segmentMinuteOptions.indexOf(config.segmentMinutes),
             onSelected = { index ->
                 RecordingSettings.setSegmentMinutes(activity, RecordingSettings.segmentMinuteOptions[index])
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.RECORDING)
             },
         ))
         row.addView(controls)

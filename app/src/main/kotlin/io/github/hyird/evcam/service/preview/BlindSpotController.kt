@@ -6,13 +6,12 @@ import android.view.Surface
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.platform.settings.SettingsRepository
 import io.github.hyird.evcam.ui.blindspot.BlindSpotSecondaryDisplayOverlay
 import kotlinx.coroutines.CoroutineScope
 
 internal class BlindSpotController(
-    private val context: Context,
+    context: Context,
     scope: CoroutineScope,
     isDisplayPowerOn: () -> Boolean,
     isUiVisible: () -> Boolean,
@@ -20,14 +19,15 @@ internal class BlindSpotController(
     avoidanceTarget: () -> String?,
     previewIndexForSide: (String) -> Int?,
     previewDescription: (Int) -> String,
-    attachPreview: (Int, Surface) -> Unit,
+    attachPreview: (Int, Surface, BlindSpotCorrection) -> Unit,
+    updatePrimaryCorrection: (Int, BlindSpotCorrection) -> Unit,
     detachPreview: (Int, Surface) -> Unit,
     previewInputSize: (Int) -> Size?,
     renderedFrames: (Int) -> Long,
     hideFisheyePreview: () -> Unit,
     hideUi: () -> Unit,
     showToast: (String) -> Unit,
-    private val attachSecondaryPreview: (Int, Surface, Int) -> Boolean,
+    private val attachSecondaryPreview: (Int, Surface, Int, BlindSpotCorrection) -> Boolean,
     private val detachSecondaryPreview: (Int) -> Boolean,
     private val setSecondaryPreviewCorrection: (Int, BlindSpotCorrection) -> Boolean,
 ) {
@@ -45,22 +45,23 @@ internal class BlindSpotController(
         shouldAvoidWindow = shouldAvoidWindow,
         avoidanceTarget = avoidanceTarget,
         windowMode = { config.windowMode },
+        correctionForSide = { side -> config.previewCorrectionFor(side) },
         previewIndexForSide = previewIndexForSide,
         previewDescription = previewDescription,
         attachPreview = attachPreview,
+        updatePrimaryCorrection = updatePrimaryCorrection,
         detachPreview = detachPreview,
         previewInputSize = previewInputSize,
         renderedFrames = renderedFrames,
         hideFisheyePreview = hideFisheyePreview,
         hideUi = hideUi,
         showToast = showToast,
-        showSecondaryOverlay = { side -> showSecondaryDisplay(side) },
-        hideSecondaryOverlay = { hideSecondaryDisplay() },
+        onSecondaryTargetChanged = ::syncSecondaryDisplay,
         hideDelayMs = { config.hideDelayMs },
     )
 
     val activeCameraIndex: Int
-        get() = windowCoordinator.activeCameraIndex
+        get() = maxOf(windowCoordinator.activeCameraIndex, secondaryCameraIndex)
 
     fun onTurnSignal(side: String, on: Boolean) = windowCoordinator.handleTurnSignal(side, on)
 
@@ -71,38 +72,74 @@ internal class BlindSpotController(
             hide()
             return
         }
-        val side = displayedSide ?: return
-        // Per-side values live outside the signal snapshot and can change even if old == next.
-        val correction = BlindSpotSettings.previewCorrection(context, side)
+        val side = displayedSide ?: windowCoordinator.currentSide ?: return
+        val correction = next.previewCorrectionFor(side)
         windowCoordinator.updateWindow(side, correction)
-        if (old.secondaryDisplay != next.secondaryDisplay) showSecondaryDisplay(side)
-        if (secondaryCameraIndex >= 0) applySecondaryCorrection(secondaryCameraIndex, correction)
+        val index = windowCoordinator.activeCameraIndex.takeIf { it >= 0 } ?: secondaryCameraIndex
+        if (index >= 0) {
+            syncSecondaryDisplay(side, index)
+        }
     }
 
     fun showPreview(side: String) {
         windowCoordinator.showPreview(side)
     }
 
+    fun dismissSession(sessionId: Long) {
+        windowCoordinator.dismissSession(sessionId)
+    }
+
     fun hide() {
         windowCoordinator.hide()
     }
 
-    private fun showSecondaryDisplay(side: String) {
-        val sd = config.secondaryDisplay
-        val cameraIndex = windowCoordinator.activeCameraIndex
-        if (cameraIndex < 0) return
-        displayedSide = side
-        if (!sd.enabled || sd.displayId < 0) {
-            secondaryOverlay.hide()
+    private fun syncSecondaryDisplay(side: String?, cameraIndex: Int) {
+        if (side == null || cameraIndex < 0) {
+            hideSecondaryDisplay()
             return
         }
-        if (secondaryOverlay.updateLayout(sd)) return
+        val sd = config.secondaryDisplay
+        displayedSide = side
+        if (!sd.enabled || sd.displayId < 0) {
+            hideSecondaryDisplay()
+            return
+        }
+        val correction = config.previewCorrectionFor(side)
+        // Hot-switch camera slot and layout in place without destroying the secondary SurfaceView.
+        if (secondaryOverlay.updateLayout(sd)) {
+            val activeSurface = secondaryOverlay.currentSurface
+            if (activeSurface != null && activeSurface.isValid) {
+                if (secondaryCameraIndex != cameraIndex) {
+                    if (secondaryCameraIndex >= 0 && !detachSecondaryPreview(secondaryCameraIndex)) {
+                        AppLog.w(TAG, "secondary preview detach failed index=$secondaryCameraIndex")
+                    }
+                    if (attachSecondaryPreview(cameraIndex, activeSurface, sd.rotation, correction)) {
+                        secondaryCameraIndex = cameraIndex
+                        appliedSecondaryCorrection = correction
+                    } else {
+                        secondaryCameraIndex = -1
+                        appliedSecondaryCorrection = null
+                    }
+                } else {
+                    applySecondaryCorrection(cameraIndex, correction)
+                }
+            }
+            return
+        }
+
         secondaryOverlay.show(
             config = sd,
             onSurfaceReady = { surface, rotation ->
-                if (attachSecondaryPreview(cameraIndex, surface, rotation)) {
+                val activeSide = displayedSide ?: side
+                val currentCorrection = config.previewCorrectionFor(activeSide)
+                if (secondaryCameraIndex >= 0 && secondaryCameraIndex != cameraIndex &&
+                    !detachSecondaryPreview(secondaryCameraIndex)
+                ) {
+                    AppLog.w(TAG, "secondary preview detach failed index=$secondaryCameraIndex")
+                }
+                if (attachSecondaryPreview(cameraIndex, surface, rotation, currentCorrection)) {
                     secondaryCameraIndex = cameraIndex
-                    applySecondaryCorrection(cameraIndex, BlindSpotSettings.previewCorrection(context, side))
+                    appliedSecondaryCorrection = currentCorrection
                 } else {
                     AppLog.w(TAG, "secondary preview attach failed index=$cameraIndex rotation=$rotation")
                 }

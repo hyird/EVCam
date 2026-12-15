@@ -17,12 +17,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.service.CameraServiceCommands
+import io.github.hyird.evcam.service.preview.BlindSpotSession
+import io.github.hyird.evcam.service.preview.BlindSpotSessionStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.lang.ref.WeakReference
 
 class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private var presentation: Job? = null
@@ -42,16 +42,15 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
         )
     }
     private var textureView: TextureView? = null
-    private var target = BlindSpotSmallWindowTarget(side = "left", cameraIndex = -1)
+    private var target = BlindSpotSmallWindowTarget(sessionId = 0L, side = "left", cameraIndex = -1)
     private var correction = BlindSpotCorrection()
-    private var finishRequestedByService = false
+    private var closedByService = false
     private val flymeChrome = BlindSpotFlymeWindowChromeController(this)
 
     private fun startPresentation() {
         presentation?.cancel()
         presentation = lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                // The transparent window also needs a timeout if no texture ever arrives.
                 revealController.scheduleFallback(this)
                 launch {
                     delay(FLYME_CAPTION_DELAY_MS)
@@ -67,24 +66,49 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        activeActivity = WeakReference(this)
+        // If the session was cancelled while AMS was launching this Activity, close immediately.
+        val activeSession = BlindSpotSessionStore.flow.value
+        if (activeSession == null) {
+            closedByService = true
+            finish()
+            return
+        }
         onBackPressedDispatcher.addCallback(this) { finish() }
         BlindSpotSmallWindowTaskCleaner.removeOtherFlymeSmallWindowTasks(this)
         flymeChrome.disable("create")
         configureWindow()
         buildContent()
-        applyIntent(intent)
+        applySession(activeSession)
         serviceBinder.bind()
-        AppLog.i(TAG, "onCreate side=${target.side} index=${target.cameraIndex}")
+        observeSessionStore()
+        AppLog.i(TAG, "onCreate session=${target.sessionId} side=${target.side} index=${target.cameraIndex}")
+    }
+
+    private fun observeSessionStore() {
+        lifecycleScope.launch {
+            BlindSpotSessionStore.flow.collect { session ->
+                if (session == null) {
+                    closedByService = true
+                    if (!isFinishing && !isDestroyed) finish()
+                } else {
+                    applySession(session)
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        applyIntent(intent)
-        attachPreviewIfReady()
+        val session = BlindSpotSessionStore.flow.value
+        if (session == null) {
+            closedByService = true
+            finish()
+            return
+        }
+        applySession(session)
         flymeChrome.disable("new_intent")
-        AppLog.i(TAG, "onNewIntent side=${target.side} index=${target.cameraIndex}")
+        AppLog.i(TAG, "onNewIntent session=${target.sessionId} side=${target.side} index=${target.cameraIndex}")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -94,6 +118,11 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
 
     override fun onResume() {
         super.onResume()
+        if (BlindSpotSessionStore.flow.value == null) {
+            closedByService = true
+            finish()
+            return
+        }
         flymeChrome.disable("resume")
     }
 
@@ -101,13 +130,16 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
         presentation?.cancel()
         previewTexture = null
         textureView?.surfaceTextureListener = null
-        serviceBinder.unbind()
-        if (activeActivity?.get() === this) {
-            activeActivity = null
-            if (isFinishing && !finishRequestedByService) CameraServiceCommands.hideBlindSpotPreview(this)
+        val dismissedSessionId = target.sessionId
+        if (isFinishing && !closedByService && dismissedSessionId != 0L) {
+            serviceBinder.dismissSession(dismissedSessionId)
+            if (BlindSpotSessionStore.flow.value?.sessionId == dismissedSessionId) {
+                CameraServiceCommands.hideBlindSpotPreview(this)
+            }
         }
+        serviceBinder.unbind()
         super.onDestroy()
-        AppLog.i(TAG, "onDestroy side=${target.side} index=${target.cameraIndex} serviceClose=$finishRequestedByService")
+        AppLog.i(TAG, "onDestroy session=$dismissedSessionId side=${target.side} index=${target.cameraIndex} serviceClose=$closedByService")
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -117,9 +149,7 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
         attachPreviewIfReady()
     }
 
-    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-        if (previewTexture === surface) applyPreviewTransform()
-    }
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
         if (previewTexture !== surface) return
@@ -166,15 +196,16 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
         flymeChrome.disable("content")
     }
 
-    private fun applyIntent(intent: Intent?) {
-        val nextTarget = BlindSpotSmallWindowIntents.targetFrom(intent) { side ->
-            serviceBinder.previewIndexForPosition(side)
-        }
-        val targetChanged = target != nextTarget
+    private fun applySession(session: BlindSpotSession) {
+        val nextTarget = BlindSpotSmallWindowTarget(session.sessionId, session.side, session.cameraIndex)
+        val slotChanged = target.side != nextTarget.side || target.cameraIndex != nextTarget.cameraIndex
+        val correctionChanged = correction != session.correction
         target = nextTarget
-        correction = BlindSpotSettings.previewCorrection(this, target.side)
-        applyPreviewTransform()
-        if (targetChanged || !revealController.revealed) {
+        correction = session.correction
+        if (slotChanged || correctionChanged) {
+            attachPreviewIfReady()
+        }
+        if (slotChanged || !revealController.revealed) {
             revealController.resetAndHide()
             startPresentation()
         } else {
@@ -183,17 +214,7 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
     }
 
     private fun attachPreviewIfReady() {
-        serviceBinder.attachIfReady(target.cameraIndex, textureView)
-        applyPreviewTransform()
-    }
-
-    private fun finishFromService() {
-        finishRequestedByService = true
-        finish()
-    }
-
-    private fun applyPreviewTransform() {
-        BlindSpotTransform.apply(textureView, correction)
+        serviceBinder.attachIfReady(target.cameraIndex, textureView, correction)
     }
 
     private fun resetMetrics() {
@@ -210,28 +231,12 @@ class BlindSpotSmallWindowActivity : AppCompatActivity(), TextureView.SurfaceTex
         private const val TAG = "BlindSpotSmallWindow"
         private const val FLYME_CAPTION_DELAY_MS = 700L
 
-        @Volatile private var activeActivity: WeakReference<BlindSpotSmallWindowActivity>? = null
-
-        fun show(context: Context, side: String, cameraIndex: Int) {
+        fun show(context: Context, sessionId: Long, side: String, cameraIndex: Int) {
             val normalizedSide = BlindSpotSmallWindowIntents.normalizeSide(side)
-            val intent = BlindSpotSmallWindowIntents.startIntent(context, normalizedSide, cameraIndex)
+            val intent = BlindSpotSmallWindowIntents.startIntent(context, sessionId, normalizedSide, cameraIndex)
             val options = BlindSpotSmallWindowIntents.startOptions()
-            AppLog.i(TAG, "start master blind spot small window side=$normalizedSide index=$cameraIndex systemDefaultWindow=true")
+            AppLog.i(TAG, "start master blind spot small window session=$sessionId side=$normalizedSide index=$cameraIndex")
             context.startActivity(intent, options)
         }
-
-        internal fun updateActiveCorrection(side: String, next: BlindSpotCorrection) {
-            val activity = activeActivity?.get() ?: return
-            if (activity.isFinishing || activity.isDestroyed || activity.target.side != side) return
-            if (activity.correction == next) return
-            activity.correction = next
-            activity.applyPreviewTransform()
-        }
-
-        fun finishActiveFromService() {
-            val activity = activeActivity?.get() ?: return
-            activity.finishFromService()
-        }
-
     }
 }

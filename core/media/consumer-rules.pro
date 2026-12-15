@@ -2,9 +2,8 @@
 -keepclasseswithmembernames class io.github.hyird.evcam.media.jni.** { native <methods>; }
 -keep class io.github.hyird.evcam.domain.storage.PlaybackListEntry { <init>(...); }
 -keep class io.github.hyird.evcam.media.recording.RecordingWatermark {
-    <init>(int,int);
-    public android.graphics.Bitmap draw(long);
+    public static android.graphics.Bitmap bakeAtlas(int,int,float[]);
 }
 -keepclassmembers class io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer$SegmentListener {
-    public void onNativeSegmentFinalized(java.lang.String);
+    public void onNativeSegmentFinalized(java.lang.String,byte[]);
 }

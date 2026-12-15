@@ -1,4 +1,4 @@
-package io.github.hyird.evcam.platform.vehicle
+package io.github.hyird.evcam.vehicle
 
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.BlindSpot
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.CustomKey
@@ -8,12 +8,22 @@ internal data class VehicleInputs(val turn: Turn?, val button: Int?) {
     data class Turn(val property: Int, val left: Int, val right: Int, val off: Int)
 
     companion object {
+        fun from(turnConfig: Turn?, buttonPropId: Int?): VehicleInputs? =
+            if (turnConfig == null && buttonPropId == null) null else VehicleInputs(turnConfig, buttonPropId)
+
         fun from(blindSpot: BlindSpot, customKey: CustomKey): VehicleInputs? {
-            if (!blindSpot.enabled && !customKey.enabled) return null
-            val turn = if (blindSpot.enabled) with(blindSpot) {
-                Turn(turnSignalPropId, leftValue, rightValue, offValue)
-            } else null
-            return VehicleInputs(turn, customKey.buttonPropId.takeIf { customKey.enabled })
+            val turn = if (blindSpot.enabled) {
+                Turn(
+                    property = blindSpot.turnSignalPropId,
+                    left = blindSpot.leftValue,
+                    right = blindSpot.rightValue,
+                    off = blindSpot.offValue,
+                )
+            } else {
+                null
+            }
+            val button = if (customKey.enabled) customKey.buttonPropId else null
+            return from(turn, button)
         }
     }
 }
@@ -55,7 +65,7 @@ internal class VehicleEvents {
                 TURN_SIGNAL -> {
                     val mapping = config.turn ?: continue
                     val property = batch[offset + 2]
-                    if (property > 0 && property != mapping.property) continue
+                    if (property != 0 && property != mapping.property) continue
                     next = when (value) {
                         mapping.left -> VehicleAction.LEFT
                         mapping.right -> VehicleAction.RIGHT
@@ -82,7 +92,7 @@ internal class VehicleEvents {
         return actions ?: emptyList()
     }
 
-    private companion object {
+    internal companion object {
         const val TURN_SIGNAL = 1
         const val CUSTOM_KEY = 5
         const val LONG_PRESS = 4

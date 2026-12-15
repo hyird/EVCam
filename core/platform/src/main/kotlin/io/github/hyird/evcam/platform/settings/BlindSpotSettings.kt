@@ -1,24 +1,19 @@
 package io.github.hyird.evcam.platform.settings
 
 import android.content.Context
-import android.content.SharedPreferences
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.Preferences.BlindSpot
-import io.github.hyird.evcam.platform.settings.Preferences.SecondaryDisplay
-import io.github.hyird.evcam.platform.settings.Preferences.open
 
 object BlindSpotSettings {
-    const val DEFAULT_TURN_SIGNAL_PROP_ID = 557875254
-    const val WINDOW_MODE_SYSTEM_SMALL_WINDOW = "system_small_window"
-    const val WINDOW_MODE_FLOATING_OVERLAY = "floating_overlay"
-    const val LEFT_VALUE = 1
-    const val RIGHT_VALUE = 2
-    const val OFF_VALUE = 0
-    private const val DEFAULT_HIDE_DELAY_SECONDS = 1
-    const val MIN_HIDE_DELAY_SECONDS = 1
-    const val MAX_HIDE_DELAY_SECONDS = 20
+    const val DEFAULT_TURN_SIGNAL_PROP_ID = SettingsSnapshot.DEFAULT_TURN_SIGNAL_PROP_ID
+    const val WINDOW_MODE_SYSTEM_SMALL_WINDOW = SettingsSnapshot.WINDOW_MODE_SYSTEM_SMALL_WINDOW
+    const val WINDOW_MODE_FLOATING_OVERLAY = SettingsSnapshot.WINDOW_MODE_FLOATING_OVERLAY
+    const val LEFT_VALUE = SettingsSnapshot.LEFT_TURN_VALUE
+    const val RIGHT_VALUE = SettingsSnapshot.RIGHT_TURN_VALUE
+    const val OFF_VALUE = SettingsSnapshot.OFF_TURN_VALUE
+    const val MIN_HIDE_DELAY_SECONDS = SettingsSnapshot.MIN_HIDE_DELAY_SECONDS
+    const val MAX_HIDE_DELAY_SECONDS = SettingsSnapshot.MAX_HIDE_DELAY_SECONDS
     const val MIN_CORRECTION_SCALE = 0.05f
     const val MAX_CORRECTION_SCALE = 6.0f
     const val MIN_CORRECTION_TRANSLATE = -6.0f
@@ -26,183 +21,123 @@ object BlindSpotSettings {
     const val MIN_CORRECTION_ROTATION = -360.0f
     const val MAX_CORRECTION_ROTATION = 360.0f
 
-    private val defaultCorrection = BlindSpotCorrection()
-    private val defaultDisplay = SettingsSnapshot.SecondaryDisplay()
-
-    private val SharedPreferences.enabled get() = getBoolean(BlindSpot.ENABLED, false)
-    private val SharedPreferences.signalId get() = getInt(BlindSpot.SIGNAL_PROPERTY, DEFAULT_TURN_SIGNAL_PROP_ID)
-    private val SharedPreferences.correctionEnabled get() = getBoolean(BlindSpot.CORRECTION_ENABLED, false)
-    private val SharedPreferences.mode get() = getString(BlindSpot.WINDOW_MODE, null) ?: WINDOW_MODE_SYSTEM_SMALL_WINDOW
-    private val SharedPreferences.delaySeconds get() = getInt(BlindSpot.HIDE_DELAY, DEFAULT_HIDE_DELAY_SECONDS)
-    private val SharedPreferences.displayEnabled get() = getBoolean(SecondaryDisplay.ENABLED, defaultDisplay.enabled)
-    private val SharedPreferences.displayId get() = getInt(SecondaryDisplay.ID, defaultDisplay.displayId)
-    private val SharedPreferences.displayRotation get() = getInt(SecondaryDisplay.ROTATION, defaultDisplay.rotation)
-    private val SharedPreferences.displayX get() = getInt(SecondaryDisplay.X, defaultDisplay.x)
-    private val SharedPreferences.displayY get() = getInt(SecondaryDisplay.Y, defaultDisplay.y)
-    private val SharedPreferences.displayWidth get() = getInt(SecondaryDisplay.WIDTH, defaultDisplay.width)
-    private val SharedPreferences.displayHeight get() = getInt(SecondaryDisplay.HEIGHT, defaultDisplay.height)
-    private val SharedPreferences.displayBorder get() = getBoolean(SecondaryDisplay.BORDER, defaultDisplay.showBorder)
-
-    internal fun config(context: Context) = with(open(context)) {
-        SettingsSnapshot.BlindSpot(
-            enabled = enabled,
-            turnSignalPropId = signalId,
-            correctionEnabled = correctionEnabled,
-            windowMode = mode,
-            leftValue = LEFT_VALUE,
-            rightValue = RIGHT_VALUE,
-            offValue = OFF_VALUE,
-            hideDelayMs = delaySeconds * 1_000L,
-            secondaryDisplay = SettingsSnapshot.SecondaryDisplay(
-                enabled = displayEnabled,
-                displayId = displayId,
-                rotation = displayRotation,
-                x = displayX,
-                y = displayY,
-                width = displayWidth,
-                height = displayHeight,
-                showBorder = displayBorder,
-            ),
-        )
-    }
-
-    fun isEnabled(context: Context): Boolean = open(context).enabled
+    fun isEnabled(context: Context): Boolean = SettingsStore.current(context).blindSpot.enabled
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        open(context).edit().putBoolean(BlindSpot.ENABLED, enabled).apply()
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(enabled = enabled)) }
         AppLog.i("BlindSpotSettings", "enabled=$enabled")
     }
 
-    fun turnSignalPropId(context: Context): Int = open(context).signalId
+    fun turnSignalPropId(context: Context): Int = SettingsStore.current(context).blindSpot.turnSignalPropId
 
     fun setTurnSignalPropId(context: Context, propId: Int) {
-        open(context).edit().putInt(BlindSpot.SIGNAL_PROPERTY, propId).apply()
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(turnSignalPropId = propId)) }
         AppLog.i("BlindSpotSettings", "turnSignalPropId=$propId")
     }
 
-    fun windowMode(context: Context): String = open(context).mode
+    fun configureSignal(context: Context, enabled: Boolean, propId: Int) {
+        SettingsStore.update(context) {
+            it.copy(blindSpot = it.blindSpot.copy(enabled = enabled, turnSignalPropId = propId))
+        }
+        AppLog.i("BlindSpotSettings", "enabled=$enabled turnSignalPropId=$propId")
+    }
+
+    fun windowMode(context: Context): String = SettingsStore.current(context).blindSpot.windowMode
 
     fun setWindowMode(context: Context, mode: String) {
         val normalized = if (mode == WINDOW_MODE_FLOATING_OVERLAY) mode else WINDOW_MODE_SYSTEM_SMALL_WINDOW
-        open(context).edit().putString(BlindSpot.WINDOW_MODE, normalized).apply()
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(windowMode = normalized)) }
         AppLog.i("BlindSpotSettings", "windowMode=$normalized")
     }
 
-    fun isCorrectionEnabled(context: Context): Boolean = open(context).correctionEnabled
+    fun isCorrectionEnabled(context: Context): Boolean = SettingsStore.current(context).blindSpot.correctionEnabled
 
     fun setCorrectionEnabled(context: Context, enabled: Boolean) {
-        open(context).edit().putBoolean(BlindSpot.CORRECTION_ENABLED, enabled).apply()
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(correctionEnabled = enabled)) }
     }
 
     fun correction(context: Context, side: String): BlindSpotCorrection =
-        readCorrection(open(context), BlindSpot.side(side))
+        SettingsStore.current(context).blindSpot.correctionFor(side)
 
-    fun previewCorrection(context: Context, side: String): BlindSpotCorrection {
-        val prefs = open(context)
-        return if (prefs.correctionEnabled) readCorrection(prefs, BlindSpot.side(side)) else defaultCorrection
-    }
-
-    private fun readCorrection(prefs: SharedPreferences, keys: BlindSpot.Side) = BlindSpotCorrection(
-        scaleX = prefs.getFloat(keys.scaleX, defaultCorrection.scaleX),
-        scaleY = prefs.getFloat(keys.scaleY, defaultCorrection.scaleY),
-        translateX = prefs.getFloat(keys.translateX, defaultCorrection.translateX),
-        translateY = prefs.getFloat(keys.translateY, defaultCorrection.translateY),
-        rotation = prefs.getFloat(keys.rotation, defaultCorrection.rotation),
-        mirrorH = prefs.getBoolean(keys.mirrorH, defaultCorrection.mirrorH),
-        mirrorV = prefs.getBoolean(keys.mirrorV, defaultCorrection.mirrorV),
-    )
-
-    internal fun overlayConfig(
-        context: Context,
-        side: String,
-        defaultX: Int,
-        defaultY: Int,
-        defaultWidth: Int,
-        defaultHeight: Int,
-    ): SettingsSnapshot.BlindSpotOverlay {
-        val prefs = open(context)
-        val keys = BlindSpot.side(side)
-        return SettingsSnapshot.BlindSpotOverlay(
-            x = prefs.getInt(keys.x, defaultX),
-            y = prefs.getInt(keys.y, defaultY),
-            width = prefs.getInt(keys.width, defaultWidth),
-            height = prefs.getInt(keys.height, defaultHeight),
-        )
-    }
+    fun previewCorrection(context: Context, side: String): BlindSpotCorrection =
+        SettingsStore.current(context).blindSpot.previewCorrectionFor(side)
 
     fun setOverlayBounds(context: Context, side: String, x: Int, y: Int, width: Int, height: Int) {
-        val keys = BlindSpot.side(side)
-        open(context).edit()
-            .putInt(keys.x, x)
-            .putInt(keys.y, y)
-            .putInt(keys.width, width)
-            .putInt(keys.height, height)
-            .apply()
+        val bounds = SettingsSnapshot.BlindSpotOverlay(x, y, width, height)
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.withOverlay(side, bounds)) }
     }
 
     fun setCorrection(context: Context, side: String, correction: BlindSpotCorrection) {
-        val keys = BlindSpot.side(side)
-        open(context).edit()
-            .putFloat(keys.scaleX, correction.scaleX.coerceIn(MIN_CORRECTION_SCALE, MAX_CORRECTION_SCALE))
-            .putFloat(keys.scaleY, correction.scaleY.coerceIn(MIN_CORRECTION_SCALE, MAX_CORRECTION_SCALE))
-            .putFloat(keys.translateX, correction.translateX.coerceIn(MIN_CORRECTION_TRANSLATE, MAX_CORRECTION_TRANSLATE))
-            .putFloat(keys.translateY, correction.translateY.coerceIn(MIN_CORRECTION_TRANSLATE, MAX_CORRECTION_TRANSLATE))
-            .putFloat(keys.rotation, normalizeCorrectionRotation(correction.rotation))
-            .putBoolean(keys.mirrorH, correction.mirrorH)
-            .putBoolean(keys.mirrorV, correction.mirrorV)
-            .apply()
+        val sanitized = BlindSpotCorrection(
+            scaleX = correction.scaleX.coerceIn(MIN_CORRECTION_SCALE, MAX_CORRECTION_SCALE),
+            scaleY = correction.scaleY.coerceIn(MIN_CORRECTION_SCALE, MAX_CORRECTION_SCALE),
+            translateX = correction.translateX.coerceIn(MIN_CORRECTION_TRANSLATE, MAX_CORRECTION_TRANSLATE),
+            translateY = correction.translateY.coerceIn(MIN_CORRECTION_TRANSLATE, MAX_CORRECTION_TRANSLATE),
+            rotation = normalizeCorrectionRotation(correction.rotation),
+            mirrorH = correction.mirrorH,
+            mirrorV = correction.mirrorV,
+        )
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.withCorrection(side, sanitized)) }
     }
 
     fun resetAllCorrections(context: Context) {
-        val editor = open(context).edit()
-        BlindSpot.side("left").resetCorrection { editor.remove(it) }
-        BlindSpot.side("right").resetCorrection { editor.remove(it) }
-        editor.apply()
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.resetAllCorrections()) }
     }
 
-    fun hideDelaySeconds(context: Context): Int = open(context).delaySeconds
+    fun hideDelaySeconds(context: Context): Int = SettingsStore.current(context).blindSpot.hideDelaySeconds
 
     fun setHideDelaySeconds(context: Context, seconds: Int) {
         val clamped = seconds.coerceIn(MIN_HIDE_DELAY_SECONDS, MAX_HIDE_DELAY_SECONDS)
-        open(context).edit().putInt(BlindSpot.HIDE_DELAY, clamped).apply()
+        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(hideDelaySeconds = clamped)) }
     }
 
-    fun isSecondaryDisplayEnabled(context: Context): Boolean = open(context).displayEnabled
+    fun isSecondaryDisplayEnabled(context: Context): Boolean =
+        SettingsStore.current(context).blindSpot.secondaryDisplay.enabled
 
     fun setSecondaryDisplayEnabled(context: Context, enabled: Boolean) {
-        open(context).edit().putBoolean(SecondaryDisplay.ENABLED, enabled).apply()
+        SettingsStore.update(context) {
+            it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = it.blindSpot.secondaryDisplay.copy(enabled = enabled)))
+        }
     }
 
-    fun secondaryDisplayId(context: Context): Int = open(context).displayId
+    fun secondaryDisplayId(context: Context): Int =
+        SettingsStore.current(context).blindSpot.secondaryDisplay.displayId
 
     fun setSecondaryDisplayId(context: Context, id: Int) {
-        open(context).edit().putInt(SecondaryDisplay.ID, id).apply()
+        SettingsStore.update(context) {
+            it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = it.blindSpot.secondaryDisplay.copy(displayId = id)))
+        }
     }
 
-    fun secondaryDisplayRotation(context: Context): Int = open(context).displayRotation
+    fun secondaryDisplayRotation(context: Context): Int =
+        SettingsStore.current(context).blindSpot.secondaryDisplay.rotation
 
     fun setSecondaryDisplayRotation(context: Context, rotation: Int) {
-        open(context).edit().putInt(SecondaryDisplay.ROTATION, Math.floorMod(rotation, 360)).apply()
+        val normalized = Math.floorMod(rotation, 360)
+        SettingsStore.update(context) {
+            it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = it.blindSpot.secondaryDisplay.copy(rotation = normalized)))
+        }
     }
 
-    fun secondaryDisplayX(context: Context): Int = open(context).displayX
-    fun secondaryDisplayY(context: Context): Int = open(context).displayY
-    fun secondaryDisplayWidth(context: Context): Int = open(context).displayWidth
-    fun secondaryDisplayHeight(context: Context): Int = open(context).displayHeight
+    fun secondaryDisplayX(context: Context): Int = SettingsStore.current(context).blindSpot.secondaryDisplay.x
+    fun secondaryDisplayY(context: Context): Int = SettingsStore.current(context).blindSpot.secondaryDisplay.y
+    fun secondaryDisplayWidth(context: Context): Int = SettingsStore.current(context).blindSpot.secondaryDisplay.width
+    fun secondaryDisplayHeight(context: Context): Int = SettingsStore.current(context).blindSpot.secondaryDisplay.height
 
     fun setSecondaryDisplayBounds(context: Context, x: Int, y: Int, width: Int, height: Int) {
-        open(context).edit()
-            .putInt(SecondaryDisplay.X, x)
-            .putInt(SecondaryDisplay.Y, y)
-            .putInt(SecondaryDisplay.WIDTH, width)
-            .putInt(SecondaryDisplay.HEIGHT, height)
-            .apply()
+        SettingsStore.update(context) {
+            val nextSd = it.blindSpot.secondaryDisplay.copy(x = x, y = y, width = width, height = height)
+            it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = nextSd))
+        }
     }
 
-    fun isSecondaryDisplayBorderEnabled(context: Context): Boolean = open(context).displayBorder
+    fun isSecondaryDisplayBorderEnabled(context: Context): Boolean =
+        SettingsStore.current(context).blindSpot.secondaryDisplay.showBorder
 
     fun setSecondaryDisplayBorderEnabled(context: Context, enabled: Boolean) {
-        open(context).edit().putBoolean(SecondaryDisplay.BORDER, enabled).apply()
+        SettingsStore.update(context) {
+            it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = it.blindSpot.secondaryDisplay.copy(showBorder = enabled)))
+        }
     }
 
     fun normalizeCorrectionRotation(rotation: Float): Float =

@@ -1,9 +1,13 @@
 #include "encoder_surface.h"
-#include "recording/segment_writer.h"
-#include "recording/gop_order.h"
 
+#include "recording/gop_order.h"
+#include "recording/segment_writer.h"
+#include "window_policy.h"
+
+#include <GLES2/gl2ext.h>
 #include <android/native_window.h>
 #include <pthread.h>
+#include <sys/resource.h>
 
 #include <cstring>
 #include <system_error>
@@ -12,27 +16,61 @@
 namespace evcam {
 namespace {
 
-// Only the encoding thread may block on a fence.
-bool awaitFence(EGLDisplay display, EGLSyncKHR fence) {
-    const EGLint result = eglClientWaitSyncKHR(display, fence, 0, 2'000'000'000);
-    if (result == EGL_TIMEOUT_EXPIRED_KHR) setError("Timed out waiting for a recording fence");
-    else if (result != EGL_CONDITION_SATISFIED_KHR) eglFailure("eglClientWaitSyncKHR");
-    eglDestroySyncKHR(display, fence);
-    return result == EGL_CONDITION_SATISFIED_KHR;
+void storeFlippedRgba(SegmentWriter& writer, const uint8_t* src) {
+    constexpr int kW = SegmentWriter::kThumbnailWidth;
+    constexpr int kH = SegmentWriter::kThumbnailHeight;
+    constexpr std::size_t kStride = kW * 4;
+    std::vector<uint8_t> topDown(SegmentWriter::kThumbnailBytes);
+    for (int row = 0; row < kH; ++row) {
+        std::memcpy(topDown.data() + static_cast<std::size_t>(row) * kStride,
+                    src + static_cast<std::size_t>(kH - 1 - row) * kStride, kStride);
+    }
+    writer.setThumbnail(std::move(topDown));
+}
+
+EGLint configAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint fallback = 0) {
+    EGLint value = fallback;
+    return eglGetConfigAttrib(display, config, attribute, &value) ? value : fallback;
+}
+
+EncoderConfigAttr describeConfig(EGLDisplay display, EGLConfig config, int index, bool isSharedFallback) {
+    return {
+        .index = index,
+        .colorBufferType = configAttrib(display, config, EGL_COLOR_BUFFER_TYPE, kEglRgbBuffer),
+        .red = configAttrib(display, config, EGL_RED_SIZE),
+        .green = configAttrib(display, config, EGL_GREEN_SIZE),
+        .blue = configAttrib(display, config, EGL_BLUE_SIZE),
+        .alpha = configAttrib(display, config, EGL_ALPHA_SIZE),
+        .depth = configAttrib(display, config, EGL_DEPTH_SIZE),
+        .stencil = configAttrib(display, config, EGL_STENCIL_SIZE),
+        .samples = configAttrib(display, config, EGL_SAMPLES),
+        .bufferSize = configAttrib(display, config, EGL_BUFFER_SIZE),
+        .visualId = configAttrib(display, config, EGL_NATIVE_VISUAL_ID),
+        .isSharedFallback = isSharedFallback,
+    };
 }
 
 }  // namespace
 
-EncoderSurface::EncoderSurface(EGLDisplay display, EGLConfig config, EGLContext shared, int width, int height)
-    : display_(display), config_(config), shared_(shared), width_(width), height_(height) {}
+EncoderSurface::EncoderSurface(EGLDisplay display, EGLConfig config, int clientVersion, int width, int height)
+    : display_(display), config_(config), clientVersion_(clientVersion), width_(width), height_(height) {}
 
-EncoderSurface::~EncoderSurface() { stop(); }
+EncoderSurface::~EncoderSurface() {
+    stop();
+    clearBanks();
+}
 
-bool EncoderSurface::start(SegmentWriter& writer, WatermarkSource source, std::function<void()> resume) {
+void EncoderSurface::clearBanks() {
+    for (auto& bank : frames_.banks()) {
+        bank.image.clear(display_);
+    }
+}
+
+bool EncoderSurface::start(SegmentWriter& writer, WatermarkAtlas atlas, std::function<void()> resume) {
     // Allow the second codec to start while the first GOP is still draining.
     if (writer.window(1)) extraFrames_ = writer::GopOrder::kFrames;
     try {
-        worker_ = std::thread(&EncoderSurface::run, this, std::ref(writer), source, std::move(resume));
+        worker_ = std::thread(&EncoderSurface::run, this, std::ref(writer), std::move(atlas), std::move(resume));
     } catch (const std::system_error& error) {
         setError("Cannot start encoder surface thread: %s", error.what());
         return false;
@@ -59,41 +97,33 @@ bool EncoderSurface::stop(const std::function<void()>& interrupt) {
     return !failed();
 }
 
-bool EncoderSurface::initialize(JNIEnv* env, jclass watermark) {
-    if (!scene_.initialize(GL_TEXTURE_2D) || !watermark_.initialize(env, watermark, width_, height_)) return false;
+bool EncoderSurface::initialize(const WatermarkAtlas& atlas) {
+    if (!EglExt::get().imageTargetTexture2DOES) {
+        setError("Missing glEGLImageTargetTexture2DOES on encoder context");
+        return false;
+    }
+    if (!scene_.initialize(GL_TEXTURE_EXTERNAL_OES, clientVersion_) ||
+        !watermark_.initialize(atlas, clientVersion_, width_, height_)) return false;
     const char* extensions = eglQueryString(display_, EGL_EXTENSIONS);
-    gpuWait_ = extensions && std::strstr(extensions, "EGL_KHR_wait_sync");
-    for (auto& bank : frames_.banks()) {
-        auto& input = bank.image;
-        input.width = (width_ + 1) / 2;
-        input.height = (height_ + 1) / 2;
-        for (auto& image : input.images) {
-            image.texture = newTexture(GL_TEXTURE_2D);
-            if (!image.texture) return false;
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, input.width, input.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        }
+    eglWaitSyncSupported_ = hasExtension(extensions, "EGL_KHR_wait_sync");
+    for (int i = 0; i < kCameraCount; ++i) {
+        oesTextures_[i] = newTexture(GL_TEXTURE_EXTERNAL_OES);
+        if (!oesTextures_[i]) return false;
+        images_[i].texture = oesTextures_[i];
+        images_[i].lensSlot = i;
+        images_[i].online = false;
     }
     glViewport(0, 0, width_, height_);
-    glFinish(); // One-time publication of texture storage, on the encoder thread only.
-    return glOk("initialize shared capture banks");
+    return glOk("initialize encoder OES pipeline");
 }
 
-void EncoderSurface::releaseInputs() {
-    for (auto& bank : frames_.banks()) {
-        auto& input = bank.image;
-        if (input.fence) eglDestroySyncKHR(display_, input.fence);
-        glDeleteFramebuffers(kCameraCount, input.framebuffers.data());
-        for (auto& image : input.images) glDeleteTextures(1, &image.texture);
-    }
-}
-
-bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer, int64_t& dropped) {
+bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer,
+                           int64_t& dropped) {
     const auto selection = frames_.select(ptsNs);
     if (selection.dropped) ++dropped;
     if (selection.retired) {
-        // This fence never reached the consumer. Subsequent writes are ordered
-        // in the same producer GL stream, so destruction needs no client wait.
-        eglDestroySyncKHR(display_, std::exchange(selection.retired->image.fence, EGL_NO_SYNC_KHR));
+        // Withdrawn before consumer pickup: release hardware frames immediately.
+        selection.retired->image.clear(display_);
     }
     if (!selection.write) return true;
     if (extraFrames_) {
@@ -114,77 +144,240 @@ bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, con
         ++dropped;
         return true;
     }
-    auto& input = selection.write->image;
-    if (!renderer.capture(input)) return false;
-    input.fence = eglCreateSyncKHR(display_, EGL_SYNC_FENCE_KHR, nullptr);
-    if (!input.fence) return eglFailure("eglCreateSyncKHR (capture)");
-    glFlush();
+    renderer.capture(selection.write->image);
     frames_.submit();
     return true;
 }
 
-bool EncoderSurface::waitForCapture(EGLSyncKHR fence) {
-    // Queue a dependency in this context so the CPU can submit the mosaic
-    // while the GPU is still copying camera images in the preview context.
-    if (gpuWait_) {
-        if (eglWaitSyncKHR(display_, fence, 0) == EGL_TRUE) {
-            eglDestroySyncKHR(display_, fence);
-            return true;
+bool EncoderSurface::ensureThumbnailTarget() {
+    if (thumbFbo_) return true;
+    constexpr int kW = SegmentWriter::kThumbnailWidth;
+    constexpr int kH = SegmentWriter::kThumbnailHeight;
+    thumbTex_ = newTexture(GL_TEXTURE_2D);
+    if (thumbTex_) {
+        if (clientVersion_ >= 3) glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kW, kH);
+        else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kW, kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &thumbFbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, thumbFbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, thumbTex_, 0);
+        if (!thumbFbo_ || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            if (thumbFbo_) glDeleteFramebuffers(1, &thumbFbo_);
+            glDeleteTextures(1, &thumbTex_);
+            thumbFbo_ = thumbTex_ = 0;
         }
-        logInfo("Encoder GPU wait unavailable (EGL 0x%x), using client waits", eglGetError());
-        gpuWait_ = false;
     }
-    return awaitFence(display_, fence);
+    if (thumbFbo_ && clientVersion_ >= 3 && !thumbPbo_) {
+        glGenBuffers(1, &thumbPbo_);
+    }
+    if (!thumbFbo_) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width_, height_);
+        return false;
+    }
+    return true;
 }
 
-bool EncoderSurface::present(JNIEnv* env, EGLSurface surface, Frames::Frame& frame) {
+void EncoderSurface::harvestThumbnail(SegmentWriter& writer, bool wait) {
+    if (!thumbSync_) return;
+    const GLbitfield flags = wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0;
+    const GLuint64 timeout = wait ? 200'000'000ULL : 0;
+    const GLenum status = glClientWaitSync(thumbSync_, flags, timeout);
+    if (!wait && status == GL_TIMEOUT_EXPIRED) return;
+    glDeleteSync(std::exchange(thumbSync_, nullptr));
+    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, thumbPbo_);
+        if (const auto* mapped = static_cast<const uint8_t*>(
+                glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, SegmentWriter::kThumbnailBytes, GL_MAP_READ_BIT))) {
+            storeFlippedRgba(writer, mapped);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+    while (glGetError() != GL_NO_ERROR) {}
+}
+
+void EncoderSurface::startThumbnailReadback(SegmentWriter& writer, const CameraImages& images) {
+    if (thumbSync_) harvestThumbnail(writer, true);
+    if (!ensureThumbnailTarget()) return;
+    constexpr int kW = SegmentWriter::kThumbnailWidth;
+    constexpr int kH = SegmentWriter::kThumbnailHeight;
+    glBindFramebuffer(GL_FRAMEBUFFER, thumbFbo_);
+    glViewport(0, 0, kW, kH);
+    scene_.render(images);
+    watermark_.drawTime();
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+
+    if (clientVersion_ >= 3 && thumbPbo_) {
+        // Asynchronous DMA into GL_PIXEL_PACK_BUFFER: 0 ms GPU pipeline stall on Encode.
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, thumbPbo_);
+        glBufferData(GL_PIXEL_PACK_BUFFER, SegmentWriter::kThumbnailBytes, nullptr, GL_STREAM_READ);
+        glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        const GLenum color = GL_COLOR_ATTACHMENT0;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &color);
+        if (glGetError() == GL_NO_ERROR) {
+            thumbSync_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+    } else {
+        thumbScratch_.resize(SegmentWriter::kThumbnailBytes);
+        glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, thumbScratch_.data());
+        if (glGetError() == GL_NO_ERROR) storeFlippedRgba(writer, thumbScratch_.data());
+        else while (glGetError() != GL_NO_ERROR) {}
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width_, height_);
+}
+
+bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame) {
+    if (thumbSync_) harvestThumbnail(writer, false);
     auto& capture = frame.image;
-    if (!waitForCapture(std::exchange(capture.fence, EGL_NO_SYNC_KHR))) return false;
-    scene_.render(capture.images);
-    if (!watermark_.drawTime(env)) return false;
-    if (!eglPresentationTimeANDROID(display_, surface, frame.ptsNs)) return eglFailure("eglPresentationTimeANDROID");
-    const auto read = eglCreateSyncKHR(display_, EGL_SYNC_FENCE_KHR, nullptr);
-    if (!read) return eglFailure("eglCreateSyncKHR (encoder)");
+    const auto& ext = EglExt::get();
+    if (capture.lensRevision != appliedLensRevision_ && capture.lenses) {
+        scene_.updateLenses(*capture.lenses);
+        for (int i = 0; i < kCameraCount; ++i) images_[i].profile = (*capture.lenses)[i];
+        appliedLensRevision_ = capture.lensRevision;
+    }
+    for (int i = 0; i < kCameraCount; ++i) {
+        const bool online = (capture.enableMask & (1u << i)) != 0 && capture.frames[i] != nullptr;
+        images_[i].online = online;
+        if (!online) continue;
+        const auto& hw = *capture.frames[i];
+        if (boundFrameIds_[i] != hw.id) {
+            if (hw.acquireSync != EGL_NO_SYNC_KHR) {
+                if (!(eglWaitSyncSupported_ && ext.waitSyncKHR &&
+                      ext.waitSyncKHR(display_, hw.acquireSync, 0) == EGL_TRUE) &&
+                    ext.clientWaitSyncKHR) {
+                    ext.clientWaitSyncKHR(display_, hw.acquireSync, 0, 2'000'000'000ULL);
+                }
+            }
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTextures_[i]);
+            ext.imageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(hw.eglImage));
+            if (!glOk("encoder glEGLImageTargetTexture2DOES")) return false;
+            boundFrameIds_[i] = hw.id;
+        }
+    }
+    scene_.render(images_);
+    if (!watermark_.drawTime()) return false;
+    if (writer.takeThumbnailRequest()) startThumbnailReadback(writer, images_);
+    if (!ext.presentationTimeANDROID || !ext.presentationTimeANDROID(display_, surface, frame.ptsNs)) {
+        return eglFailure("eglPresentationTimeANDROID");
+    }
+    auto read = GpuFence::create(display_, clientVersion_);
+    if (!read) return false;
     // BufferQueue backpressure belongs exclusively to this thread.
     if (!eglSwapBuffers(display_, surface)) {
         eglFailure("eglSwapBuffers (encoder)");
-        eglDestroySyncKHR(display_, read);
+        read.destroy(display_);
         return false;
     }
-    capture.fence = read;
+    capture.readFence = read;
     ++presented_;
     return true;
 }
 
-void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const std::function<void()>& resume) {
-    JNIEnv* env = nullptr;
-    JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("EVCamEncode"), nullptr};
-    const bool attached = source.vm->AttachCurrentThread(&env, &args) == JNI_OK;
+void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std::function<void()>& resume) {
     pthread_setname_np(pthread_self(), "EVCamEncode");
-    constexpr EGLint attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    setpriority(PRIO_PROCESS, 0, -3);
+    const EGLint attributes[] = {EGL_CONTEXT_CLIENT_VERSION, clientVersion_, EGL_NONE};
     EGLContext context = EGL_NO_CONTEXT;
     std::array<EGLSurface, 2> surfaces{EGL_NO_SURFACE, EGL_NO_SURFACE};
     bool current = false;
-    if (!attached) setError("Cannot attach encoding thread to the VM");
-    else if ((context = eglCreateContext(display_, config_, shared_, attributes)) == EGL_NO_CONTEXT)
-        eglFailure("eglCreateContext (encoder)");
-    else {
+    {
+        std::array<int32_t, 2> initialFormats{-1, -1};
         for (int i = 0; i < 2; ++i) {
-            auto* window = writer.window(i);
-            if (!window) break;
-            surfaces[i] = eglCreateWindowSurface(display_, config_, window, nullptr);
-            if (!surfaces[i]) {
-                eglFailure("eglCreateWindowSurface (encoder)");
-                break;
+            if (auto* window = writer.window(i)) initialFormats[i] = ANativeWindow_getFormat(window);
+        }
+        const int initialFormat = initialFormats[0];
+        const EGLint renderableBit = clientVersion_ >= 3 ? 0x00000040 /* EGL_OPENGL_ES3_BIT_KHR */
+                                                         : EGL_OPENGL_ES2_BIT;
+        const EGLint filter[] = {
+            EGL_RENDERABLE_TYPE, renderableBit,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+            EGL_RECORDABLE_ANDROID, EGL_TRUE,
+            EGL_NONE,
+        };
+        std::vector<EGLConfig> rawConfigs;
+        EGLint total = 0;
+        if (eglChooseConfig(display_, filter, nullptr, 0, &total) && total > 0) {
+            rawConfigs.resize(static_cast<std::size_t>(total));
+            if (eglChooseConfig(display_, filter, rawConfigs.data(), total, &total) && total > 0) {
+                rawConfigs.resize(static_cast<std::size_t>(total));
+            } else {
+                rawConfigs.clear();
             }
         }
-        if (surfaces[0] && (!writer.window(1) || surfaces[1])) {
-            current = eglMakeCurrent(display_, surfaces[0], surfaces[0], context);
-            if (!current) eglFailure("eglMakeCurrent (encoder)");
+        std::vector<EncoderConfigAttr> candidates;
+        candidates.reserve(rawConfigs.size() + 1);
+        bool hasShared = false;
+        for (std::size_t i = 0; i < rawConfigs.size(); ++i) {
+            const bool isShared = rawConfigs[i] == config_;
+            hasShared |= isShared;
+            candidates.push_back(describeConfig(display_, rawConfigs[i], static_cast<int>(i), isShared));
         }
+        if (!hasShared) {
+            rawConfigs.push_back(config_);
+            candidates.push_back(describeConfig(display_, config_,
+                                                static_cast<int>(rawConfigs.size() - 1), true));
+        }
+        rankEncoderConfigs(candidates, initialFormat);
+
+        const char* failedOp = "eglChooseConfig (encoder)";
+        EGLint lastEglErr = EGL_SUCCESS;
+        for (const auto& candidate : candidates) {
+            const EGLConfig cfg = rawConfigs[static_cast<std::size_t>(candidate.index)];
+            context = eglCreateContext(display_, cfg, EGL_NO_CONTEXT, attributes);
+            if (context == EGL_NO_CONTEXT) {
+                failedOp = "eglCreateContext (encoder)";
+                lastEglErr = eglGetError();
+                continue;
+            }
+            bool surfacesOk = true;
+            for (int i = 0; i < 2; ++i) {
+                auto* window = writer.window(i);
+                if (!window) break;
+                surfaces[i] = eglCreateWindowSurface(display_, cfg, window, nullptr);
+                if (surfaces[i] == EGL_NO_SURFACE) {
+                    failedOp = "eglCreateWindowSurface (encoder)";
+                    lastEglErr = eglGetError();
+                    surfacesOk = false;
+                    break;
+                }
+            }
+            if (surfacesOk && surfaces[0] != EGL_NO_SURFACE) {
+                if (eglMakeCurrent(display_, surfaces[0], surfaces[0], context)) {
+                    current = true;
+                    auto* primary = writer.window(0);
+                    const int activeFormat = primary ? ANativeWindow_getFormat(primary) : -1;
+                    logInfo("Encoder EGL config: tier=%d rgb=%d/%d/%d alpha=%d yuv=%d visual=0x%x "
+                            "windowFormat=0x%x->0x%x rgbaFallback=%d",
+                            candidate.tier(initialFormat), candidate.red, candidate.green, candidate.blue,
+                            candidate.alpha, candidate.colorBufferType == kEglYuvBufferExt ? 1 : 0,
+                            candidate.visualId, initialFormat, activeFormat, candidate.alpha > 0 ? 1 : 0);
+                    break;
+                }
+                failedOp = "eglMakeCurrent (encoder)";
+                lastEglErr = eglGetError();
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (surfaces[i] != EGL_NO_SURFACE) {
+                    eglDestroySurface(display_, surfaces[i]);
+                    surfaces[i] = EGL_NO_SURFACE;
+                }
+                auto* window = writer.window(i);
+                if (window && initialFormats[i] > 0 && ANativeWindow_getFormat(window) != initialFormats[i]) {
+                    ANativeWindow_setBuffersGeometry(window, 0, 0, initialFormats[i]);
+                }
+            }
+            eglDestroyContext(display_, context);
+            context = EGL_NO_CONTEXT;
+        }
+        if (!current) setError("%s failed (EGL 0x%x)", failedOp, lastEglErr);
     }
 
-    const bool started = current && initialize(env, source.type);
+    const bool started = current && initialize(atlas);
+    atlas = {};  // Free CPU RGBA atlas bytes once uploaded to GL.
     if (!started) writer.fault().record(RecordingStage::Present, lastError());
     {
         std::scoped_lock lock(initMutex_);
@@ -197,9 +390,8 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const st
         const auto submit = [&](Frames::Frame& frame) {
             const int lane = writer.submitInput(frame.ptsNs);
             if (lane < 0) {
-                // Neither lane can start the next independent GOP yet. This
-                // capture was never sampled, so no GPU read fence is needed.
-                eglDestroySyncKHR(display_, std::exchange(frame.image.fence, EGL_NO_SYNC_KHR));
+                // Neither lane can start the next independent GOP yet.
+                frame.image.clear(display_);
                 ++skipped_;
                 return true;
             }
@@ -208,19 +400,38 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const st
                     return eglFailure("eglMakeCurrent (GOP switch)");
                 active = lane;
             }
-            return present(env, surfaces[lane], frame);
+            return present(writer, surfaces[lane], frame);
         };
         const auto finish = [this](Frames::Frame& frame) {
-            if (!frame.image.fence) return true;
-            return awaitFence(display_, std::exchange(frame.image.fence, EGL_NO_SYNC_KHR));
+            bool ok = true;
+            if (frame.image.readFence) {
+                auto fence = std::exchange(frame.image.readFence, {});
+                ok = fence.clientWait(display_, 2'000'000'000ULL);
+            }
+            frame.image.clear(display_);
+            return ok;
         };
         if (!frames_.consume(resume, submit, finish)) {
             writer.fault().record(RecordingStage::Present, lastError());
             failed_ = true;
             resume();
         }
+        if (thumbSync_) harvestThumbnail(writer, true);
     }
     if (current) {
+        glFinish();
+    }
+    clearBanks();
+    if (current) {
+        for (GLuint& tex : oesTextures_) {
+            if (tex) glDeleteTextures(1, &tex);
+            tex = 0;
+        }
+        if (thumbSync_) glDeleteSync(std::exchange(thumbSync_, nullptr));
+        if (thumbPbo_) glDeleteBuffers(1, &thumbPbo_);
+        if (thumbFbo_) glDeleteFramebuffers(1, &thumbFbo_);
+        if (thumbTex_) glDeleteTextures(1, &thumbTex_);
+        thumbPbo_ = thumbFbo_ = thumbTex_ = 0;
         watermark_.release();
         scene_.release();
         eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -230,16 +441,6 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const st
     }
     if (context != EGL_NO_CONTEXT) eglDestroyContext(display_, context);
     eglReleaseThread();
-    if (attached) {
-        if (env->ExceptionCheck()) {
-            env->ExceptionDescribe();
-            env->ExceptionClear();
-            setError("Recording watermark failed");
-            writer.fault().record(RecordingStage::Present, lastError());
-            failed_ = true;
-        }
-        source.vm->DetachCurrentThread();
-    }
     {
         std::scoped_lock lock(initMutex_);
         finished_ = true;

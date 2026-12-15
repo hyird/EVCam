@@ -8,9 +8,12 @@ import io.github.hyird.evcam.platform.log.AppLog
 
 /** Borrowed UI surfaces outlive a resolution change, but never own EGL resources. */
 internal class PreviewOutputs {
-    private class Target(val surface: Surface, val blindSpot: Boolean, val rotation: Int) {
-        var correction: BlindSpotCorrection? = null
-    }
+    private class Target(
+        val surface: Surface,
+        val blindSpot: Boolean,
+        val rotation: Int,
+        var correction: BlindSpotCorrection? = null,
+    )
 
     private val primary = arrayOfNulls<Target>(CAMERA_SLOT_COUNT)
     private val secondary = arrayOfNulls<Target>(CAMERA_SLOT_COUNT)
@@ -25,8 +28,8 @@ internal class PreviewOutputs {
         if (next == null) return
         updateMain()
         for (i in primary.indices) {
-            primary[i]?.let { apply(i, it, false) }
-            secondary[i]?.let { apply(i, it, true) }
+            primary[i]?.let { apply(i, it, secondary = false) }
+            secondary[i]?.let { apply(i, it, secondary = true) }
         }
     }
 
@@ -54,27 +57,42 @@ internal class PreviewOutputs {
         else AppLog.w(TAG, "Cannot attach main preview: ${compositor.lastError()}")
     }
 
-    fun set(index: Int, surface: Surface?, blindSpot: Boolean = false, secondary: Boolean = false, rotation: Int = 0) {
+    fun set(
+        index: Int,
+        surface: Surface?,
+        blindSpot: Boolean = false,
+        secondary: Boolean = false,
+        rotation: Int = 0,
+        correction: BlindSpotCorrection? = null,
+    ) {
         val targets = if (secondary) this.secondary else primary
-        val target = surface?.let { Target(it, blindSpot, rotation) }
-        if (target?.surface === targets[index]?.surface) target?.correction = targets[index]?.correction
+        val previous = targets[index]
+        val retainedCorrection = when {
+            !blindSpot -> null
+            correction != null -> correction
+            surface != null && surface === previous?.surface && previous.blindSpot -> previous.correction
+            else -> null
+        }
+        val target = surface?.let { Target(it, blindSpot, rotation, retainedCorrection) }
         targets[index] = target
         apply(index, target, secondary)
     }
 
-    fun correct(index: Int, value: BlindSpotCorrection) {
-        val target = secondary[index] ?: return
+    fun correct(index: Int, secondary: Boolean, value: BlindSpotCorrection) {
+        val targets = if (secondary) this.secondary else primary
+        val target = targets[index] ?: return
+        if (!target.blindSpot) return
         target.correction = value
-        native?.setCorrection(index, value)
+        native?.setCorrection(index, secondary, value)
     }
 
     private fun apply(index: Int, target: Target?, secondary: Boolean) {
         val compositor = native ?: return
         val surface = target?.surface?.takeIf { it.isValid }
         if (!compositor.setPreview(index, surface, target?.blindSpot == true, secondary, target?.rotation ?: 0)) {
-            AppLog.w(TAG, "Cannot attach preview $index: ${compositor.lastError()}")
-        } else if (surface != null) {
-            target.correction?.let { compositor.setCorrection(index, it) }
+            AppLog.w(TAG, "Cannot attach preview $index (secondary=$secondary): ${compositor.lastError()}")
+        } else if (surface != null && target.blindSpot) {
+            target.correction?.let { compositor.setCorrection(index, secondary, it) }
         }
     }
 

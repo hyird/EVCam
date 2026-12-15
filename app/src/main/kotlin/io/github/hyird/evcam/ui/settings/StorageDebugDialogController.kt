@@ -6,11 +6,9 @@ import android.content.Context
 import android.text.InputType
 import android.widget.Toast
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
-import io.github.hyird.evcam.service.CameraServiceCommands
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -72,7 +70,6 @@ internal class StorageDebugDialogController(
         ) { path ->
             StorageLocationSettings.setCustomUsbPath(activity, path)
             StoragePathHelper.clearCache()
-            CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STORAGE)
             onPathChanged()
             if (path.isBlank()) {
                 Toast.makeText(activity, "已清除自定义路径", Toast.LENGTH_SHORT).show()

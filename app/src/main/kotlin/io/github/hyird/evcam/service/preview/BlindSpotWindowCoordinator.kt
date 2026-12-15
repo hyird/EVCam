@@ -10,6 +10,7 @@ import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.ui.blindspot.BlindSpotOverlay
 import io.github.hyird.evcam.ui.blindspot.BlindSpotSmallWindowActivity
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -25,27 +26,32 @@ internal class BlindSpotWindowCoordinator(
     private val shouldAvoidWindow: () -> Boolean,
     private val avoidanceTarget: () -> String?,
     private val windowMode: () -> String,
+    private val correctionForSide: (String) -> BlindSpotCorrection,
     private val previewIndexForSide: (String) -> Int?,
     private val previewDescription: (Int) -> String,
-    private val attachPreview: (Int, Surface) -> Unit,
+    private val attachPreview: (Int, Surface, BlindSpotCorrection) -> Unit,
+    private val updatePrimaryCorrection: (Int, BlindSpotCorrection) -> Unit,
     private val detachPreview: (Int, Surface) -> Unit,
     private val previewInputSize: (Int) -> Size?,
     private val renderedFrames: (Int) -> Long,
     private val hideFisheyePreview: () -> Unit,
     private val hideUi: () -> Unit,
     private val showToast: (String) -> Unit,
-    private val showSecondaryOverlay: (String) -> Unit = {},
-    private val hideSecondaryOverlay: () -> Unit = {},
+    private val onSecondaryTargetChanged: (String?, Int) -> Unit = { _, _ -> },
     private val hideDelayMs: () -> Long = { OFF_HIDE_DEBOUNCE_MS },
 ) {
     private var cameraIndex = -1
     private var activeSide: String? = null
     private var activeWindowMode: String? = null
+    private var activeSessionId: Long = 0L
     private var floatingOverlay: BlindSpotOverlay? = null
     private var pending: Job? = null
 
     val activeCameraIndex: Int
         get() = cameraIndex
+
+    val currentSide: String?
+        get() = activeSide
 
     fun showPreview(side: String) {
         cancelPendingShowHide()
@@ -53,14 +59,16 @@ internal class BlindSpotWindowCoordinator(
     }
 
     fun updateWindow(side: String, correction: BlindSpotCorrection) {
-        if (activeSide != side) return
+        if (activeSide != side || cameraIndex < 0) return
         val mode = normalizedWindowMode()
         if (activeWindowMode != mode) {
-            showWindow(mode, side, cameraIndex)
+            showWindow(mode, side, cameraIndex, correction)
         } else if (mode == BlindSpotSettings.WINDOW_MODE_FLOATING_OVERLAY) {
             floatingOverlay?.updateCorrection(side, correction)
+            updatePrimaryCorrection(cameraIndex, correction)
         } else {
-            BlindSpotSmallWindowActivity.updateActiveCorrection(side, correction)
+            BlindSpotSessionStore.publish(BlindSpotSession(activeSessionId, side, cameraIndex, correction))
+            updatePrimaryCorrection(cameraIndex, correction)
         }
     }
 
@@ -87,14 +95,21 @@ internal class BlindSpotWindowCoordinator(
         }
     }
 
+    fun dismissSession(sessionId: Long) {
+        if (sessionId != 0L && sessionId == activeSessionId) {
+            hide()
+        }
+    }
+
     fun hide() {
         cancelPendingShowHide()
         val index = cameraIndex
         hideAllWindows()
-        hideSecondaryOverlay()
+        onSecondaryTargetChanged(null, -1)
         cameraIndex = -1
         activeSide = null
         activeWindowMode = null
+        activeSessionId = 0L
         AppLog.i(TAG, "blind spot window hidden index=$index")
     }
 
@@ -117,61 +132,73 @@ internal class BlindSpotWindowCoordinator(
             return
         }
         val mode = normalizedWindowMode()
-        if (mode == BlindSpotSettings.WINDOW_MODE_FLOATING_OVERLAY && !canDrawFloatingOverlay()) {
-            AppLog.w(TAG, "blind spot floating overlay skipped: overlay permission missing side=$side index=$index")
-            showToast("补盲悬浮窗需要悬浮窗权限")
-            return
-        }
+        val correction = correctionForSide(side)
         val previousIndex = cameraIndex
         val previousSide = activeSide
         val previousMode = activeWindowMode
+
         if (previousIndex == index && previousSide == side && previousMode == mode) {
             if (forceRefresh) {
-                showWindow(mode, side, index)
-                showSecondaryOverlay(side)
+                showWindow(mode, side, index, correction)
+                onSecondaryTargetChanged(side, index)
                 AppLog.i(TAG, "blind spot window refreshed mode=$mode side=$side index=$index")
             } else {
                 AppLog.i(TAG, "blind spot show skipped: already active mode=$mode side=$side index=$index")
             }
             return
         }
+
         hideFisheyePreview()
         cameraIndex = index
+        // Keep secondary display updated immediately on side switch without tearing down its SurfaceView.
+        onSecondaryTargetChanged(side, index)
+
+        if (mode == BlindSpotSettings.WINDOW_MODE_FLOATING_OVERLAY && !canDrawFloatingOverlay()) {
+            AppLog.w(TAG, "blind spot floating overlay skipped: overlay permission missing side=$side index=$index")
+            hideAllWindows()
+            activeSide = side
+            activeWindowMode = mode
+            showToast("补盲悬浮窗需要悬浮窗权限")
+            return
+        }
+
         AppLog.i(TAG, "blind spot show window mode=$mode side=$side ${previewDescription(index)}")
-        if (previousIndex >= 0) {
+        if (previousIndex >= 0 && previousMode != mode) {
             hideWindow(previousMode)
-            hideSecondaryOverlay()
-            // Reserve the camera, but don't report an already visible window if a new signal intervenes.
             activeSide = null
             activeWindowMode = null
             schedule(recreateDelayMs(previousIndex, index, previousMode, mode)) {
                 if (!canShow(side)) {
                     cameraIndex = -1
+                    onSecondaryTargetChanged(null, -1)
                     return@schedule
                 }
                 val currentMode = normalizedWindowMode()
-                showWindow(currentMode, side, index)
-                showSecondaryOverlay(side)
+                showWindow(currentMode, side, index, correctionForSide(side))
+                onSecondaryTargetChanged(side, index)
                 AppLog.i(TAG, "blind spot window recreated mode=$currentMode side=$side ${previewDescription(index)}")
             }
         } else {
-            showWindow(mode, side, index)
-            showSecondaryOverlay(side)
+            showWindow(mode, side, index, correction)
         }
         AppLog.perf("BlindSpotPerf", "show", SystemClock.elapsedRealtime() - startedMs, "mode=$mode side=$side index=$index previous=$previousIndex")
     }
 
-    private fun showWindow(mode: String, side: String, index: Int) {
+    private fun showWindow(mode: String, side: String, index: Int, correction: BlindSpotCorrection) {
         activeSide = side
         activeWindowMode = mode
         when (mode) {
             BlindSpotSettings.WINDOW_MODE_FLOATING_OVERLAY -> {
-                BlindSpotSmallWindowActivity.finishActiveFromService()
-                floatingOverlay().show(side, index)
+                activeSessionId = 0L
+                BlindSpotSessionStore.publish(null)
+                floatingOverlay().show(side, index, correction)
             }
             else -> {
                 floatingOverlay?.hide()
-                BlindSpotSmallWindowActivity.show(context, side, index)
+                val sessionId = sessionCounter.incrementAndGet()
+                activeSessionId = sessionId
+                BlindSpotSessionStore.publish(BlindSpotSession(sessionId, side, index, correction))
+                BlindSpotSmallWindowActivity.show(context, sessionId, side, index)
             }
         }
     }
@@ -179,20 +206,26 @@ internal class BlindSpotWindowCoordinator(
     private fun hideWindow(mode: String?) {
         when (mode) {
             BlindSpotSettings.WINDOW_MODE_FLOATING_OVERLAY -> floatingOverlay?.hide()
-            BlindSpotSettings.WINDOW_MODE_SYSTEM_SMALL_WINDOW -> BlindSpotSmallWindowActivity.finishActiveFromService()
+            BlindSpotSettings.WINDOW_MODE_SYSTEM_SMALL_WINDOW -> {
+                activeSessionId = 0L
+                BlindSpotSessionStore.publish(null)
+            }
             else -> hideAllWindows()
         }
     }
 
     private fun hideAllWindows() {
         floatingOverlay?.hide()
-        BlindSpotSmallWindowActivity.finishActiveFromService()
+        activeSessionId = 0L
+        BlindSpotSessionStore.publish(null)
     }
 
     private fun floatingOverlay(): BlindSpotOverlay {
         return floatingOverlay ?: BlindSpotOverlay(
             context = context,
+            parentScope = scope,
             attachPreview = attachPreview,
+            updateCorrectionInEngine = updatePrimaryCorrection,
             detachPreview = detachPreview,
             previewInputSize = previewInputSize,
             renderedFrames = renderedFrames,
@@ -216,10 +249,8 @@ internal class BlindSpotWindowCoordinator(
         return RECREATE_SMALL_WINDOW_DELAY_MS
     }
 
-    // Signals, preview commands and window callbacks all run on the service's main scope.
     private fun schedule(delayMs: Long, action: () -> Unit) {
         pending = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            // Even a zero-delay recreation must follow removal on a separate main-loop turn.
             if (delayMs > 0) delay(delayMs) else yield()
             pending = null
             action()
@@ -238,5 +269,6 @@ internal class BlindSpotWindowCoordinator(
         private const val RECREATE_SMALL_WINDOW_DELAY_MS = 0L
         private const val RECREATE_SAME_INDEX_WINDOW_DELAY_MS = 120L
         private const val OFF_HIDE_DEBOUNCE_MS = 500L
+        private val sessionCounter = AtomicLong(0L)
     }
 }

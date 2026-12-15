@@ -1,4 +1,4 @@
-package io.github.hyird.evcam.platform.vehicle
+package io.github.hyird.evcam.vehicle
 
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.BlindSpot
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.CustomKey
@@ -19,8 +19,15 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VehicleSignalsTest {
-    private val turn = BlindSpot(true, 83, false, "floating", 1, 2, 0, 500, SecondaryDisplay())
-    private val key = CustomKey(true, 7)
+    private val turn = BlindSpot(
+        enabled = true,
+        turnSignalPropId = 83,
+        windowMode = "floating",
+        leftValue = 1,
+        rightValue = 2,
+        offValue = 0,
+    )
+    private val key = CustomKey(enabled = true, buttonPropId = 7)
 
     @Test fun inactiveAndDisabledNeverOpenATransport() = runTest {
         val f = Fixture(this)
@@ -35,7 +42,10 @@ class VehicleSignalsTest {
     @Test fun layoutChangesKeepDemandAndKeyEdgesAreNotLostToSlowUi() = runTest {
         val f = Fixture(this)
         val stream = f.start()
-        f.signals.configure(turn.copy(windowMode = "small", secondaryDisplay = SecondaryDisplay(true, 42)), key)
+        f.signals.configure(
+            turn.copy(windowMode = "small", secondaryDisplay = SecondaryDisplay(enabled = true, displayId = 42)),
+            key,
+        )
         f.signals.setActive(true)
         stream.emit(3, 5, 4, 0, 5, 0, 0, 5, 4, 0)
         testScheduler.runCurrent()
@@ -104,7 +114,7 @@ class VehicleSignalsTest {
         f.signals.configure(turn.copy(leftValue = 3), key.copy(buttonPropId = 8))
         f.signals.configure(turn.copy(leftValue = 3), key.copy(buttonPropId = 9))
         f.advance(2_000)
-        assertEquals(listOf(7, 9), f.streams.map { it.button })
+        assertEquals(listOf(7, 9), f.streams.map { it.inputs.button })
         f.streams.last().emit(1, 1, 3, 83)
         f.drain()
         assertEquals(listOf("left:true"), f.output)
@@ -184,8 +194,12 @@ class VehicleSignalsTest {
         val output = mutableListOf<String>()
         var failStartup = false
         val signals = VehicleSignals(
-            owner, { side, on -> output.add("$side:$on") }, { output.add("key") },
-            StandardTestDispatcher(scheduler), { Stream(failStartup).also(streams::add) }, {},
+            owner,
+            { side, on -> output.add("$side:$on") },
+            { output.add("key") },
+            StandardTestDispatcher(scheduler),
+            { inputs, _ -> Stream(inputs, failStartup).also(streams::add) },
+            {},
         )
 
         fun start(): Stream {
@@ -211,32 +225,38 @@ class VehicleSignalsTest {
 
     private class PausedMain : CoroutineDispatcher() {
         val tasks = ArrayDeque<Runnable>()
-        override fun dispatch(context: CoroutineContext, block: Runnable) { tasks.addLast(block) }
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            tasks.addLast(block)
+        }
     }
 
-    private class Stream(private val failStartup: Boolean) : VehicleStream {
+    private class Stream(val inputs: VehicleInputs, private val failStartup: Boolean) : VehicleStream {
         private val batches = Channel<IntArray>(1)
         val snapshotResults = Channel<Status>(1)
         override var status: Status? = null
-        var button: Int? = null
         var requests = 0
         var snapshots = 0
         var snapshotPending = false
         var closed = false
 
-        fun emit(vararg data: Int) { check(batches.trySend(data).isSuccess) }
+        fun emit(vararg data: Int) {
+            check(batches.trySend(data).isSuccess)
+        }
+
         fun end(result: Status) {
             status = result
             batches.close()
         }
-        override fun start(button: Int?) {
-            this.button = button
+
+        override fun start() {
             if (failStartup) throw Status.UNAVAILABLE.asRuntimeException()
         }
+
         override suspend fun next(): IntArray? {
             requests++
             return batches.receiveCatching().getOrNull()
         }
+
         override suspend fun snapshot(): Status {
             snapshots++
             snapshotPending = true
@@ -246,6 +266,7 @@ class VehicleSignalsTest {
                 snapshotPending = false
             }
         }
+
         override fun close() {
             batches.cancel()
             closed = true

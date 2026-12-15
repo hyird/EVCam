@@ -1,5 +1,6 @@
 #include "compositor.h"
 
+#include "camera/camera_input.h"
 #include "encoder_surface.h"
 #include "log.h"
 
@@ -12,13 +13,15 @@
 namespace evcam {
 using namespace std::chrono_literals;
 namespace {
+
 int64_t nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
 }  // namespace
 
-Compositor::Compositor(JavaVM* vm) : thread_(&Compositor::run, this, vm) {
+Compositor::Compositor() : thread_(&Compositor::run, this) {
     std::unique_lock lock(mutex_);
     wake_.wait(lock, [this] { return initialized_; });
     if (!ready_) relayError(commandError_);
@@ -54,26 +57,59 @@ bool Compositor::invoke(const Command& command, bool redraw) {
 }
 
 void Compositor::signal(int slot) {
+    if (slot < 0 || slot >= kCameraCount) return;
     std::scoped_lock lock(mutex_);
-    const bool wasIdle = !pending_.dirty;
-    pending_.arrivalNs[slot] = nowNs();
-    pending_.dirty |= 1u << slot;
-    if (wasIdle && loop_) loop_->wake();
+    if (stopping_ || !loop_) return;
+    const unsigned bit = 1u << slot;
+    const int64_t arrival = nowNs();
+    if (!(pending_.dirty & bit)) pending_.arrivalNs[slot] = arrival;
+    pending_.dirty |= bit;
+    if (const auto waitUntil = coalescer_.deadlineNs(
+            pending_.dirty, published_.online, pending_.arrivalNs, arrival)) {
+        coalesceDeadline_ = Clock::time_point(std::chrono::nanoseconds(*waitUntil));
+        loop_->arm(std::min(inputDeadline_, coalesceDeadline_), true);
+        return;
+    }
+    coalesceDeadline_ = Clock::time_point::min();
+    loop_->wake();
 }
 
-void Compositor::destroyInput(int slot) {
-    // The producer was unsubscribed first. Never apply a queued signal to a
-    // replacement SurfaceTexture, even if both commands beat the next draw.
-    {
-        std::scoped_lock lock(mutex_);
-        pending_.dirty &= ~(1u << slot);
-    }
-    invoke([this, slot](Renderer& renderer) {
-        renderer.destroyInput(slot);
+bool Compositor::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
+    if (slot < 0 || slot >= kCameraCount) return false;
+    return invoke([this, slot, input = std::move(input)](Renderer& renderer) mutable {
+        if (!renderer.bindInput(slot, std::move(input))) return false;
+        {
+            std::scoped_lock lock(mutex_);
+            pending_.dirty &= ~(1u << slot);
+            coalescer_.forget(slot);
+            coalesceDeadline_ = Clock::time_point::min();
+        }
+        mosaic_.forget(slot);
+        counters_.online &= ~(1u << slot);
+        return true;
+    });
+}
+
+void Compositor::destroyInput(int slot, const ImageReaderHandle* expected) {
+    if (slot < 0 || slot >= kCameraCount) return;
+    invoke([this, slot, expected](Renderer& renderer) {
+        if (!renderer.destroyInput(slot, expected)) return true;
+        {
+            std::scoped_lock lock(mutex_);
+            pending_.dirty &= ~(1u << slot);
+            coalescer_.forget(slot);
+            coalesceDeadline_ = Clock::time_point::min();
+        }
         mosaic_.forget(slot);
         counters_.online &= ~(1u << slot);
         return true;
     }, true);
+}
+
+int64_t Compositor::inputTimestamp(int slot) {
+    if (slot < 0 || slot >= kCameraCount) return 0;
+    std::scoped_lock lock(mutex_);
+    return renderer_ ? renderer_->inputTimestamp(slot) : 0;
 }
 
 Metrics Compositor::snapshot() {
@@ -120,7 +156,8 @@ bool Compositor::setComposite(ANativeWindow* window) {
     }, window != nullptr);
 }
 
-bool Compositor::startRecording(const RecordingConfig& config, WatermarkSource source, SegmentWriter::Finalized finalized) {
+bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas atlas,
+                                SegmentWriter::Finalized finalized) {
     if (writer_) {
         setError("Already recording");
         return false;
@@ -141,12 +178,9 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkSource s
         if (loop_) loop_->wake();
     };
     // EGL window creation, codec startup and all joins stay off the preview thread.
-    if (!encoder || !encoder->start(*writer, source, resume)) {
+    if (!encoder || !encoder->start(*writer, std::move(atlas), resume)) {
         fault_->record(encoder ? RecordingStage::Present : RecordingStage::Capture, lastError());
-        if (encoder) {
-            encoder->stop();
-            releaseInputs(*encoder);
-        }
+        if (encoder) encoder->stop();
         writer->interrupt();
         writer->stop(2000);
         relayError(fault_->message());
@@ -162,13 +196,6 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkSource s
     });
 }
 
-void Compositor::releaseInputs(EncoderSurface& encoder) {
-    invoke([&encoder](Renderer&) {
-        encoder.releaseInputs();
-        return true;
-    });
-}
-
 std::string Compositor::recordingError() const {
     return fault_ ? fault_->message() : lastError();
 }
@@ -177,8 +204,6 @@ std::unique_ptr<RetiringRecording> Compositor::detachRecording() {
     if (!writer_) return nullptr;
     auto retired = std::make_unique<RetiringRecording>();
     retired->stoppedNs = nowNs();
-    // No further draw can borrow these pointers after this barrier, even if
-    // the looper has already exited. A cancelled service still owns the joins.
     const auto detach = [this, &retired] {
         counters_.recording = false;
         retired->encoder = std::move(encoder_);
@@ -198,7 +223,7 @@ void RetiringRecording::joinEncoder() {
 }
 
 void Compositor::releaseEncoder(RetiringRecording& retired) {
-    releaseInputs(*retired.encoder);
+    // EncoderSurface::run already cleared all banks and OES textures before exit.
     retired.encoder.reset();
 }
 
@@ -215,46 +240,38 @@ RecordingStage RetiringRecording::finish(int64_t timeoutMs) {
     return fault.stage();
 }
 
-void Compositor::run(JavaVM* vm) {
-    JNIEnv* env = nullptr;
-    JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("EVCamRender"), nullptr};
-    if (vm->AttachCurrentThread(&env, &args) != JNI_OK) {
-        setError("Cannot attach EGL thread to the VM");
-        std::scoped_lock lock(mutex_);
-        commandError_ = lastError();
-        initialized_ = true;
-        wake_.notify_one();
-        return;
-    }
+void Compositor::run() {
     pthread_setname_np(pthread_self(), "EVCamRender");
     setpriority(PRIO_PROCESS, 0, -4);  // Android THREAD_PRIORITY_DISPLAY
+    RenderLoop loop;
+    Renderer renderer;
+    const bool ready = loop.ready() && renderer.initialize();
+    if (!loop.ready()) setError("Cannot initialize native EGL RenderLoop");
     {
-        RenderLoop loop(env);
-        Renderer renderer;
-        const bool ready = loop.looper() && renderer.initialize();
-        if (!loop.looper()) setError("Cannot initialize EGL input Looper");
-        {
-            std::scoped_lock lock(mutex_);
-            if (ready) loop_ = &loop;
-            else commandError_ = lastError();
-            initialized_ = true;
-            ready_ = ready;
+        std::scoped_lock lock(mutex_);
+        if (ready) {
+            loop_ = &loop;
+            renderer_ = &renderer;
+        } else {
+            commandError_ = lastError();
+        }
+        initialized_ = true;
+        ready_ = ready;
+        wake_.notify_one();
+    }
+    if (ready) {
+        loop.run([this, &renderer] { return dispatch(renderer); });
+        std::scoped_lock lock(mutex_);
+        loop_ = nullptr;
+        renderer_ = nullptr;
+        if (!stopping_) {
+            setError("Native EGL RenderLoop exited unexpectedly");
+            commandError_ = lastError();
+            result_ = false;
+            command_ = nullptr;
             wake_.notify_one();
         }
-        if (ready) {
-            loop.run([this, &renderer] { return dispatch(renderer); });
-            std::scoped_lock lock(mutex_);
-            loop_ = nullptr;
-            if (!stopping_) {
-                setError("EGL input Looper exited unexpectedly");
-                commandError_ = lastError();
-                result_ = false;
-                command_ = nullptr;
-                wake_.notify_one();
-            }
-        }
     }
-    vm->DetachCurrentThread();
 }
 
 bool Compositor::dispatch(Renderer& renderer) {
@@ -273,34 +290,50 @@ bool Compositor::dispatch(Renderer& renderer) {
         wake_.notify_one();
     }
     const auto now = Clock::now();
-    if (redraw || pending_.dirty || encoderReady_ || now >= inputDeadline_) {
+    const bool readyInputs = pending_.dirty && (redraw || encoderReady_ || now >= coalesceDeadline_);
+    if (redraw || readyInputs || encoderReady_ || now >= inputDeadline_) {
         const Inputs inputs = pending_;
         pending_.dirty = 0;
+        coalesceDeadline_ = Clock::time_point::min();
         encoderReady_ = false;
         lock.unlock();
-        draw(renderer, inputs, redraw, now);
+        const DrawOutcome outcome = draw(renderer, inputs, redraw, now);
         lock.lock();
+        inputDeadline_ = outcome.nextInputDeadline;
+        if (outcome.latchedMask) coalescer_.consumed(outcome.latchedMask, inputs.arrivalNs);
+        for (int i = 0; outcome.expiredMask && i < kCameraCount; ++i) {
+            if (outcome.expiredMask & (1u << i)) coalescer_.forget(i);
+        }
+        if (!counters_.online) coalescer_ = {};
         if (counters_.composite != published_.composite) lastPreview_ = now;
         published_ = counters_;
     }
-    loop_->arm(inputDeadline_);
+    const bool coalescing = pending_.dirty && coalesceDeadline_ > Clock::time_point::min();
+    const auto nextWake = coalescing ? std::min(inputDeadline_, coalesceDeadline_) : inputDeadline_;
+    loop_->arm(nextWake, coalescing);
     return true;
 }
 
-void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now) {
+Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now) {
+    DrawOutcome outcome;
     MosaicClock::Captures captures{};
     unsigned online = 0, previews = 0;
-    inputDeadline_ = Clock::time_point::max();
     for (int i = 0; i < kCameraCount; ++i) {
         const unsigned bit = 1u << i;
         if (inputs.dirty & bit) {
             captures[i] = renderer.latch(i, inputs.arrivalNs[i]);
-            if (captures[i]) ++counters_.latched[i];
+            if (captures[i]) {
+                ++counters_.latched[i];
+                outcome.latchedMask |= bit;
+            }
         }
         const bool expired = renderer.expireInput(i, now);
-        if (expired) mosaic_.forget(i);
+        if (expired) {
+            mosaic_.forget(i);
+            outcome.expiredMask |= bit;
+        }
         const auto deadline = renderer.inputDeadline(i);
-        inputDeadline_ = std::min(inputDeadline_, deadline);
+        outcome.nextInputDeadline = std::min(outcome.nextInputDeadline, deadline);
         if (deadline != Clock::time_point::max()) online |= bit;
         if ((captures[i] || redraw || expired) && renderer.hasPreview(i)) previews |= bit;
     }
@@ -308,8 +341,6 @@ void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clo
     counters_.online = online;
     if (!online) mosaic_ = {};
     const auto captureNs = mosaic_.advance(captures);
-    if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
-        (captureNs || !counters_.composite)) countPreview(now);
 
     if (counters_.recording && (writer_->failed() || encoder_->failed())) counters_.recording = false;
     if (counters_.recording && online) {
@@ -324,11 +355,16 @@ void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clo
             counters_.recording = false;
         }
     }
+    if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
+        (captureNs || !counters_.composite)) {
+        countPreview(now);
+    }
     // A slow auxiliary BufferQueue must not delay this tick's main surface
     // or its recording handoff. Each optional window has its own backoff.
     for (int i = 0; previews && i < kCameraCount; ++i) {
         if ((previews & (1u << i)) && renderer.renderPreview(i, redraw)) ++counters_.previews[i];
     }
+    return outcome;
 }
 
 void Compositor::countPreview(Clock::time_point now) {
@@ -345,4 +381,5 @@ void Compositor::countPreview(Clock::time_point now) {
         fpsFrames_ = 0;
     }
 }
+
 }  // namespace evcam

@@ -6,6 +6,7 @@
 #include "playback/staging.h"
 #include "recording/recovery_index.h"
 #include "recording/recording_health.h"
+#include "recording/sample_queue.h"
 #include "recording/segment_budget.h"
 #include "recording/segment_file.h"
 #include "recording/segment_timeline.h"
@@ -223,6 +224,19 @@ void lateOrphanMarkerCannotBeInherited() {
     assert(access((file.path() + ".lock").c_str(), F_OK) != 0);
     checkMarkerAndRemove(first + ".lock", 'L');
     checkMarkerAndRemove(file.path(), 'N');
+
+    // Contiguous preallocation keeps logical st_size exact and trims unused tail extents.
+    SegmentFile preallocated;
+    assert(preallocated.create(storage.directory, kWallMs + 2000, 4LL << 20));
+    assert(write(preallocated.fd(), "MP4DATA", 7) == 7);
+    struct stat beforeTrim{};
+    assert(fstat(preallocated.fd(), &beforeTrim) == 0 && beforeTrim.st_size == 7);
+    preallocated.trimPreallocation();
+    struct stat afterTrim{};
+    assert(fstat(preallocated.fd(), &afterTrim) == 0 && afterTrim.st_size == 7);
+    assert(afterTrim.st_blocks <= beforeTrim.st_blocks);
+    assert(preallocated.publish());
+    assert(unlink(preallocated.path().c_str()) == 0);
 }
 
 int recoverable = 0;
@@ -293,6 +307,59 @@ void indexRecoversOnlyMatchingCompleteAccessUnits() {
     assert(lseek(hevc, 0, SEEK_SET) == 0);
     assert(readRecoveryHeader(hevc, header) && header.hevc && header.csd1.empty());
     assert(header.csd0.size() == sizeof(combined) && !std::memcmp(header.csd0.data(), combined, sizeof(combined)));
+
+    // Unrolled fingerprint must match scalar FNV-1a across all tail lengths 1..73.
+    std::vector<uint8_t> varying(73);
+    for (size_t i = 0; i < varying.size(); ++i) varying[i] = static_cast<uint8_t>(i * 37 + 13);
+    for (size_t len = 1; len <= varying.size(); ++len) {
+        uint32_t expected = 2166136261u;
+        for (size_t i = 0; i < len; ++i) expected = (expected ^ varying[i]) * 16777619u;
+        assert(index::fingerprint(varying.data(), len) == expected);
+    }
+}
+
+void flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps() {
+    SegmentTimeline timeline(0, 60'000, 30);
+    assert(timeline.next(0, true).action == Action::Start);
+    // A 5-second camera outage crossing the 60s boundary must not fail on the first P-frame back.
+    const auto afterGap = timeline.next(64'000'000, false);
+    assert(afterGap.action == Action::Append && afterGap.requestSync && !afterGap.syncOverdue);
+    for (int i = 1; i < 14; ++i) {
+        assert(!timeline.next(64'000'000 + i * 200'000LL, false).syncOverdue);
+    }
+    // 15+ active non-IDR frames spanning >= 2.5s past the boundary prove IDR starvation.
+    assert(timeline.next(64'000'000 + 14 * 200'000LL, false).syncOverdue);
+    // Once a real IDR arrives, overdue state resets cleanly for the next segment.
+    const auto rotated = timeline.next(67'000'000, true);
+    assert(rotated.action == Action::Start && !rotated.syncOverdue);
+    assert(!timeline.next(68'000'000, false).syncOverdue);
+}
+
+void preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers() {
+    using evcam::writer::SampleQueue;
+    SampleQueue queue;
+    assert(queue.empty() && queue.writable());
+    assert(queue.pushFormat(0));
+    // One large IDR exceeding half a megabyte shrinks back when popped.
+    std::vector<uint8_t> bigIdr(600 << 10, 0x5a);
+    assert(queue.pushSample(bigIdr.data(), bigIdr.size(), 1000, 1));
+    // A final buffer carrying both payload and EOS fits whenever writable() was true.
+    assert(queue.writable());
+    const uint8_t tail[] = {1, 2, 3, 4};
+    assert(queue.pushSample(tail, sizeof(tail), 34333, 5));
+    assert(queue.pushEos(34333, 4));
+    assert(queue.size() == 4 && queue.bufferedBytes() == bigIdr.size() + sizeof(tail));
+
+    assert(queue.front().kind == SampleQueue::Kind::Format && queue.front().formatIndex == 0);
+    queue.pop();
+    assert(queue.front().kind == SampleQueue::Kind::Sample && queue.front().ptsUs == 1000);
+    assert(queue.front().payload.size() == bigIdr.size() && queue.front().payload[0] == 0x5a);
+    queue.pop();
+    assert(queue.front().kind == SampleQueue::Kind::Sample && queue.front().ptsUs == 34333);
+    queue.pop();
+    assert(queue.front().kind == SampleQueue::Kind::Eos && queue.bufferedBytes() == 0);
+    queue.pop();
+    assert(queue.empty() && queue.writable());
 }
 
 }  // namespace
@@ -308,4 +375,6 @@ int main() {
     lateOrphanMarkerCannotBeInherited();
     failedStageRemainsRecoverableButNeverLive();
     indexRecoversOnlyMatchingCompleteAccessUnits();
+    flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps();
+    preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers();
 }

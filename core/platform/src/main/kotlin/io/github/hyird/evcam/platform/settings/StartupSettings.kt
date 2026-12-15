@@ -1,18 +1,29 @@
 package io.github.hyird.evcam.platform.settings
 
 import android.content.Context
-import io.github.hyird.evcam.platform.settings.Preferences.Startup
+import io.github.hyird.evcam.platform.log.AppLog
 
 object StartupSettings {
-    fun isAutoStartOnBoot(context: Context): Boolean = Preferences.open(context).getBoolean(Startup.ON_BOOT, true)
+    @Volatile var onAutoStartOnBootChanged: ((Context, Boolean) -> Unit)? = null
+
+    fun isAutoStartOnBoot(context: Context): Boolean =
+        SettingsStore.current(context).startup.autoStartOnBoot
 
     fun setAutoStartOnBoot(context: Context, enabled: Boolean) {
-        Preferences.open(context).edit().putBoolean(Startup.ON_BOOT, enabled).apply()
+        SettingsStore.update(context, immediateFlush = true) {
+            it.copy(startup = it.startup.copy(autoStartOnBoot = enabled))
+        }
+        AppLog.i("StartupSettings", "autoStartOnBoot=$enabled")
+        onAutoStartOnBootChanged?.invoke(context.applicationContext, enabled)
     }
 
-    fun isAutoStartRecording(context: Context): Boolean = Preferences.open(context).getBoolean(Startup.RECORD, false)
+    fun isAutoStartRecording(context: Context): Boolean =
+        SettingsStore.current(context).startup.autoStartRecording
 
     fun setAutoStartRecording(context: Context, enabled: Boolean) {
-        Preferences.open(context).edit().putBoolean(Startup.RECORD, enabled).apply()
+        SettingsStore.update(context) {
+            it.copy(startup = it.startup.copy(autoStartRecording = enabled))
+        }
+        AppLog.i("StartupSettings", "autoStartRecording=$enabled")
     }
 }

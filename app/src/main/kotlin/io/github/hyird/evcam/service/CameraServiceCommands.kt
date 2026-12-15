@@ -3,20 +3,34 @@ package io.github.hyird.evcam.service
 import android.content.Context
 import android.content.Intent
 import io.github.hyird.evcam.domain.camera.CameraCommand
-import io.github.hyird.evcam.domain.settings.SettingsCategory
-import io.github.hyird.evcam.service.keepalive.KeepAliveStarter
 import io.github.hyird.evcam.service.keepalive.ManualExit
+import java.security.SecureRandom
 
 internal object CameraServiceCommands {
+    const val ACTION_KEEP_ALIVE = "io.github.hyird.evcam.action.KEEP_ALIVE"
     private const val ARGUMENT = "camera.argument"
     private const val GENERATION = "camera.generation"
     private const val AUTOMATIC = "camera.automatic"
+    private const val TOKEN = "camera.token"
 
-    // Recheck on delivery: a queued start can outlive both stopService() and a settings change.
+    // Ephemeral process-local capability token prevents untrusted external apps from
+    // spoofing internal CameraCommand actions against the exported KEEP_ALIVE service.
+    private val processToken: Long = SecureRandom().nextLong()
+
+    fun isExternalKeepAlive(intent: Intent?): Boolean = intent?.action == ACTION_KEEP_ALIVE
+
     fun acceptStart(context: Context, intent: Intent?): Boolean {
-        val generation = if (intent?.hasExtra(GENERATION) == true) intent.getLongExtra(GENERATION, -1L)
-        else ManualExit.generation(context)
-        val automatic = intent == null || intent.getBooleanExtra(AUTOMATIC, false)
+        val externalKeepAlive = isExternalKeepAlive(intent)
+        val hasTrustedToken = intent?.hasExtra(TOKEN) == true && intent.getLongExtra(TOKEN, 0L) == processToken
+        if (intent?.action != null && !externalKeepAlive && !hasTrustedToken) {
+            return false
+        }
+        val generation = if (intent != null && hasTrustedToken && intent.hasExtra(GENERATION)) {
+            intent.getLongExtra(GENERATION, -1L)
+        } else {
+            ManualExit.generation(context)
+        }
+        val automatic = intent == null || externalKeepAlive || !hasTrustedToken || intent.getBooleanExtra(AUTOMATIC, false)
         return ManualExit.accepts(context, generation, automatic)
     }
 
@@ -36,12 +50,6 @@ internal object CameraServiceCommands {
 
     fun toggleRecording(context: Context) = send(context, CameraCommand.ToggleRecording)
 
-    fun notifySettingsChanged(context: Context, category: SettingsCategory) {
-        if (!CameraForegroundService.deliver(CameraCommand.SettingsChanged(category)) && category == SettingsCategory.STARTUP) {
-            KeepAliveStarter.setEnabled(context, ManualExit.canRestart(context))
-        }
-    }
-
     fun showFisheyePreview(context: Context, cameraIndex: Int) = send(context, CameraCommand.ShowFisheye(cameraIndex))
     fun hideFisheyePreview(context: Context) = send(context, CameraCommand.HideFisheye)
 
@@ -52,7 +60,11 @@ internal object CameraServiceCommands {
 
     fun hideBlindSpotPreview(context: Context) = send(context, CameraCommand.HideBlindSpot)
 
-    fun decode(intent: Intent): CameraCommand? = CameraCommand.decode(intent.action, intent.getStringExtra(ARGUMENT))
+    fun decode(intent: Intent): CameraCommand? {
+        if (isExternalKeepAlive(intent)) return null
+        if (!intent.hasExtra(TOKEN) || intent.getLongExtra(TOKEN, 0L) != processToken) return null
+        return CameraCommand.decode(intent.action, intent.getStringExtra(ARGUMENT))
+    }
 
     private fun send(context: Context, command: CameraCommand) {
         if (ManualExit.isActive(context) || CameraForegroundService.deliver(command)) return
@@ -63,5 +75,7 @@ internal object CameraServiceCommands {
     }
 
     private fun serviceIntent(context: Context, generation: Long = ManualExit.generation(context)) =
-        Intent(context, CameraForegroundService::class.java).putExtra(GENERATION, generation)
+        Intent(context, CameraForegroundService::class.java)
+            .putExtra(GENERATION, generation)
+            .putExtra(TOKEN, processToken)
 }

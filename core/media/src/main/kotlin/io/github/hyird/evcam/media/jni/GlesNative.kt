@@ -1,7 +1,5 @@
 package io.github.hyird.evcam.media.jni
 
-import android.graphics.SurfaceTexture
-import android.os.Looper
 import android.view.Surface
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
 import io.github.hyird.evcam.media.recording.RecordingStage
@@ -20,18 +18,23 @@ internal object GlesNative {
     }
 
     external fun create(): Long
-    external fun frameLooper(handle: Long): Looper
     external fun release(handle: Long)
     external fun configure(handle: Long, main: Boolean, blindSpot: Boolean, profiles: FloatArray): Boolean
-    external fun createTexture(handle: Long, slot: Int): Int
-    external fun bindInput(handle: Long, slot: Int, texture: SurfaceTexture): Boolean
+    external fun openCameraInput(
+        handle: Long, slot: Int, cameraId: String, width: Int, height: Int, minFps: Int, maxFps: Int,
+    ): Long
+    external fun closeCameraInput(handle: Long, slot: Int, camera: Long)
+    external fun createInputSurface(handle: Long, slot: Int, width: Int, height: Int): Surface?
     external fun destroyInput(handle: Long, slot: Int)
-    external fun signalFrame(handle: Long, slot: Int)
-    external fun openCamera(cameraId: String, surface: Surface, minFps: Int, maxFps: Int): Long
-    external fun closeCamera(camera: Long)
+    external fun inputTimestamp(handle: Long, slot: Int): Long
     external fun setComposite(handle: Long, surface: Surface?): Boolean
-    external fun setPreview(handle: Long, slot: Int, surface: Surface?, secondary: Boolean, blindSpot: Boolean, rotation: Int): Boolean
-    external fun setCorrection(handle: Long, slot: Int, scaleX: Float, scaleY: Float, tx: Float, ty: Float, rotation: Float, mirrorH: Boolean, mirrorV: Boolean): Boolean
+    external fun setPreview(
+        handle: Long, slot: Int, surface: Surface?, secondary: Boolean, blindSpot: Boolean, rotation: Int,
+    ): Boolean
+    external fun setCorrection(
+        handle: Long, slot: Int, secondary: Boolean,
+        scaleX: Float, scaleY: Float, tx: Float, ty: Float, rotation: Float, mirrorH: Boolean, mirrorV: Boolean,
+    ): Boolean
     external fun startRecording(
         handle: Long, directory: String, width: Int, height: Int, bitrate: Int, rateHint: Int,
         segmentDurationMs: Long, wallMs: Long, reserveBytes: Long, codecName: String, hevc: Boolean,

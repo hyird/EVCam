@@ -319,6 +319,51 @@ void closeWithoutAConsumerPickup() {
     assert(withdrawn.consume(unexpected, submit, finish));
     assert(lastImage == 0);
 }
+
+void frameClockConvergesOutFirstFrameDispatchJitterSmoothly() {
+    FrameClock delayed, clean;
+    constexpr int64_t step = 33'333'333;
+    // Camera 0's first callback suffered a 24 ms Looper stall; camera 1 arrived cleanly.
+    const auto first = delayed.latch(100'000'000, 124'000'000);
+    assert(first && *first == 124'000'000);
+    assert(clean.latch(100'000'000, 100'000'000) == 100'000'000);
+    int64_t prev = *first;
+    for (int i = 1; i <= 5; ++i) {
+        const int64_t t = 100'000'000 + i * step;
+        const auto d = delayed.latch(t, t);
+        const auto c = clean.latch(t, t);
+        assert(d && c && *d > prev);
+        prev = *d;
+        if (i >= 3) assert(*d == *c);
+    }
+}
+
+void arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow() {
+    evcam::ArrivalCoalescer coalescer;
+    constexpr int64_t period = 33'333'333;
+    // Prime four synchronized cameras arriving within 0.8 ms of each other.
+    coalescer.consumed(0b1111, {100'000'000, 100'300'000, 100'600'000, 100'800'000});
+    coalescer.consumed(0b1111, {100'000'000 + period, 100'300'000 + period,
+                                100'600'000 + period, 100'800'000 + period});
+
+    const int64_t nextCycle = 100'000'000 + 2 * period;
+    std::array<int64_t, evcam::kCameraCount> arrivals{nextCycle, 0, 0, 0};
+    // Camera 0 arrives first while peers 1..3 are due within < 1 ms: arm micro-window.
+    const auto wait = coalescer.deadlineNs(0b0001, 0b1111, arrivals, nextCycle + 100'000);
+    assert(wait && *wait == nextCycle + evcam::ArrivalCoalescer::kWindowNs);
+    // All four arrive 0.9 ms later: render immediately without waiting out the 1.5 ms cap.
+    arrivals = {nextCycle, nextCycle + 300'000, nextCycle + 600'000, nextCycle + 900'000};
+    assert(!coalescer.deadlineNs(0b1111, 0b1111, arrivals, nextCycle + 900'000));
+    // Once the 1.5 ms cap elapses, never block for a dropped peer frame.
+    assert(!coalescer.deadlineNs(0b0111, 0b1111, arrivals, nextCycle + evcam::ArrivalCoalescer::kWindowNs));
+
+    // A static peer (primed once, no observed period) or an asynchronous peer (12 ms offset) causes zero delay.
+    evcam::ArrivalCoalescer mixed;
+    mixed.consumed(0b1111, {10'000'000, 10'000'000, 10'000'000, 10'000'000});
+    mixed.consumed(0b0011, {10'000'000 + period, 22'000'000 + period, 0, 0});
+    const int64_t t2 = 10'000'000 + 2 * period;
+    assert(!mixed.deadlineNs(0b0001, 0b1111, {t2, 0, 0, 0}, t2));
+}
 }  // namespace
 
 int main() {
@@ -334,4 +379,6 @@ int main() {
     codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();
     failureDrainsSubmittedReadsWithoutTakingAnotherFrame();
     closeWithoutAConsumerPickup();
+    frameClockConvergesOutFirstFrameDispatchJitterSmoothly();
+    arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow();
 }

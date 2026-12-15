@@ -1,39 +1,38 @@
 #pragma once
 
-#include <jni.h>
-
 #include <chrono>
 #include <functional>
+#include <mutex>
 
 struct ALooper;
 
 namespace evcam {
 
-// SurfaceTexture requires an Android Looper. Run it on the EGL owner itself;
-// native control and codec completions wake the same queue through eventfd.
+// Pure native ALooper driving the EGL render thread via eventfd and timerfd,
+// with zero JVM attachment or Java Looper reflection.
 class RenderLoop final {
 public:
     using Time = std::chrono::steady_clock::time_point;
-    explicit RenderLoop(JNIEnv* env);
+    RenderLoop();
     ~RenderLoop();
     RenderLoop(const RenderLoop&) = delete;
     RenderLoop& operator=(const RenderLoop&) = delete;
 
-    jobject looper() const { return looper_; }
+    bool ready() const { return ready_; }
     void run(const std::function<bool()>& dispatch);
-    void arm(Time deadline);
-    // The only operation also called by other threads. Its lifetime is bounded by join().
+    void arm(Time deadline, bool coalesce = false);
+    // Safe to call from camera listener and control threads while alive.
     void wake() const;
 
 private:
     static int receive(int fd, int events, void* context);
-    JNIEnv* const env_;
+
     ALooper* queue_ = nullptr;
-    jclass type_ = nullptr;
-    jobject looper_ = nullptr;
-    jmethodID loop_ = nullptr, quit_ = nullptr;
     int wakeFd_ = -1, timerFd_ = -1;
+    bool ready_ = false, running_ = false;
+    std::mutex timerMutex_;
     Time armed_ = Time::max();
+    bool coalesceArmed_ = false;
     const std::function<bool()>* dispatch_ = nullptr;
 };
 

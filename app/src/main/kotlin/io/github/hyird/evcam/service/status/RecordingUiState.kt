@@ -8,11 +8,21 @@ data class RecordingUiState(
     val camera: CameraStatus,
     val wanted: Boolean = false,
     val suspended: Boolean = false,
+    val previewSizeLabel: String = "--×--",
+    val previewFrames: Long = 0L,
+    val previewFpsMilli: Long = 0L,
+    val previewPaused: Boolean = false,
 ) {
-    /** The text contains live counters; everything else changes the meaning of the controls. */
+    val previewReady: Boolean get() = previewFrames > 0L
+
+    /** Live frame/rate counters throttle; control, phase, readiness and avoidance transitions deliver immediately. */
     internal fun sameTransition(other: RecordingUiState): Boolean =
-        wanted == other.wanted && suspended == other.suspended &&
-            camera.phase == other.camera.phase && camera.notice == other.camera.notice
+        wanted == other.wanted &&
+            suspended == other.suspended &&
+            previewReady == other.previewReady &&
+            previewPaused == other.previewPaused &&
+            camera.phase == other.camera.phase &&
+            camera.notice == other.camera.notice
 
     val label: String get() = when {
         suspended -> "录制暂停"

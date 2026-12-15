@@ -23,8 +23,6 @@ android {
 
 dependencies {
     api(project(":core:domain"))
-    implementation(libs.grpc.okhttp)
-    implementation(libs.grpc.stub)
     implementation(libs.coroutines.android)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)

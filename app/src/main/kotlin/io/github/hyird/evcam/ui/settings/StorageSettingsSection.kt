@@ -8,12 +8,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.domain.settings.SettingsCategory
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.settings.StorageCleanupSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import io.github.hyird.evcam.platform.storage.StoragePathHelper.StorageLocation
-import io.github.hyird.evcam.service.CameraServiceCommands
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -96,7 +94,6 @@ class StorageSettingsSection(
         val reserve = cards.actionButton("设置", {
             editReserve { value ->
                 StorageCleanupSettings.setReservedSpaceGb(activity, value)
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STORAGE)
                 onChanged()
                 label.text = reserveLabel()
             }
@@ -153,7 +150,6 @@ class StorageSettingsSection(
             },
             onSelected = { position ->
                 StoragePathHelper.saveLocation(activity, StorageLocation.entries[position])
-                CameraServiceCommands.notifySettingsChanged(activity, SettingsCategory.STORAGE)
                 onChanged()
             },
             widthDp = 240,

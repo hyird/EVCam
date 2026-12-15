@@ -1,41 +1,47 @@
 #pragma once
 
+#include "fisheye_lut.h"
 #include "gl.h"
 
 namespace evcam {
 
 GLuint newTexture(GLenum target);
-GLuint textureProgram();
-
-struct LensUniforms {
-    float inverseZoom = 0;
-    GLfloat distortion[4]{};
-    GLfloat lens[4]{};
-
-    static LensUniforms from(const Lens& source);
-};
+GLuint textureProgram(int clientVersion);
 
 struct CameraImage {
     GLuint texture = 0;
     LensUniforms profile;
+    int lensSlot = kIdentityLensSlot;
     bool online = false;
 };
 using CameraImages = std::array<CameraImage, kCameraCount>;
 
-// Uniforms are program state. Even in a share group, each EGL context gets
-// its own programs: OES for live preview, ordinary 2D textures for the codec.
+// Uniforms and VAOs are context-local state. Both preview and encoder contexts
+// sample zero-copy GL_TEXTURE_EXTERNAL_OES EGLImage targets directly.
 class SceneProgram {
 public:
-    bool initialize(GLenum target);
+    bool initialize(GLenum target, int clientVersion);
     void release();
-    void render(const CameraImages& images) const;
-    void camera(GLuint texture, const geometry::Quad& quad, const LensUniforms& profile) const;
-    void offline(const geometry::Quad& quad) const;
+    void updateLenses(const LensTable& table);
+    void render(const CameraImages& images);
+    void offlineBlit();
+    void previewCamera(GLuint texture, const geometry::Quad& quad, int lensSlot, const LensUniforms& profile);
 
 private:
+    void bindGeometry(GLuint vao, GLuint vbo) const;
+    void unbindGeometry() const;
+    void applyLens(int lensSlot, const LensUniforms& profile);
+
     GLenum target_ = 0;
-    GLuint camera_ = 0, offline_ = 0;
-    GLint inverseZoom_ = -1, distortion_ = -1, lens_ = -1;
+    int clientVersion_ = 2;
+    bool useLut_ = false;
+    bool useUbo_ = false;
+    GLuint camera_ = 0, offline_ = 0, lensLut_ = 0;
+    GLuint staticVbo_ = 0, dynamicVbo_ = 0, staticVao_ = 0, dynamicVao_ = 0, lensUbo_ = 0;
+    GLint lensLayerLoc_ = -1, lensSlotLoc_ = -1, inverseZoom_ = -1, distortion_ = -1, lens_ = -1;
+    int activeLensSlot_ = -2;
+    LensTable appliedLenses_{};
+    std::array<bool, kActiveLensSlots> uploadedLutLayers_{};
 };
 
 }  // namespace evcam

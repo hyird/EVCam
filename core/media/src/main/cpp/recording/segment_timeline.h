@@ -31,6 +31,7 @@ public:
         int64_t wallMs;
         int64_t presentationUs;
         bool requestSync;
+        bool syncOverdue;
     };
 
     SegmentTimeline(int64_t startWallMs, int64_t durationMs, int fps)
@@ -47,6 +48,8 @@ public:
     void requireSync() {
         firstUs_ = -1;
         boundaryMs_ = requestMs_ = 0;
+        overdueSinceUs_ = -1;
+        overdueSamples_ = 0;
     }
 
     Sample next(int64_t elapsedUs, bool sync) {
@@ -55,16 +58,24 @@ public:
             // Skip missed buckets after a stall, without drifting by the keyframe delay.
             alignBoundary(wallMs);
             firstUs_ = elapsedUs;
+            overdueSinceUs_ = -1;
+            overdueSamples_ = 0;
             clock_ = {};
-            return {Action::Start, wallMs, clock_.next(0), false};
+            return {Action::Start, wallMs, clock_.next(0), false, false};
         }
 
         // Request one frame early. A codec may ignore the request or respond too early.
         const bool request = wallMs >= requestMs_;
         if (request) requestMs_ = wallMs + 500;
-        if (firstUs_ < 0) return {Action::Skip, wallMs, 0, request};
+        if (firstUs_ < 0) return {Action::Skip, wallMs, 0, request, false};
 
-        return {Action::Append, wallMs, clock_.next(elapsedUs - firstUs_), request};
+        bool overdue = false;
+        if (wallMs >= boundaryMs_) {
+            if (overdueSinceUs_ < 0) overdueSinceUs_ = elapsedUs;
+            ++overdueSamples_;
+            overdue = overdueSamples_ >= kOverdueMinSamples && elapsedUs - overdueSinceUs_ >= kOverdueUs;
+        }
+        return {Action::Append, wallMs, clock_.next(elapsedUs - firstUs_), request, overdue};
     }
 
 private:
@@ -78,7 +89,11 @@ private:
     int64_t durationMs_;
     const int64_t frameMs_;
     Mp4Clock clock_;
+    static constexpr int kOverdueMinSamples = 15;
+    static constexpr int64_t kOverdueUs = 2'500'000;
     int64_t firstUs_ = -1, boundaryMs_ = 0, requestMs_ = 0;
+    int64_t overdueSinceUs_ = -1;
+    int overdueSamples_ = 0;
 };
 
 }  // namespace evcam::writer

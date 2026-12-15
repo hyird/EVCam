@@ -10,18 +10,82 @@
 namespace evcam {
 
 // SurfaceTexture timestamps are monotonic within a camera, not necessarily comparable
-// across cameras. Anchor each stream once to the common clock used at frame arrival.
+// across cameras. Track the minimum observed transport delay with slew limiting so
+// first-frame Looper jitter cannot permanently skew cross-camera timestamps.
 class FrameClock {
 public:
     std::optional<int64_t> latch(int64_t sensorNs, int64_t arrivalNs) {
         if (sensorNs == previousNs_) return std::nullopt;
-        if (previousNs_ < 0 || sensorNs < previousNs_) offsetNs_ = arrivalNs - sensorNs;
+        const int64_t candidate = arrivalNs - sensorNs;
+        if (previousNs_ < 0 || sensorNs < previousNs_ || candidate - offsetNs_ > kMaxDriftNs) {
+            offsetNs_ = candidate;
+        } else if (candidate < offsetNs_) {
+            const int64_t step = (sensorNs - previousNs_) / 4;
+            offsetNs_ -= std::min(offsetNs_ - candidate, step);
+        }
         previousNs_ = sensorNs;
         return sensorNs + offsetNs_;
     }
 
 private:
+    static constexpr int64_t kMaxDriftNs = 500'000'000;
     int64_t previousNs_ = -1, offsetNs_ = 0;
+};
+
+// Multi-channel automotive deserializers deliver same-exposure frames across
+// Binder within ~0.2-1.5 ms. Coalesce only active phase-locked peers due inside
+// that micro-window; static or asynchronous inputs render with zero delay.
+class ArrivalCoalescer {
+public:
+    static constexpr int64_t kWindowNs = 1'500'000;
+
+    void forget(int slot) {
+        if (slot < 0 || slot >= kCameraCount) return;
+        lastArrivalNs_[slot] = -1;
+        periodNs_[slot] = 0;
+    }
+
+    void consumed(unsigned dirtyMask, const std::array<int64_t, kCameraCount>& arrivalNs) {
+        for (int i = 0; i < kCameraCount; ++i) {
+            if (!(dirtyMask & (1u << i))) continue;
+            const int64_t stamp = arrivalNs[i];
+            if (lastArrivalNs_[i] >= 0 && stamp > lastArrivalNs_[i]) {
+                const int64_t delta = stamp - lastArrivalNs_[i];
+                if (delta >= kMinPeriodNs && delta <= kMaxPeriodNs) {
+                    periodNs_[i] = periodNs_[i] > 0 ? (periodNs_[i] * 3 + delta) / 4 : delta;
+                } else {
+                    periodNs_[i] = 0;
+                }
+            }
+            lastArrivalNs_[i] = stamp;
+        }
+    }
+
+    std::optional<int64_t> deadlineNs(unsigned dirtyMask, unsigned onlineMask,
+                                      const std::array<int64_t, kCameraCount>& pendingArrivalNs,
+                                      int64_t nowNs) const {
+        if (!dirtyMask || (dirtyMask & onlineMask) == onlineMask) return std::nullopt;
+        int64_t earliestDirty = nowNs;
+        for (int i = 0; i < kCameraCount; ++i) {
+            if (dirtyMask & (1u << i)) earliestDirty = std::min(earliestDirty, pendingArrivalNs[i]);
+        }
+        const int64_t limit = earliestDirty + kWindowNs;
+        if (nowNs >= limit) return std::nullopt;
+        for (int i = 0; i < kCameraCount; ++i) {
+            const unsigned bit = 1u << i;
+            if (!(onlineMask & bit) || (dirtyMask & bit) || periodNs_[i] <= 0 || lastArrivalNs_[i] < 0)
+                continue;
+            const int64_t expected = lastArrivalNs_[i] + periodNs_[i];
+            if (expected >= earliestDirty - kWindowNs && expected <= limit) return limit;
+        }
+        return std::nullopt;
+    }
+
+private:
+    static constexpr int64_t kMinPeriodNs = 5'000'000;
+    static constexpr int64_t kMaxPeriodNs = 100'000'000;
+    std::array<int64_t, kCameraCount> lastArrivalNs_{-1, -1, -1, -1};
+    std::array<int64_t, kCameraCount> periodNs_{};
 };
 
 // Only a newly latched sensor timestamp extends the deadline. A callback by

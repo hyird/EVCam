@@ -46,6 +46,7 @@ class CameraEngine(
     private var lastStatus: CameraSnapshot? = null
     private var nextPoll = Long.MAX_VALUE
     private enum class Change { LENSES, CAMERAS, RECORDING, STORAGE, VISIBILITY, RECORDING_READY }
+    private data class CorrectionKey(val secondary: Boolean, val index: Int)
 
     // Service recreation may race a previous generation's asynchronous drain. Don't open a
     // second HAL session or initialize a new EGL display before that generation has retired.
@@ -101,7 +102,7 @@ class CameraEngine(
     fun reloadRecording() {
         enqueue(Change.RECORDING) {
             val current = pipeline ?: return@enqueue
-            val next = SettingsRepository.recordingConfig(app)
+            val next = CameraDeviceCapabilities.resolveRecordingConfig(app)
             if (current.config.size != next.size) {
                 releasePipeline()
                 openPipeline(current.control, next)
@@ -127,18 +128,44 @@ class CameraEngine(
     fun detachCompositePreviewSurface(surface: Surface) { enqueue { outputs.detachMain(surface) } }
 
     // Acceptance transfers a lease, not the Surface. Recheck validity at EGL binding time.
-    fun attachPreviewSurface(index: Int, surface: Surface, blindSpot: Boolean): Boolean =
-        index in 0 until CAMERA_SLOT_COUNT && surface.isValid && enqueue { outputs.set(index, surface, blindSpot) }
-
-    fun detachPreviewSurface(index: Int) { enqueue { outputs.set(index, null) } }
-
-    fun attachSecondaryPreviewSurface(index: Int, surface: Surface, rotation: Int): Boolean =
+    fun attachPreviewSurface(
+        index: Int,
+        surface: Surface,
+        blindSpot: Boolean,
+        correction: BlindSpotCorrection? = null,
+    ): Boolean =
         index in 0 until CAMERA_SLOT_COUNT && surface.isValid &&
-            enqueue { outputs.set(index, surface, blindSpot = true, secondary = true, rotation = rotation) }
+            enqueue { outputs.set(index, surface, blindSpot = blindSpot, secondary = false, correction = correction) }
+
+    fun detachPreviewSurface(index: Int) { enqueue { outputs.set(index, null, secondary = false) } }
+
+    fun setPrimaryPreviewCorrection(index: Int, value: BlindSpotCorrection): Boolean =
+        index in 0 until CAMERA_SLOT_COUNT &&
+            enqueue(CorrectionKey(secondary = false, index = index)) { outputs.correct(index, secondary = false, value) }
+
+    fun attachSecondaryPreviewSurface(
+        index: Int,
+        surface: Surface,
+        rotation: Int,
+        correction: BlindSpotCorrection? = null,
+    ): Boolean =
+        index in 0 until CAMERA_SLOT_COUNT && surface.isValid &&
+            enqueue {
+                outputs.set(
+                    index,
+                    surface,
+                    blindSpot = true,
+                    secondary = true,
+                    rotation = rotation,
+                    correction = correction,
+                )
+            }
 
     fun detachSecondaryPreviewSurface(index: Int): Boolean = enqueue { outputs.set(index, null, secondary = true) }
+
     fun setSecondaryPreviewCorrection(index: Int, value: BlindSpotCorrection): Boolean =
-        enqueue(index) { outputs.correct(index, value) }
+        index in 0 until CAMERA_SLOT_COUNT &&
+            enqueue(CorrectionKey(secondary = true, index = index)) { outputs.correct(index, secondary = true, value) }
 
     fun previewIndexForPosition(position: String): Int? = cameraPositions.indexOf(position).takeIf { it >= 0 }
     fun previewDescription(index: Int): String = preview?.descriptions?.getOrNull(index) ?: "未知镜头"
@@ -156,7 +183,9 @@ class CameraEngine(
 
     private suspend fun openPipeline(control: CoroutineScope, config: RecordingConfig? = null) = coroutineScope {
         // Hardware capabilities, mapping and EGL setup are independent cold-start work.
-        val settings = if (config == null) async(Dispatchers.IO) { SettingsRepository.recordingConfig(app) } else null
+        val settings = if (config == null) async(MediaParallelism.cameraIo) {
+            CameraDeviceCapabilities.resolveRecordingConfig(app)
+        } else null
         val specs = async(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
         val native = NativeCompositor()
         try {
@@ -218,6 +247,7 @@ class CameraEngine(
         private var descriptions = descriptions()
         private var nextReport = 0L
         private var liveMask = 0
+        private var compositeReady = false
         private var lastNotice: RecordingNotice? = null
 
         init {
@@ -232,7 +262,6 @@ class CameraEngine(
         }
 
         suspend fun remap() {
-            // Retire every changed ID before opening any replacement (including a two-way swap).
             val next = withContext(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
             coroutineScope {
                 for (i in slots.indices) if (slots[i].spec != next[i]) launch {
@@ -248,25 +277,45 @@ class CameraEngine(
             val metrics = native.metrics()
             val now = SystemClock.elapsedRealtime()
             for (slot in slots) slot.poll(control, manager, config.size, metrics, now)
-            preview = PreviewSnapshot(sizeLabel, descriptions, config.size, LongArray(slots.size) { metrics.previewFrames(it) },
-                metrics.compositeFrames, metrics.compositeFpsMilli)
+            preview = PreviewSnapshot(
+                sizeLabel,
+                descriptions,
+                config.size,
+                LongArray(slots.size) { metrics.previewFrames(it) },
+                metrics.compositeFrames,
+                metrics.compositeFpsMilli,
+            )
             if (requested) recorder.poll(config, slots, metrics, now)
-            // Keep the existing stopping indication until publication, without
-            // holding up surface commands, camera health or the preview counters.
             else if (recorder.finalizing) return
-            if (now >= nextReport || metrics.onlineMask != liveMask || lastStatus?.phase != recorder.phase ||
-                lastNotice != recorder.notice) {
+            val hasComposite = metrics.compositeFrames > 0L
+            if (now >= nextReport || hasComposite != compositeReady || metrics.onlineMask != liveMask ||
+                lastStatus?.phase != recorder.phase || lastNotice != recorder.notice
+            ) {
+                compositeReady = hasComposite
                 liveMask = metrics.onlineMask
                 lastNotice = recorder.notice
-                nextReport = now + 1_000L
-                publish(cameraStatus(slots, recorder, now))
+                nextReport = now + 500L
+                publish(
+                    cameraStatus(
+                        slots = slots,
+                        recorder = recorder,
+                        now = now,
+                        compositeSizeLabel = sizeLabel,
+                        compositeFrames = metrics.compositeFrames,
+                        compositeFpsMilli = metrics.compositeFpsMilli,
+                    ),
+                )
             }
         }
     }
 
     private class PreviewSnapshot(
-        val sizeLabel: String, val descriptions: Array<String>, val size: Size, val frames: LongArray,
-        val composite: Long, val fpsMilli: Long,
+        val sizeLabel: String,
+        val descriptions: Array<String>,
+        val size: Size,
+        val frames: LongArray,
+        val composite: Long,
+        val fpsMilli: Long,
     )
 
     private companion object {

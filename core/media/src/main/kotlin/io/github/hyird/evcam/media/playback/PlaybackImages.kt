@@ -9,6 +9,7 @@ import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import kotlinx.coroutines.CompletableDeferred
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -51,6 +52,21 @@ object PlaybackImages {
         } finally {
             result.complete(success)
             generating.remove(video)
+        }
+    }
+
+    internal fun saveCapturedThumbnail(context: Context, video: File, rgba: ByteArray): Boolean {
+        if (rgba.size != WIDTH * HEIGHT * 4) return false
+        val root = video.parent ?: return false
+        if (root !in PlaybackListCache.videoRoots(context)) return false
+        return withImageIo(video) {
+            val target = File(video.parentFile, video.nameWithoutExtension + ".jpg").toPath()
+            if (Files.exists(target, NOFOLLOW_LINKS)) {
+                return@withImageIo Files.isRegularFile(target, NOFOLLOW_LINKS) && Files.size(target) > 0
+            }
+            val frame = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+            frame.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+            saveJpeg(frame, target, QUALITY, video)
         }
     }
 
@@ -116,7 +132,8 @@ object PlaybackImages {
         try {
             retriever.setDataSource(video.absolutePath)
             for (timeUs in frameTimesUs) {
-                val option = MediaMetadataRetriever.OPTION_CLOSEST
+                // Decode a single sync frame rather than dozens of intermediate P-frames.
+                val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                 try {
                     retriever.getScaledFrameAtTime(timeUs, option, WIDTH, HEIGHT)?.let { return it }
                 } catch (_: RuntimeException) {
