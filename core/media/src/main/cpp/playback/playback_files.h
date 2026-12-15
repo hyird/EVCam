@@ -1,5 +1,7 @@
 #pragma once
 
+#include "storage/storage.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,9 +23,5 @@ std::vector<PlaybackFile> scanPlayback(const std::vector<std::string>& directori
                                        const std::vector<std::string>* selection = nullptr);
 bool deletePlaybackVideo(const std::vector<std::string>& directories, const std::string& path);
 bool lockPlaybackVideo(const std::vector<std::string>& directories, const std::string& path, bool locked);
-
-// A bounded delta lets the playback index reconcile loop deletion without
-// walking every recording after each segment. False means a rescan is needed.
-bool takeRemovedVideos(std::vector<std::string>& paths);
 
 }  // namespace evcam

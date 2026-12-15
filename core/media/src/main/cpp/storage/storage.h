@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace evcam {
 
@@ -17,5 +18,9 @@ struct CleanupResult {
 // Only finalized EVCam segments in the recording directory are eligible.
 CleanupResult cleanupStorage(const std::string& directory, int64_t reservedBytes,
                              const std::string& protectedPath = {});
+
+// A bounded delta lets the playback index reconcile loop deletion without
+// walking every recording after each segment. False means a rescan is needed.
+bool takeRemovedVideos(std::vector<std::string>& paths);
 
 }  // namespace evcam

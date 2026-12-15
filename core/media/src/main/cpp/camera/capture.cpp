@@ -1,6 +1,7 @@
 #include "camera/camera_input.h"
 
-#include "log.h"
+#include "diagnostics/log.h"
+#include "diagnostics/timing.h"
 #include "render/compositor.h"
 
 #include <android/hardware_buffer.h>
@@ -198,8 +199,7 @@ CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* 
         relayError(err);
         return nullptr;
     }
-    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started).count();
+    const auto elapsedMs = elapsedUsSince(started) / 1000;
     logInfo("Camera opened slot=%d id=%s %dx%d fps=%d-%d elapsed=%lldms",
             slot, cameraId, width, height, minFps, maxFps, static_cast<long long>(elapsedMs));
     return capture.release();
@@ -213,8 +213,7 @@ void closeCameraSlot(Compositor* compositor, int slot, CameraInputHandle* raw) {
         capture->stopSession();
         capture->reader->disableListener();
         expected = capture->reader.get();
-        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - started).count();
+        const auto elapsedMs = elapsedUsSince(started) / 1000;
         logInfo("Camera closed slot=%d id=%s elapsed=%lldms",
                 slot, expected->cameraId.c_str(), static_cast<long long>(elapsedMs));
     }

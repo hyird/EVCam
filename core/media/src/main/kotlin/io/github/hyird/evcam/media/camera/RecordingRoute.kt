@@ -21,11 +21,12 @@ internal class RecordingRoute(preferred: StorageLocation) {
 
     // A mount or settings change can identify another drive. It is not proof
     // that the same drive can publish MP4s, even if canWrite() succeeds.
-    fun publicationFailed(target: RecordingTarget, now: Long) {
+    fun publicationFailed(target: RecordingTarget, now: Long, previous: Boolean = false) {
         if (target.location != StorageLocation.USB) return
         failedDirectory = target.directory
         publicationRetryAt = now + PUBLICATION_COOLDOWN_MS
-        usbRetryAt = publicationRetryAt
+        // The new destination may itself be a different, healthy USB drive.
+        if (!previous) usbRetryAt = publicationRetryAt
     }
 
     fun excludedDirectory(now: Long): File? = if (now < publicationRetryAt) failedDirectory else null

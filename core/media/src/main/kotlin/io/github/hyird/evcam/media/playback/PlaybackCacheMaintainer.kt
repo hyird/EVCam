@@ -100,8 +100,9 @@ object PlaybackCacheMaintainer {
             } finally {
                 val elapsedMs = SystemClock.elapsedRealtime() - startedMs
                 if (elapsedMs >= 50L) AppLog.perf(TAG, "recoverRecordings", elapsedMs)
-                maintenance.finishRecovery()
-                refresh(app, Refresh.RECOVERY)
+                // A preempted remux released all handles. Discover current volumes
+                // again when idle, coalescing with any mount already queued.
+                if (maintenance.finishRecovery()) refresh(app, Refresh.RECOVERY) else recover(app)
             }
         }
     }

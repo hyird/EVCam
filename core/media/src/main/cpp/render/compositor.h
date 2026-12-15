@@ -1,11 +1,12 @@
 #pragma once
 
 #include "frame_clock.h"
+#include "metrics.h"
 #include "recording/segment_writer.h"
 #include "render_loop.h"
 #include "renderer.h"
 #include "watermark.h"
-#include "window_policy.h"
+#include "diagnostics/timing.h"
 
 #include <array>
 #include <chrono>
@@ -17,20 +18,6 @@
 #include <thread>
 
 namespace evcam {
-
-struct RenderCounters {
-    std::array<int64_t, kCameraCount> latched{}, previews{};
-    unsigned online = 0;
-    int64_t composite = 0, fpsMilli = 0, requested = 0, dropped = 0, captureUs = 0;
-    bool recording = false;
-};
-
-struct Metrics : RenderCounters {
-    int64_t rendered = 0, gopRejected = 0, lateRejected = 0, backlogRejected = 0, gopWaitUs = 0;
-    int64_t writeLagMs = -1;
-    RecordingStage fault = RecordingStage::None;
-    WriterProgress writer;
-};
 
 // Taken in one render command. The compositor must outlive the producer, but
 // not a delayed file close. Neither blocking join borrows the command slot.
@@ -95,8 +82,8 @@ private:
     MosaicClock mosaic_;
     int64_t startNs_ = 0, fpsFrames_ = 0;
     Clock::time_point fpsStart_{};
-    Clock::time_point nextSlowTickWarn_{};
-    SwapTiming tickTiming_;
+    WarningGate slowTickWarning_;
+    TimingWindow tickTiming_;
     TickStats tickStats_;
 
     std::mutex invokeMutex_;

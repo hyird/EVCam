@@ -107,6 +107,7 @@ internal class CameraRecordingController(
             AppLog.w(TAG, "Interrupt $fault dualOverload=$overloaded ${current.current.directory}: $stats $error")
             finish(fault)
             when {
+                fault == RecordingStage.PREVIOUS_DESTINATION -> retry(RecordingNotice.SaveFailed, 0)
                 fault.storage -> storageFailure(current.current, fault == RecordingStage.PUBLISH)
                 fault == RecordingStage.CAPTURE || fault == RecordingStage.PRESENT ->
                     retry(RecordingNotice.WriteStalled, 0)
@@ -325,7 +326,13 @@ internal class CameraRecordingController(
         released = lifetime.retire(control, native::stopRecording) { fault ->
             finalizing = false
             if (fault != RecordingStage.NONE) {
-                AppLog.e(TAG, "Recording drain failed at $fault target=${target.location}")
+                if (fault == RecordingStage.PREVIOUS_DESTINATION) {
+                    val previous = retiring.previous
+                    AppLog.e(TAG, "Previous segment failed to publish: ${previous?.directory}")
+                    if (previous != null) route.publicationFailed(previous, SystemClock.elapsedRealtime(), previous = true)
+                } else {
+                    AppLog.e(TAG, "Recording drain failed at $fault target=${target.location}")
+                }
                 if (fault == RecordingStage.PUBLISH && interruptedAt != fault && target.location == StorageLocation.USB) {
                     quarantine(target, SystemClock.elapsedRealtime())
                 }
@@ -348,6 +355,8 @@ internal class CameraRecordingController(
         var preparedSegment = -1
         var destination = current
         private var queued = current
+        var previous: RecordingTarget? = null
+            private set
         private var requestedBitrate = profile.bitrate
         private var lastReportAt = progress.startedAt
         private var lastStats = RecordingMetrics(0, 0, 0, 0, 0, 0, profile.bitrate)
@@ -355,9 +364,9 @@ internal class CameraRecordingController(
 
         fun confirmDestination() {
             if (queued != current && native.usingDirectory(queued.directory)) {
-                val previous = current
+                previous = current
+                AppLog.i(TAG, "Recording destination switched: ${current.location}->${queued.location} (${queued.directory})")
                 current = queued
-                AppLog.i(TAG, "Recording destination switched: ${previous.location}->${current.location} (${current.directory})")
             }
         }
 

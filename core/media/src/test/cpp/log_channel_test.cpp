@@ -1,4 +1,6 @@
-#include "log_channel.h"
+#include "diagnostics/log_channel.h"
+#include "diagnostics/pixel_format.h"
+#include "diagnostics/timing.h"
 
 #include <array>
 #include <cassert>
@@ -23,6 +25,16 @@ std::string receive(int fd, uint32_t expectedLoss = 0) {
 }  // namespace
 
 int main() {
+    using namespace std::chrono_literals;
+    evcam::WarningGate preview, encoder;
+    const auto start = std::chrono::steady_clock::time_point{};
+    assert(preview.admit(start));
+    assert(!preview.admit(start + 4999ms));
+    assert(encoder.admit(start + 4999ms));
+    assert(preview.admit(start + 5s));
+    assert(!encoder.admit(start + 5s));
+    assert(std::strcmp(evcam::pixelFormatName(0x22), "IMPLEMENTATION_DEFINED") == 0);
+    assert(std::strcmp(evcam::pixelFormatName(0x7f000789), "VENDOR_OR_OTHER") == 0);
     evcam::LogChannel channel;
     int reader = channel.openReader();
     assert(reader >= 0);

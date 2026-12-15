@@ -54,7 +54,9 @@ ADB 身份检查单独运行，启动和唤醒时立即检查，成功后每 5 �
 
 录制前或切换到 U 盘前，应用会在目标目录试存一个临时文件，确认能完成最后的文件改名。U 盘未挂载、被拔出或写入失败时回退到应用目录。如果无法发布成片，同一目录暂停使用 10 分钟，避免每次切段都失败。后续检测通过后再尝试恢复遗留录像，正在录制的片段不搬移，下一分段才切回。
 
-分段从关键帧开始，写入期间使用 `.recording` 后缀并保留恢复索引。服务启动或确认移动存储重新可写时检查中断的录像，只抢救能验证的完整样本；掉电或拔盘前未落盘的画面无法保证恢复。停止录制后预览可继续工作，封装结束、校验通过后录像才进入回放。再次录制会等上一段收尾完成。回放不重命名或删除旧库，截图保存在应用图片目录的 `EVCam_Photo/`。
+分段从关键帧开始，写入期间使用 `.recording` 后缀并保留恢复索引。切段后，新段可在上一段收尾时继续写入。只有封装结束、校验通过的录像才进入回放。停止录制后预览可继续工作，再次录制会等上次录像收尾完成。
+
+服务启动或确认移动存储重新可写时检查中断的录像。录制期间暂停历史录像恢复，停录收尾后再检查尚未恢复的文件。只能抢救能验证的完整样本，掉电或拔盘前未落盘的画面无法保证恢复。回放不重命名或删除旧库，截图保存在应用图片目录的 `EVCam_Photo/`。
 
 可在回放中锁定已保存的录像，解锁后才能删除。循环清理按设置的预留空间和下一段预计用量检查容量，只清理当前 `recordings/` 目录内最早的未锁定成片及对应缩略图，跳过刚发布的受保护分段。预留设为 `0` 会关闭循环清理，但仍检查能否写完下一段。
 
@@ -114,7 +116,7 @@ flowchart LR
     I --> J[回放索引和缩略图]
 ```
 
-原生代码位于 `core/media/src/main/cpp/`，按 `camera/`、`render/`、`recording/`、`playback/` 分组，`EVCamRender` 与 `EVCamEncode` 两个实时媒体线程不附着 JVM。开发和验证入口见 [AGENTS.md](AGENTS.md)。
+原生代码位于 `core/media/src/main/cpp/`。采集、渲染、录制与回放分别在 `camera/`、`render/`、`recording/`、`playback/`；共享的文件发布与存储规则在 `storage/`，诊断和 JNI 接口分别在 `diagnostics/`、`jni/`。`EVCamRender` 与 `EVCamEncode` 两个实时媒体线程不附着 JVM。开发和验证入口见 [AGENTS.md](AGENTS.md)。
 
 ## 排障
 
@@ -125,6 +127,8 @@ adb shell dumpsys package io.github.hyird.evcam | grep versionName
 adb shell dumpsys media.camera
 adb logcat -v time -s CameraEngine CameraSlot CameraRecording EVCamMedia CameraService AndroidRuntime
 ```
+
+排查录制卡顿时，比较同一镜头录制前、录制中和停录后的 `Input perf`。`sensorGapMaxUs` 是最大采集间隔，`held` 和 `peakHeld` 是当前和峰值持有的相机缓冲数。`readMaxUs`、`holdMaxUs` 分别从取得缓冲算到编码读围栏完成、缓冲归还。相机断帧时，预览也会保留上一帧；看 `encoderTailMaxUs` 可区分画面被替换后编码仍占用旧缓冲的最长时间。各项最大值不一定来自同一帧。
 
 预览异常时，先对照相机 ID、输入尺寸、曝光帧率范围和实际到帧计数。录制失败时，检查是否有有效输入、编码器支持的分辨率、输出目录权限、剩余空间和锁定录像占用。补盲未出现时，检查转向灯属性、悬浮窗授权和前台避让策略。
 

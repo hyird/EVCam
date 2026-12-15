@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 
@@ -52,9 +54,17 @@ internal class PlaybackRequests(
 internal class PlaybackMaintenance {
     enum class Refresh { PERIODIC, RECOVERY }
 
-    @Volatile var recordingActive = false
+    private val recording = MutableStateFlow(false)
+    var recordingActive: Boolean
+        get() = recording.value
+        @Synchronized set(active) {
+            // Keep even a very short start/stop visible to the returning JNI pass.
+            if (active && recovering) interrupted = true
+            recording.value = active
+        }
     private var recoveryQueued = false
     private var recovering = false
+    private var interrupted = false
     private var queuedRefresh: Refresh? = null
     private var refreshing = false
     private var lastScanMs: Long? = null
@@ -66,13 +76,30 @@ internal class PlaybackMaintenance {
         return true
     }
 
-    @Synchronized fun beginRecovery() {
-        recoveryQueued = false
-        recovering = true
+    // Leave the request queued while parked. Recheck on the recovery dispatcher
+    // because a new writer may have started before the idle notification ran.
+    suspend fun beginRecovery() {
+        try {
+            while (true) {
+                recording.first { !it }
+                synchronized(this) {
+                    if (!recordingActive) {
+                        recoveryQueued = false
+                        recovering = true
+                        interrupted = false
+                        return
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            synchronized(this) { recoveryQueued = false }
+            throw cancelled
+        }
     }
 
-    @Synchronized fun finishRecovery() {
+    @Synchronized fun finishRecovery(): Boolean {
         recovering = false
+        return !interrupted && !recoveryQueued
     }
 
     @Synchronized fun requestRefresh(reason: Refresh, nowMs: Long): Boolean {

@@ -4,7 +4,6 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 namespace evcam {
@@ -25,7 +24,7 @@ struct EncoderConfigAttr {
         return visualId == 0 || (windowFormat > 0 && visualId == windowFormat);
     }
 
-    // Tier 0: native visual / YUV buffer without alpha override (preserves IMPLEMENTATION_DEFINED -> NV12/AFBC)
+    // Tier 0: native visual / YUV buffer without an alpha override.
     // Tier 1: 8-bit RGB888 / RGBX8888 (alpha == 0)
     // Tier 2: RGBA8888 with native visual match
     // Tier 3: standard RGBA8888 / shared preview config fallback
@@ -67,43 +66,6 @@ inline void rankEncoderConfigs(std::vector<EncoderConfigAttr>& candidates, int w
         return a.index < b.index;
     });
 }
-
-// Owned by one output on the render thread. Select exact nearest ranks in
-// place only at reporting time; a busy output cannot crowd out another one.
-class SwapTiming {
-public:
-    using Clock = std::chrono::steady_clock;
-    struct Report {
-        unsigned count, skips;
-        int64_t p95Us, p99Us, maxUs;
-    };
-
-    void skip() { ++skips_; }
-
-    std::optional<Report> record(Clock::time_point end, Clock::duration elapsed) {
-        if (!count_) due_ = end + std::chrono::seconds(10);
-        const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-        samples_[count_++] = us;
-        maxUs_ = std::max(maxUs_, us);
-        if (count_ < samples_.size() && end < due_) return std::nullopt;
-
-        const auto first = samples_.begin(), last = first + count_;
-        const auto p95 = first + (count_ * 95 - 1) / 100;
-        const auto p99 = first + (count_ * 99 - 1) / 100;
-        std::nth_element(first, p95, last);
-        if (p99 != p95) std::nth_element(p95 + 1, p99, last);
-        Report report{count_, skips_, *p95, *p99, maxUs_};
-        count_ = skips_ = 0;
-        maxUs_ = 0;
-        return report;
-    }
-
-private:
-    std::array<int64_t, 1024> samples_{};
-    Clock::time_point due_{};
-    unsigned count_ = 0, skips_ = 0;
-    int64_t maxUs_ = 0;
-};
 
 // Only optional previews use this gate. No timer: the first new arrival
 // beyond the cooldown probes the consumer, and one fast swap restores it.

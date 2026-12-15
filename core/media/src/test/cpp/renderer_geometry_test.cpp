@@ -1,4 +1,6 @@
+#include "diagnostics/timing.h"
 #include "render/fisheye_lut.h"
+#include "render/hardware_buffer_cache.h"
 #include "render/renderer_geometry.h"
 #include "render/window_policy.h"
 
@@ -65,8 +67,8 @@ static void boundedSurfaceRecovery() {
 }
 
 static void swapPercentiles() {
-    SwapTiming preview, composite;
-    auto now = SwapTiming::Clock::time_point{};
+    TimingWindow preview, composite;
+    auto now = TimingWindow::Clock::time_point{};
     assert(!composite.record(now, 17us));
     // Reverse order; 101 samples put nearest ranks at 96 and 100.
     for (int i = 101; i > 1; --i) {

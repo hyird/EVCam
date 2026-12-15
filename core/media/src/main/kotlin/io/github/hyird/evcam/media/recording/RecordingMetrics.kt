@@ -2,7 +2,7 @@ package io.github.hyird.evcam.media.recording
 
 /** Order matches recording_health.h. Only a terminal fault or a sustained stall changes policy. */
 internal enum class RecordingStage {
-    NONE, CAPTURE, PRESENT, CODEC, KEYFRAME, PREPARE, WRITE, INDEX, SYNC, PUBLISH, DRAIN;
+    NONE, CAPTURE, PRESENT, CODEC, KEYFRAME, PREPARE, WRITE, INDEX, SYNC, PUBLISH, DRAIN, PREVIOUS_DESTINATION;
 
     val storage: Boolean get() = this >= PREPARE && this <= PUBLISH
 }

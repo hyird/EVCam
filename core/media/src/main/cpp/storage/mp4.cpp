@@ -1,15 +1,14 @@
-#pragma once
+#include "mp4.h"
 
 #include <algorithm>
 #include <cerrno>
-#include <cstdint>
 #include <initializer_list>
 #include <string_view>
 #include <unistd.h>
 
 namespace evcam::mp4 {
 
-inline bool readAt(int fd, void* destination, size_t size, off_t offset) {
+bool readAt(int fd, void* destination, size_t size, off_t offset) {
     auto* next = static_cast<uint8_t*>(destination);
     while (size) {
         const auto count = TEMP_FAILURE_RETRY(pread(fd, next, size, offset));
@@ -21,19 +20,9 @@ inline bool readAt(int fd, void* destination, size_t size, off_t offset) {
     return true;
 }
 
-struct Layout {
-    off_t payload = 0;
-    off_t end = 0;
-    off_t readable = 0;
-    uint32_t samples = 0;
-    uint32_t readableSamples = 0;
-    bool startsWithSync = false;
-    bool complete = false;
-};
+namespace {
 
-namespace detail {
-
-inline uint32_t word(const uint8_t* data) {
+uint32_t word(const uint8_t* data) {
     return (uint32_t{data[0]} << 24) | (uint32_t{data[1]} << 16) | (uint32_t{data[2]} << 8) | data[3];
 }
 
@@ -41,10 +30,11 @@ inline uint32_t word(const uint8_t* data) {
 // 当作缺失 moov 或损坏的尾部 box，避免错误降级到索引恢复。
 struct Reader {
     int fd;
+    bool (*cancelled)();
     bool failed = false;
 
     bool read(void* data, size_t size, off_t offset) {
-        if (!readAt(fd, data, size, offset)) failed = true;
+        if ((cancelled && cancelled()) || !readAt(fd, data, size, offset)) failed = true;
         return !failed;
     }
 };
@@ -83,7 +73,7 @@ struct TrackTable {
 
 // 单轨 mdat 的样本连续存放。只在 mdat 确实被截断时按 stsz 计算
 // 仍然完整的样本数，不依靠 MediaExtractor 含义不明的提前结束信号。
-inline uint32_t completePrefix(Reader& reader, const TrackTable& table, off_t remaining) {
+uint32_t completePrefix(Reader& reader, const TrackTable& table, off_t remaining) {
     if (table.fixedSize) return std::min<off_t>(table.samples, remaining / table.fixedSize);
     uint8_t sizes[1024];
     uint32_t count = 0;
@@ -103,7 +93,7 @@ inline uint32_t completePrefix(Reader& reader, const TrackTable& table, off_t re
 // MediaExtractor reports the same end condition for a truncated sample and
 // clean EOS. Read the single video track's declared sample count and sync table
 // directly in-process without a Binder round-trip to media.extractor.
-inline TrackTable inspectMovie(Reader& reader, off_t start, off_t end) {
+TrackTable inspectMovie(Reader& reader, off_t start, off_t end) {
     off_t trakStart = 0, trakEnd = 0;
     unsigned tracks = 0;
     for (unsigned i = 0; start < end; ++i) {
@@ -160,16 +150,14 @@ inline TrackTable inspectMovie(Reader& reader, off_t start, off_t end) {
     return table;
 }
 
-}  // namespace detail
+}  // namespace
 
-// Only the non-fragmented, one-mdat MP4 layout produced by our muxer is eligible.
-// An incomplete layout may locate bytes for journal recovery, never direct publish.
-inline Layout inspect(int fd, off_t length) {
-    detail::Reader reader{fd};
-    detail::Box box;
+Layout inspect(int fd, off_t length, bool (*cancelled)()) {
+    Reader reader{fd, cancelled};
+    Box box;
     if (!box.read(reader, 0, length) || box.type() != "ftyp" || box.end - box.payload < 8) return {};
     Layout layout;
-    detail::TrackTable table;
+    TrackTable table;
     bool truncated = false;
     for (unsigned i = 0; box.end < length; ++i) {
         if (i == 1024 || !box.read(reader, box.end, length)) return reader.failed ? Layout{} : layout;
@@ -181,7 +169,7 @@ inline Layout inspect(int fd, off_t length) {
             truncated = box.truncated;
         } else if (box.type() == "moov") {
             if (layout.samples) return {};
-            table = detail::inspectMovie(reader, box.payload, box.end);
+            table = inspectMovie(reader, box.payload, box.end);
             if (reader.failed) return {};
             layout.readableSamples = layout.samples = table.samples;
             layout.startsWithSync = table.startsWithSync;
@@ -190,7 +178,7 @@ inline Layout inspect(int fd, off_t length) {
         }
     }
     if (truncated && layout.samples) {
-        layout.readableSamples = detail::completePrefix(reader, table, layout.end - layout.payload);
+        layout.readableSamples = completePrefix(reader, table, layout.end - layout.payload);
         if (reader.failed) return {};
     }
     layout.complete = layout.payload && layout.samples && layout.startsWithSync && !truncated;

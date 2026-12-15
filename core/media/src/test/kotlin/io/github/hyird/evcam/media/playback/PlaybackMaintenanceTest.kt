@@ -55,7 +55,7 @@ class PlaybackMaintenanceTest {
         assertEquals(listOf(fault), errors)
     }
 
-    @Test fun recoveryUpgradesPendingRefreshAndAMountDuringRepairGetsOneMorePass() {
+    @Test fun recoveryUpgradesPendingRefreshAndAMountDuringRepairGetsOneMorePass() = runTest {
         val state = PlaybackMaintenance()
         assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
         assertTrue(state.requestRecovery())
@@ -63,15 +63,58 @@ class PlaybackMaintenanceTest {
         state.beginRecovery()
         assertTrue(state.requestRecovery())
         assertFalse(state.requestRecovery())
-        state.recordingActive = true
-        state.finishRecovery()
+        assertFalse(state.finishRecovery())
+        state.beginRecovery()
+        assertTrue(state.finishRecovery())
         assertFalse(state.requestRefresh(Refresh.RECOVERY, 2))
         assertEquals(Refresh.RECOVERY, state.beginRefresh(3))
-        state.beginRecovery()
-        state.finishRecovery()
         assertTrue(state.requestRefresh(Refresh.RECOVERY, 4))
         state.finishRefresh()
         assertEquals(Refresh.RECOVERY, state.beginRefresh(5))
+    }
+
+    @Test fun interruptedRecoveryWaitsForTheLastStopAndCoalescesNewMounts() = runTest {
+        val state = PlaybackMaintenance()
+        assertTrue(state.requestRecovery())
+        state.beginRecovery()
+        state.recordingActive = true
+        assertFalse(state.finishRecovery())
+        assertTrue(state.requestRecovery())
+        val retry = launch(start = CoroutineStart.UNDISPATCHED) { state.beginRecovery() }
+        assertFalse(retry.isCompleted)
+        assertFalse(state.requestRecovery())
+        state.recordingActive = false
+        state.recordingActive = true
+        testScheduler.runCurrent()
+        assertFalse(retry.isCompleted)
+        state.recordingActive = false
+        retry.join()
+        assertTrue(state.finishRecovery())
+    }
+
+    @Test fun cancellingAParkedRecoveryReleasesTheQueueForTheNextMount() = runTest {
+        val state = PlaybackMaintenance()
+        state.recordingActive = true
+        assertTrue(state.requestRecovery())
+        val parked = launch(start = CoroutineStart.UNDISPATCHED) { state.beginRecovery() }
+        parked.cancel()
+        parked.join()
+        state.recordingActive = false
+        assertTrue(state.requestRecovery())
+        state.beginRecovery()
+        assertTrue(state.finishRecovery())
+    }
+
+    @Test fun failedWriterStartupBeforeNativeRecoveryReturnsStillRequiresAFreshPass() = runTest {
+        val state = PlaybackMaintenance()
+        assertTrue(state.requestRecovery())
+        state.beginRecovery()
+        state.recordingActive = true
+        state.recordingActive = false
+        assertFalse(state.finishRecovery())
+        assertTrue(state.requestRecovery())
+        state.beginRecovery()
+        assertTrue(state.finishRecovery())
     }
 
     @Test fun periodicRefreshRechecksRecordingAndRecentForegroundScanAtExecution() {

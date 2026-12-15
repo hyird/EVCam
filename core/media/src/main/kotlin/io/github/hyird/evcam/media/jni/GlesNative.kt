@@ -83,6 +83,6 @@ internal object GlesNative {
     external fun requestBitrate(handle: Long, bitrate: Int)
     external fun configureNext(handle: Long, directory: String, segmentDurationMs: Long, reserveBytes: Long)
     external fun usingDirectory(handle: Long, directory: String): Boolean
-    external fun readMetrics(handle: Long, destination: LongArray)
+    external fun readMetrics(handle: Long, version: Int, destination: LongArray): Boolean
     external fun getLastError(): String
 }

@@ -6,38 +6,59 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Werror)
 
+set(STORAGE_SOURCES
+    storage/file_publication.cpp
+    storage/segment_file.cpp
+    storage/media_files.cpp
+    storage/storage.cpp
+    storage/mp4.cpp
+    playback/playback_files.cpp
+)
+
 if(ANDROID)
     add_library(evcam_media SHARED
         camera/capture.cpp
+        diagnostics/log.cpp
+        jni/diagnostics_jni.cpp
+        jni/render_jni.cpp
+        jni/storage_jni.cpp
         render/compositor.cpp
         render/render_loop.cpp
+        render/encoder_egl_context.cpp
         render/encoder_surface.cpp
+        render/thumbnail_readback.cpp
+        render/image_acquirer.cpp
+        render/preview_output.cpp
         render/renderer.cpp
         render/scene.cpp
         render/watermark.cpp
-        render/render_jni.cpp
+        recording/codec_lane.cpp
+        recording/codec_drain.cpp
+        recording/recovery_journal.cpp
+        recording/segment_muxer.cpp
         recording/segment_writer.cpp
-        playback/storage.cpp
         playback/recovery.cpp
-        playback/storage_jni.cpp
-        log.cpp
+        ${STORAGE_SOURCES}
     )
     target_include_directories(evcam_media PRIVATE .)
     target_compile_options(evcam_media PRIVATE -fvisibility=hidden)
     target_link_libraries(evcam_media PRIVATE android camera2ndk EGL GLESv3 jnigraphics log mediandk)
 else()
     enable_testing()
-    foreach(test IN ITEMS frame_handoff renderer_geometry gop_order segment_writer storage log_channel)
+    foreach(test IN ITEMS frame_handoff renderer_geometry gop_order segment_writer storage log_channel metrics)
         add_executable(${test}_test ../../test/cpp/${test}_test.cpp)
         target_include_directories(${test}_test PRIVATE .)
         target_compile_options(${test}_test PRIVATE -UNDEBUG)
         add_test(NAME ${test} COMMAND ${test}_test)
     endforeach()
-    target_sources(storage_test PRIVATE playback/storage.cpp)
-    target_sources(segment_writer_test PRIVATE playback/storage.cpp)
+    add_library(storage_objects OBJECT ${STORAGE_SOURCES})
+    target_include_directories(storage_objects PRIVATE .)
+    target_link_libraries(storage_test PRIVATE storage_objects)
+    target_link_libraries(segment_writer_test PRIVATE storage_objects)
     find_package(Threads REQUIRED)
     target_link_libraries(frame_handoff_test PRIVATE Threads::Threads)
     target_link_libraries(gop_order_test PRIVATE Threads::Threads)
+    target_link_libraries(segment_writer_test PRIVATE Threads::Threads)
     target_link_libraries(log_channel_test PRIVATE Threads::Threads)
-    set_tests_properties(frame_handoff gop_order log_channel PROPERTIES TIMEOUT 5)
+    set_tests_properties(frame_handoff gop_order segment_writer log_channel PROPERTIES TIMEOUT 5)
 endif()

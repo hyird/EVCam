@@ -35,24 +35,28 @@ class RecordingRecoveryTest {
         var surface: Surface? = null
         try {
             check(handle != 0L) { GlesNative.getLastError() }
-            surface = checkNotNull(GlesNative.createInputSurface(handle, 0, 160, 120)) {
+            val producer = checkNotNull(GlesNative.createInputSurface(handle, 0, 160, 120)) {
                 GlesNative.getLastError()
             }
-            check(GlesNative.startRecording(handle, directory.absolutePath, 320, 240, 2_000_000, 30,
-                60_000, 1_704_067_200_000L, 0, "", false, PlaybackCacheMaintainer.SegmentListener(context))) {
-                GlesNative.getLastError()
+            surface = producer
+            fun startIn(target: File) {
+                check(GlesNative.startRecording(handle, target.absolutePath, 320, 240, 2_000_000, 30,
+                    60_000, 1_704_067_200_000L, 0, "", false, PlaybackCacheMaintainer.SegmentListener(context))) {
+                    GlesNative.getLastError()
+                }
+                val metrics = NativeMetricsSnapshot()
+                val deadline = SystemClock.elapsedRealtime() + 5_000
+                var frame = 0
+                do {
+                    val canvas = producer.lockCanvas(null)
+                    canvas.drawColor(if (frame++ % 2 == 0) Color.RED else Color.BLUE)
+                    producer.unlockCanvasAndPost(canvas)
+                    SystemClock.sleep(32)
+                    metrics.read(handle)
+                    check(SystemClock.elapsedRealtime() < deadline && metrics.active) { GlesNative.recordingError(handle) }
+                } while (metrics.recording().writtenSamples < 4)
             }
-            val metrics = NativeMetricsSnapshot()
-            val deadline = SystemClock.elapsedRealtime() + 5_000
-            var frame = 0
-            do {
-                val canvas = surface.lockCanvas(null)
-                canvas.drawColor(if (frame++ % 2 == 0) Color.RED else Color.BLUE)
-                surface.unlockCanvasAndPost(canvas)
-                SystemClock.sleep(32)
-                metrics.read(handle)
-                check(SystemClock.elapsedRealtime() < deadline && metrics.active) { GlesNative.recordingError(handle) }
-            } while (metrics.recording().writtenSamples < 4)
+            startIn(directory)
             val live = directory.listFiles()!!.single { it.name.endsWith(".mp4.recording") }
             val final = File(live.path.removeSuffix(".recording"))
             NativePlayback.recover(roots)
@@ -71,6 +75,13 @@ class RecordingRecoveryTest {
             assertTrue(NativePlayback.setLocked(roots, final.path, true))
             check(final.renameTo(live))
             File(live.path + ".idx").writeBytes(journal)
+            // This complete file is no longer held by the writer. Even a recording
+            // on another volume must defer its recovery until retirement.
+            startIn(File(root, "other/EVCam_Video/recordings").apply { check(mkdirs()) })
+            NativePlayback.recover(roots)
+            assertTrue(live.isFile && !final.exists())
+            assertArrayEquals(journal, File(live.path + ".idx").readBytes())
+            assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
             val broken = File(directory, "20240201_000001.mp4.recording")
             val corrupt = File(directory, "20240201_000002.mp4.recording")
             val tail = File(directory, "20240201_000003.mp4.recording")

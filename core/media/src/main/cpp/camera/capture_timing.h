@@ -1,20 +1,12 @@
 #pragma once
 
+#include "diagnostics/timing.h"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 
 namespace evcam {
-
-inline int64_t monotonicNs() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-inline int64_t ageMs(int64_t nowNs, int64_t eventNs) {
-    return eventNs ? std::max<int64_t>(0, nowNs - eventNs) / 1'000'000 : -1;
-}
 
 // One serialized callback producer per stream. Render drains the counters without
 // waiting for either the camera service or the reader's callback thread.
@@ -49,8 +41,58 @@ private:
     std::atomic<unsigned> count_{0};
 };
 
+// Per reader, not per camera slot: an old encoder read can outlive a rebind.
+// Render alone acquires and samples. Either consumer can return the last reference.
+class BufferTiming {
+public:
+    struct Sample {
+        unsigned held, peak, returned, reads;
+        int64_t readMaxUs, holdMaxUs, encoderTailMaxUs;
+    };
+
+    void acquire() {
+        const auto held = held_.fetch_add(1, std::memory_order_relaxed) + 1;
+        peak_ = std::max(peak_, held);
+    }
+
+    void readComplete(int64_t acquiredNs, int64_t doneNs) {
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        updateMax(readMaxNs_, doneNs - acquiredNs);
+    }
+
+    void release(int64_t acquiredNs, int64_t returnedNs, int64_t replacedNs, int64_t lastReadNs) {
+        held_.fetch_sub(1, std::memory_order_relaxed);
+        returned_.fetch_add(1, std::memory_order_relaxed);
+        updateMax(holdMaxNs_, returnedNs - acquiredNs);
+        // Exclude the ordinary wait for the next camera frame and the cost
+        // of AImage_delete itself. Only a read after replacement extends ownership.
+        if (replacedNs && lastReadNs > replacedNs)
+            updateMax(encoderTailMaxNs_, lastReadNs - replacedNs);
+    }
+
+    Sample take() {
+        const auto held = held_.load(std::memory_order_relaxed);
+        const auto peak = peak_;
+        peak_ = held;
+        return {held, peak, returned_.exchange(0), reads_.exchange(0),
+                readMaxNs_.exchange(0) / 1000, holdMaxNs_.exchange(0) / 1000,
+                encoderTailMaxNs_.exchange(0) / 1000};
+    }
+
+private:
+    static void updateMax(std::atomic<int64_t>& peak, int64_t value) {
+        auto old = peak.load(std::memory_order_relaxed);
+        while (old < value && !peak.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
+    }
+
+    unsigned peak_ = 0;
+    std::atomic<unsigned> held_{0}, returned_{0}, reads_{0};
+    std::atomic<int64_t> readMaxNs_{0}, holdMaxNs_{0}, encoderTailMaxNs_{0};
+};
+
 struct CaptureTiming {
     CaptureCadence sensor, reader;
+    BufferTiming buffers;
     std::atomic<unsigned> failures{0}, lost{0}, merged{0};
 };
 

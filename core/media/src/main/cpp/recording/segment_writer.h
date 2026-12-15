@@ -2,13 +2,14 @@
 
 #include "recording_health.h"
 
-#include <android/native_window.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+struct ANativeWindow;
 
 namespace evcam {
 

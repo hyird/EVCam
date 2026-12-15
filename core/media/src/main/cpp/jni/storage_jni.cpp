@@ -1,7 +1,19 @@
-#include "playback_files.h"
-#include "staging.h"
+#include "diagnostics/log.h"
+#include "diagnostics/timing.h"
+#include "playback/playback_files.h"
+#include "playback/staging.h"
+#include "recording/segment_budget.h"
+#include "recording/segment_space.h"
+#include "storage/file_publication.h"
 
 #include <jni.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cinttypes>
+#include <cstring>
+#include <exception>
+#include <memory>
 
 namespace {
 
@@ -13,8 +25,11 @@ bool readStrings(JNIEnv* env, jobjectArray array, std::vector<std::string>& valu
         if (!value) return false;
         const char* text = env->GetStringUTFChars(value, nullptr);
         if (!text) return false;
-        values.emplace_back(text);
-        env->ReleaseStringUTFChars(value, text);
+        {
+            const auto release = [env, value](const char* chars) { env->ReleaseStringUTFChars(value, chars); };
+            std::unique_ptr<const char, decltype(release)> borrowed(text, release);
+            values.emplace_back(text);
+        }
         env->DeleteLocalRef(value);
     }
     return true;
@@ -52,6 +67,57 @@ jobjectArray entries(JNIEnv* env, const std::vector<evcam::PlaybackFile>& files)
 }
 
 }  // namespace
+
+namespace evcam {
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_probePublication(JNIEnv* env, jobject, jstring directory) {
+    const char* path = env->GetStringUTFChars(directory, nullptr);
+    if (!path) return false;
+    const bool ready = writer::probePublication(path);
+    if (!ready) {
+        const int error = errno;
+        setError("USB publication probe failed in %s: errno=%d (%s)", path, error, strerror(error));
+    }
+    env->ReleaseStringUTFChars(directory, path);
+    return ready;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_prepareStorage(
+        JNIEnv* env, jobject, jstring directory, jint bitrate, jlong duration,
+        jlong reserved, jlong measured, jlong remaining, jstring latest) {
+    const char* path = env->GetStringUTFChars(directory, nullptr);
+    if (!path) return false;
+    const std::string root(path);
+    env->ReleaseStringUTFChars(directory, path);
+    std::string protectedPath;
+    if (latest) {
+        const char* text = env->GetStringUTFChars(latest, nullptr);
+        if (!text) return false;
+        protectedPath = text;
+        env->ReleaseStringUTFChars(latest, text);
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto target = writer::spaceTarget(bitrate, duration, reserved, measured, remaining);
+    CleanupResult cleanup{};
+    const bool ready = writer::checkSpace(root, target, reserved > 0, protectedPath, &cleanup);
+    const int error = errno;
+    const int64_t elapsedMs = elapsedUsSince(started) / 1000;
+    if (cleanup.count > 0) {
+        logInfo("Storage cleanup in %s: removed=%" PRId64 " freed=%" PRId64 "MB avail=%" PRId64 "MB target=%" PRId64 "MB elapsed=%" PRId64 "ms",
+                root.c_str(), cleanup.count, cleanup.bytes >> 20, cleanup.available >> 20, target >> 20, elapsedMs);
+    } else if (elapsedMs >= 200) {
+        logWarn("Storage prepare slow in %s: ready=%d target=%" PRId64 "MB elapsed=%" PRId64 "ms",
+                root.c_str(), ready ? 1 : 0, target >> 20, elapsedMs);
+    }
+    if (ready) return true;
+    setError("Storage preparation failed for %s (target=%" PRId64 "MB): %s",
+             root.c_str(), target >> 20, strerror(error));
+    return false;
+}
+
+}  // namespace evcam
 
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_io_github_hyird_evcam_media_jni_NativePlayback_scan(JNIEnv* env, jobject, jobjectArray directories,
@@ -108,6 +174,10 @@ Java_io_github_hyird_evcam_media_jni_NativePlayback_takeRemoved(JNIEnv* env, job
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_hyird_evcam_media_jni_NativePlayback_recover(JNIEnv* env, jobject, jobjectArray directories) {
-    std::vector<std::string> roots;
-    if (readStrings(env, directories, roots)) evcam::recoverRecordings(roots);
+    try {
+        std::vector<std::string> roots;
+        if (readStrings(env, directories, roots)) evcam::recoverRecordings(roots);
+    } catch (const std::exception& error) {
+        evcam::logWarn("Recovery aborted: %s", error.what());
+    }
 }

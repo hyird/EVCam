@@ -1,7 +1,13 @@
 #include "staging.h"
-#include "log.h"
+
+#include "diagnostics/log.h"
+#include "diagnostics/timing.h"
+#include "recovery_file.h"
 #include "recovery_samples.h"
-#include "recording/segment_timeline.h"
+#include "storage/file_publication.h"
+#include "storage/mp4.h"
+#include "storage/mp4_clock.h"
+#include "storage/recovery_index.h"
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
@@ -26,6 +32,7 @@ struct Releaser {
     void operator()(T* value) const { Release(value); }
 };
 
+using recovery::Pause;
 using Format = std::unique_ptr<AMediaFormat, Releaser<AMediaFormat_delete>>;
 using Extractor = std::unique_ptr<AMediaExtractor, Releaser<AMediaExtractor_delete>>;
 using Muxer = std::unique_ptr<AMediaMuxer, Releaser<AMediaMuxer_delete>>;
@@ -84,6 +91,7 @@ struct Extracted {
 // expected 已按 mdat 边界裁到完整样本。提前结束可能是 I/O 或资源故障，
 // 此时放弃本次恢复，既不能发布已读前缀，也不能改走索引重试。
 std::optional<Extracted> extract(int source, off_t size, uint32_t expected, int output = -1) {
+    if (Pause::active()) return {};
     if (!expected) return Extracted{};
     Extractor reader(AMediaExtractor_new());
     if (!reader || AMediaExtractor_setDataSourceFd(reader.get(), source, 0, size) != AMEDIA_OK ||
@@ -91,11 +99,12 @@ std::optional<Extracted> extract(int source, off_t size, uint32_t expected, int 
         AMediaExtractor_selectTrack(reader.get(), 0) != AMEDIA_OK) return {};
     Format format(AMediaExtractor_getTrackFormat(reader.get(), 0));
     Remux remux;
-    if (!videoFormat(format.get()) || (output >= 0 && !remux.start(output, format.get()))) return {};
+    if (Pause::active() || !videoFormat(format.get()) || (output >= 0 && !remux.start(output, format.get()))) return {};
     recovery::SampleBuffer buffer;
     Extracted result;
     int64_t latestUs = -1;
     while (result.count < expected) {
+        if (Pause::active()) return {};
         const auto bytes = AMediaExtractor_getSampleSize(reader.get());
         const auto pts = AMediaExtractor_getSampleTime(reader.get());
         const auto flags = AMediaExtractor_getSampleFlags(reader.get());
@@ -103,15 +112,17 @@ std::optional<Extracted> extract(int source, off_t size, uint32_t expected, int 
         const bool sync = flags & kSync;
         if (latestUs - pts > writer::kMuxAdjustmentUs || (!result.count && !sync) ||
             (flags & AMEDIAEXTRACTOR_SAMPLE_FLAG_ENCRYPTED)) break;
+        if (Pause::active()) return {};
         auto* data = buffer.reserve(bytes);
         if (!data || AMediaExtractor_readSampleData(reader.get(), data, bytes) != bytes) return {};
+        if (Pause::active()) return {};
         // Older muxers can repeat or slightly reverse PTS on intact samples.
         // Remux the whole readable run instead of discarding everything after it.
         if (pts <= latestUs) result.ordered = false;
         latestUs = std::max(latestUs, pts);
         if (output >= 0 && !remux.write(data, bytes, pts, sync)) return {};
         ++result.count;
-        if (result.count < expected && !AMediaExtractor_advance(reader.get())) return {};
+        if (Pause::active() || (result.count < expected && !AMediaExtractor_advance(reader.get()))) return {};
     }
     if (output >= 0 && !remux.finish()) return {};
     return result;
@@ -142,46 +153,40 @@ uint32_t replayIndex(const StagedVideo& file, const mp4::Layout& layout, int ind
 
 writer::Publication repair(const StagedVideo& file, const mp4::Layout& layout, uint32_t prefix,
                            int index, writer::RecoveryHeader& header, uint32_t& count) {
-    const auto temporary = file.name + ".repair-" + std::to_string(getpid());
-    const int output = openat(file.directory, temporary.c_str(),
-                              O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    recovery::RepairFile temporary(file);
+    const int output = temporary.fd();
     if (output < 0) return {"openat-repair", errno};
     count = prefix ? extract(file.source, layout.readable, prefix, output).value_or(Extracted{}).count
                    : replayIndex(file, layout, index, header, output);
-    writer::Publication result{"remux-samples", EBADMSG};
+    if (Pause::active()) return {"recording-active", ECANCELED};
+    if (!count || (prefix && count != prefix)) return {"remux-samples", EBADMSG};
     struct stat rebuiltFile{};
-    if (fstat(output, &rebuiltFile) != 0) {
-        result = {"stat-repair", errno};
-    } else {
-        if (count && (!prefix || count == prefix)) {
-            const auto rebuilt = mp4::inspect(output, rebuiltFile.st_size);
-            if (rebuilt.complete && rebuilt.samples == count &&
-                extract(output, rebuiltFile.st_size, count).value_or(Extracted{}).matches(count))
-                result = file.publish(output, temporary.c_str());
-            else result = {"validate-repair", EBADMSG};
-        }
-        if (!result && writer::sameFile(file.directory, temporary.c_str(), rebuiltFile))
-            unlinkat(file.directory, temporary.c_str(), 0);
-    }
-    close(output);
-    return result;
+    if (fstat(output, &rebuiltFile) != 0) return {"stat-repair", errno};
+    const auto rebuilt = mp4::inspect(output, rebuiltFile.st_size, Pause::active);
+    if (!rebuilt.complete || rebuilt.samples != count ||
+        !extract(output, rebuiltFile.st_size, count).value_or(Extracted{}).matches(count))
+        return {"validate-repair", EBADMSG};
+    return temporary.publish();
 }
 
 void recoverOne(const StagedVideo& file) {
     const auto started = std::chrono::steady_clock::now();
-    const auto layout = mp4::inspect(file.source, file.original.st_size);
+    const auto layout = mp4::inspect(file.source, file.original.st_size, Pause::active);
+    if (Pause::active()) return;
     if (!layout.payload) {
         logWarn("Recovery skipped %s: no media payload (size=%" PRId64 ")",
                 file.name.c_str(), static_cast<int64_t>(file.original.st_size));
         return;
     }
     const auto prefix = extract(file.source, layout.readable, layout.readableSamples);
+    if (Pause::active()) return;
     if (!prefix) {
         logWarn("Recovery deferred %s: cannot extract expected samples", file.name.c_str());
         return;
     }
     const auto sidecar = file.name + ".recording.idx";
-    const int index = openat(file.directory, sidecar.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    recovery::Descriptor journal(openat(file.directory, sidecar.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    const int index = journal.fd;
     struct stat info;
     writer::RecoveryHeader header{};
     auto status = writer::RecoveryRead::End;
@@ -192,9 +197,9 @@ void recoverOne(const StagedVideo& file) {
     } else if (S_ISREG(info.st_mode) && info.st_nlink == 1) {
         status = writer::readRecoveryHeader(index, header);
     }
+    if (Pause::active()) return;
     if (status == writer::RecoveryRead::Error) {
         logWarn("Recovery deferred %s: cannot read index (errno=%d)", file.name.c_str(), errno);
-        if (index >= 0) close(index);
         return;
     }
     const bool indexed = status == writer::RecoveryRead::Ready;
@@ -208,8 +213,7 @@ void recoverOne(const StagedVideo& file) {
         mode = prefix->count ? "extract_remux" : "index_replay";
         result = repair(file, layout, prefix->count, index, header, samples);
     }
-    const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started).count();
+    const int64_t elapsedMs = elapsedUsSince(started) / 1000;
     if (result) {
         logInfo("Recovered %s mode=%s size=%" PRId64 "KB samples=%u indexed=%d elapsed=%" PRId64 "ms"
                 " op=%s renameat2Errno=%d linkatErrno=%d",
@@ -222,14 +226,13 @@ void recoverOne(const StagedVideo& file) {
                 errno == ENOENT && writer::sameFile(file.directory, sidecar.c_str(), info, 1, info.st_size))
                 unlinkat(file.directory, sidecar.c_str(), 0);
         }
-    } else {
+    } else if (!Pause::active() && result.error != ECANCELED) {
         logWarn("Recovery failed %s mode=%s size=%" PRId64 "KB layoutSamples=%u prefix=%u indexed=%d elapsed=%" PRId64
                 "ms op=%s errno=%d renameat2Errno=%d linkatErrno=%d",
                 file.name.c_str(), mode, static_cast<int64_t>(file.original.st_size >> 10),
                 layout.samples, prefix->count, indexed ? 1 : 0, elapsedMs,
                 result.operation, result.error, result.renameError, result.linkError);
     }
-    if (index >= 0) close(index);
 }
 
 }  // namespace

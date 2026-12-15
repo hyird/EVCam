@@ -11,6 +11,7 @@ namespace evcam {
 enum class RecordingStage : int64_t {
     None = 0, Capture = 1, Present = 2, Codec = 3, Keyframe = 4,
     Prepare = 5, Write = 6, Index = 7, Sync = 8, Publish = 9, Drain = 10,
+    PreviousDestination = 11,  // Retired file failed after switching directories.
 };
 
 // 只有排空线程改变操作和等待状态。空轮询仍在等 IDR，但真实故障按出错操作归类。

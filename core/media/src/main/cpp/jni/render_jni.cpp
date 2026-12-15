@@ -1,20 +1,16 @@
-#include "compositor.h"
+#include "metrics.h"
 
 #include "camera/camera_input.h"
-#include "log.h"
-#include "recording/segment_budget.h"
-#include "recording/segment_file.h"
-#include "recording/segment_space.h"
-#include "watermark.h"
+#include "diagnostics/log.h"
+#include "render/compositor.h"
+#include "render/native_window.h"
+#include "render/watermark.h"
 
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
-#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -29,10 +25,8 @@ namespace {
 
 Compositor& owner(jlong handle) { return *reinterpret_cast<Compositor*>(handle); }
 
-using Window = std::unique_ptr<ANativeWindow, decltype(&ANativeWindow_release)>;
-
-// These references live until the encoder has joined. The drain thread borrows
-// them only during delivery; each notification owns its own VM attachment.
+// The writer retains these references until all segment publications have
+// joined. Each delivery attaches its own thread only for the callback.
 struct SegmentListener {
     JavaVM* vm = nullptr;
     jobject target = nullptr;
@@ -50,7 +44,7 @@ struct SegmentListener {
         bool attachedHere = false;
         const jint state = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
         if (state == JNI_EDETACHED) {
-            JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("EVCamMux"), nullptr};
+            JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("EVCamPublish"), nullptr};
             if (vm->AttachCurrentThread(&env, &args) != JNI_OK) {
                 setError("Cannot attach segment notification thread");
                 return;
@@ -263,7 +257,7 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_inputTimestamp(JNIEnv*, jobject,
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_setComposite(JNIEnv* env, jobject, jlong handle, jobject surface) {
-    Window window(surface ? ANativeWindow_fromSurface(env, surface) : nullptr, ANativeWindow_release);
+    NativeWindow window(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);
     return (!surface || window) && owner(handle).setComposite(window.get());
 }
 
@@ -271,7 +265,7 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_setPreview(
         JNIEnv* env, jobject, jlong handle, jint slot, jobject surface,
         jboolean secondary, jboolean blindSpot, jint rotation) {
-    Window window(surface ? ANativeWindow_fromSurface(env, surface) : nullptr, ANativeWindow_release);
+    NativeWindow window(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);
     if (surface && !window) return false;
     return owner(handle).invoke([slot, secondary, blindSpot, rotation, &window](Renderer& renderer) {
         return renderer.setPreview(slot, secondary != 0, window.get(),
@@ -327,53 +321,6 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_startRecording(
         [callback](const std::string& name, const std::vector<uint8_t>& rgba) { callback->notify(name, rgba); });
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_probePublication(JNIEnv* env, jobject, jstring directory) {
-    const char* path = env->GetStringUTFChars(directory, nullptr);
-    if (!path) return false;
-    const bool ready = writer::probePublication(path);
-    if (!ready) {
-        const int error = errno;
-        setError("USB publication probe failed in %s: errno=%d (%s)", path, error, strerror(error));
-    }
-    env->ReleaseStringUTFChars(directory, path);
-    return ready;
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_prepareStorage(
-        JNIEnv* env, jobject, jstring directory, jint bitrate, jlong duration,
-        jlong reserved, jlong measured, jlong remaining, jstring latest) {
-    const char* path = env->GetStringUTFChars(directory, nullptr);
-    if (!path) return false;
-    const std::string root(path);
-    env->ReleaseStringUTFChars(directory, path);
-    std::string protectedPath;
-    if (latest) {
-        const char* text = env->GetStringUTFChars(latest, nullptr);
-        if (!text) return false;
-        protectedPath = text;
-        env->ReleaseStringUTFChars(latest, text);
-    }
-    const auto started = std::chrono::steady_clock::now();
-    const auto target = writer::spaceTarget(bitrate, duration, reserved, measured, remaining);
-    CleanupResult cleanup{};
-    const bool ready = writer::checkSpace(root, target, reserved > 0, protectedPath, &cleanup);
-    const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started).count();
-    if (cleanup.count > 0) {
-        logInfo("Storage cleanup in %s: removed=%" PRId64 " freed=%" PRId64 "MB avail=%" PRId64 "MB target=%" PRId64 "MB elapsed=%" PRId64 "ms",
-                root.c_str(), cleanup.count, cleanup.bytes >> 20, cleanup.available >> 20, target >> 20, elapsedMs);
-    } else if (elapsedMs >= 200) {
-        logWarn("Storage prepare slow in %s: ready=%d target=%" PRId64 "MB elapsed=%" PRId64 "ms",
-                root.c_str(), ready ? 1 : 0, target >> 20, elapsedMs);
-    }
-    if (ready) return true;
-    setError("Storage preparation failed for %s (target=%" PRId64 "MB): %s",
-             root.c_str(), target >> 20, strerror(errno));
-    return false;
-}
-
 extern "C" JNIEXPORT jlong JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_detachRecording(JNIEnv*, jobject, jlong handle) {
     return reinterpret_cast<jlong>(owner(handle).detachRecording().release());
@@ -424,27 +371,14 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_usingDirectory(JNIEnv* env, jobj
     return matches;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_readMetrics(JNIEnv* env, jobject, jlong handle, jlongArray destination) {
-    const auto stats = owner(handle).snapshot();
-    const auto& writer = stats.writer;
-    constexpr int header = 24;
-    std::array<jlong, header + 2 * kCameraCount> fields{
-        stats.composite, stats.fpsMilli, stats.requested, stats.rendered, writer.written, stats.dropped, writer.segment,
-        writer.bytes, writer.bitrate, stats.recording, static_cast<jlong>(stats.fault), stats.online,
-        writer.dequeued, static_cast<jlong>(writer.stage), stats.gopRejected, stats.lateRejected, stats.backlogRejected,
-        writer.ioUs, writer.syncUs, writer.rotationUs, writer.remainingMs, writer.observedBytesPerSecond, stats.gopWaitUs,
-        stats.writeLagMs};
-    for (int i = 0; i < kCameraCount; ++i) {
-        fields[header + 2 * i] = stats.latched[i];
-        fields[header + 2 * i + 1] = stats.previews[i];
-    }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_readMetrics(
+        JNIEnv* env, jobject, jlong handle, jint version, jlongArray destination) {
+    if (!destination || !metrics::compatible(version, env->GetArrayLength(destination))) return false;
+    std::array<jlong, metrics::size> fields;
+    metrics::pack(owner(handle).snapshot(), fields);
     env->SetLongArrayRegion(destination, 0, fields.size(), fields.data());
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_getLastError(JNIEnv* env, jobject) {
-    return env->NewStringUTF(lastError().c_str());
+    return !env->ExceptionCheck();
 }
 
 }  // namespace evcam

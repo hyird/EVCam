@@ -4,6 +4,7 @@
 
 namespace evcam {
 
+int openLogReader();
 void setError(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void logWarn(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void logInfo(const char* format, ...) __attribute__((format(printf, 1, 2)));

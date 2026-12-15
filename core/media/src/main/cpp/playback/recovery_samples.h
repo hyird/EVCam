@@ -1,7 +1,8 @@
 #pragma once
 
-#include "mp4.h"
-#include "recording/recovery_index.h"
+#include "storage/mp4.h"
+#include "storage/recovery_gate.h"
+#include "storage/recovery_index.h"
 
 #include <memory>
 #include <new>
@@ -35,14 +36,17 @@ uint32_t replaySamples(int source, const mp4::Layout& layout, int index, Write&&
     off_t offset = layout.payload;
     int64_t previous = -1;
     for (;;) {
+        // A preempted run must not authorize publication of a shorter prefix.
+        if (Pause::active()) return 0;
         const auto status = writer::readRecoverySample(index, sample);
-        if (status == writer::RecoveryRead::Error) return 0;
+        if (Pause::active() || status == writer::RecoveryRead::Error) return 0;
         if (status != writer::RecoveryRead::Ready) break;
         if (sample.ptsUs <= previous || (!count && !sample.sync) || sample.size > layout.end - offset) break;
         auto* bytes = buffer.reserve(sample.size);
         if (!bytes || !mp4::readAt(source, bytes, sample.size, offset)) return 0;
+        if (Pause::active()) return 0;
         if (!writer::toAnnexB(bytes, sample)) break;
-        if (!write(bytes, sample)) return 0;
+        if (Pause::active() || !write(bytes, sample)) return 0;
         offset += sample.size;
         previous = sample.ptsUs;
         ++count;

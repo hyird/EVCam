@@ -1,7 +1,7 @@
 #pragma once
 
 #include "gl.h"
-#include "window_policy.h"
+#include "diagnostics/timing.h"
 
 #include <cinttypes>
 
@@ -67,7 +67,7 @@ private:
         }
         GLuint64 ns = 0;
         result_(query_, GL_QUERY_RESULT_EXT, &ns);
-        if (const auto report = samples_.record(SwapTiming::Clock::now(), std::chrono::nanoseconds(ns))) {
+        if (const auto report = samples_.record(TimingWindow::Clock::now(), std::chrono::nanoseconds(ns))) {
             logInfo("GPU draw %s samples=%u busy=%u disjoint=%u p95Us=%" PRId64 " p99Us=%" PRId64 " maxUs=%" PRId64,
                     target_, report->count, report->skips, disjoint_, report->p95Us, report->p99Us, report->maxUs);
             disjoint_ = 0;
@@ -84,7 +84,7 @@ private:
     PFNGLENDQUERYEXTPROC end_ = nullptr;
     PFNGLGETQUERYOBJECTUIVEXTPROC available_ = nullptr;
     PFNGLGETQUERYOBJECTUI64VEXTPROC result_ = nullptr;
-    SwapTiming samples_;
+    TimingWindow samples_;
 };
 
 }  // namespace evcam

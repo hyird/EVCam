@@ -4,12 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace evcam::writer {
 
 // Retains compressed codec outputs in reusable buffers so MediaCodec's small
 // hardware output pool can be released immediately during I/O or lane switches.
+template <class FormatOwner>
 class SampleQueue {
 public:
     static constexpr std::size_t kCapacity = 64;
@@ -21,62 +23,55 @@ public:
         Kind kind = Kind::Sample;
         int64_t ptsUs = 0;
         uint32_t flags = 0;
-        std::size_t formatIndex = 0;
+        FormatOwner format{};
         std::vector<uint8_t> payload;
     };
 
     // Check before dequeueing from MediaCodec so an acquired output buffer can
     // always be copied and released immediately without re-queueing.
-    bool writable() const {
-        return count_ + 2 <= kCapacity && (sampleCount_ == 0 || bytes_ < kMaxBytes);
-    }
-
-    bool canPushSample(std::size_t) const { return count_ + 1 < kCapacity; }
-
-    bool canPushEvent() const { return count_ < kCapacity; }
+    bool writable() const { return count_ + 2 <= kCapacity && bytes_ < kMaxBytes; }
     bool empty() const { return count_ == 0; }
     std::size_t size() const { return count_; }
     std::size_t bufferedBytes() const { return bytes_; }
 
     bool pushSample(const uint8_t* data, std::size_t size, int64_t ptsUs, uint32_t flags) {
-        if (!canPushSample(size)) return false;
+        if (!writable()) return false;
         auto& slot = slots_[tail_];
         slot.kind = Kind::Sample;
         slot.ptsUs = ptsUs;
         slot.flags = flags;
-        slot.formatIndex = 0;
         slot.payload.resize(size);
         if (size) std::memcpy(slot.payload.data(), data, size);
         advanceTail();
         bytes_ += size;
-        ++sampleCount_;
         return true;
     }
 
-    bool pushFormat(std::size_t formatIndex) {
-        if (!canPushEvent()) return false;
+    // On failure the caller still owns the format. No event outlives its slot.
+    bool pushFormat(FormatOwner&& format) {
+        if (count_ == kCapacity) return false;
         auto& slot = slots_[tail_];
         slot.kind = Kind::Format;
         slot.ptsUs = 0;
         slot.flags = 0;
-        slot.formatIndex = formatIndex;
+        slot.format = std::move(format);
         slot.payload.clear();
         advanceTail();
         return true;
     }
 
     bool pushEos(int64_t ptsUs, uint32_t flags) {
-        if (!canPushEvent()) return false;
+        if (count_ == kCapacity) return false;
         auto& slot = slots_[tail_];
         slot.kind = Kind::Eos;
         slot.ptsUs = ptsUs;
         slot.flags = flags;
-        slot.formatIndex = 0;
         slot.payload.clear();
         advanceTail();
         return true;
     }
 
+    Entry& front() { return slots_[head_]; }
     const Entry& front() const { return slots_[head_]; }
 
     void pop() {
@@ -84,12 +79,10 @@ public:
         auto& slot = slots_[head_];
         if (slot.kind == Kind::Sample) {
             bytes_ -= slot.payload.size();
-            --sampleCount_;
             // Prevent a single oversized IDR from pinning multi-megabyte buffers forever.
-            if (slot.payload.capacity() > (512U << 10)) {
-                slot.payload.clear();
-                slot.payload.shrink_to_fit();
-            }
+            if (slot.payload.capacity() > (512U << 10)) std::vector<uint8_t>().swap(slot.payload);
+        } else if (slot.kind == Kind::Format) {
+            slot.format = FormatOwner{};
         }
         head_ = (head_ + 1) % kCapacity;
         --count_;
@@ -106,7 +99,7 @@ private:
     }
 
     std::array<Entry, kCapacity> slots_{};
-    std::size_t head_ = 0, tail_ = 0, count_ = 0, sampleCount_ = 0, bytes_ = 0;
+    std::size_t head_ = 0, tail_ = 0, count_ = 0, bytes_ = 0;
 };
 
 }  // namespace evcam::writer

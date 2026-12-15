@@ -43,6 +43,35 @@ void sensorCadenceIsIndependentOfCallbackBurstsAndWindowBoundaries() {
     assert(timing.sensor.take(3'737'000'000).maxGapUs == 34'000);
 }
 
+void bufferLifetimeSeparatesSensorGapsFromEncoderRetention() {
+    evcam::CaptureTiming timing;
+    auto& buffers = timing.buffers;
+    buffers.acquire();
+    timing.sensor.record(0, 1'000'000);
+    buffers.readComplete(1'000'000, 9'000'000);
+    // The camera stalls while its latest image is still used by the preview.
+    auto first = buffers.take();
+    assert(first.held == 1 && first.peak == 1 && first.returned == 0);
+    assert(first.reads == 1 && first.readMaxUs == 8'000);
+    timing.sensor.record(900'000'000, 901'000'000);
+    buffers.acquire();
+    buffers.release(1'000'000, 902'000'000, 901'000'000, 9'000'000);
+    auto gap = buffers.take();
+    assert(timing.sensor.take(902'000'000).maxGapUs == 900'000);
+    assert(gap.held == 1 && gap.peak == 2 && gap.returned == 1);
+    assert(gap.holdMaxUs == 901'000 && !gap.encoderTailMaxUs && !gap.reads);
+    // The next draw is still sampling the old input after Render replaces it.
+    buffers.acquire();
+    buffers.readComplete(901'000'000, 950'000'000);
+    buffers.release(901'000'000, 953'000'000, 934'000'000, 950'000'000);
+    buffers.release(934'000'000, 954'000'000, 0, 0);
+    auto slow = buffers.take();
+    assert(!slow.held && slow.peak == 2 && slow.returned == 2);
+    assert(slow.readMaxUs == 49'000 && slow.holdMaxUs == 52'000 && slow.encoderTailMaxUs == 16'000);
+    auto idle = buffers.take();
+    assert(!idle.peak && !idle.readMaxUs && !idle.holdMaxUs && !idle.encoderTailMaxUs);
+}
+
 void latestFrameDoesNotInheritTheOldestCallbackTime() {
     using namespace std::chrono_literals;
     evcam::ArrivalCoalescer peers;
@@ -196,7 +225,7 @@ void preservesCaptureTimeThroughJitterAndGaps() {
     constexpr int64_t arrival = 8'000'000'000;
     constexpr int64_t sensor = 42'000'000'000;
     constexpr std::array<int64_t, 5> deltas{0, 16'667'000, 25'000'000, 101'003'000, 700'000'000};
-    std::binary_semaphore presented(0);
+    std::binary_semaphore ready(0);
     std::thread encoder([&] {
         size_t index = 0;
         const auto submit = [&](const auto& frame) {
@@ -204,25 +233,31 @@ void preservesCaptureTimeThroughJitterAndGaps() {
             ++index;
             const auto sample = timeline.next(frame.ptsNs / 1000, frame.ptsNs == 0);
             assert(sample.presentationUs == frame.ptsNs / 1000);
-            presented.release();
             return true;
         };
-        assert(frames.consume([] { assert(false); }, submit, [](auto&) { return true; }));
+        assert(frames.consume([&] { ready.release(); }, submit));
         assert(index == deltas.size());
     });
+    const auto select = [&](int64_t ns) {
+        auto selection = frames.select(ns);
+        if (!selection.write) {
+            ready.acquire();
+            selection = frames.select(nullopt);
+        }
+        return selection;
+    };
     for (const int64_t delta : deltas) {
         const auto stamp = camera.latch(sensor + delta, arrival + delta + delta / 10);
         assert(stamp && *stamp == arrival + delta);
         assert(!camera.latch(sensor + delta, arrival + delta + 100'000'000));
-        const auto selection = frames.select(*stamp - arrival);
+        const auto selection = select(*stamp - arrival);
         assert(!selection.dropped && selection.write && selection.write->ptsNs == delta);
         frames.submit();
-        presented.acquire();
         assert(!frames.select(std::nullopt).write); // Never generate a new frame on a control event.
     }
     // A new sensor time base must not introduce a backwards timestamp in the MP4.
     assert(camera.latch(1, arrival + 800'000'000) == arrival + 800'000'000);
-    const auto late = frames.select(699'999'999);
+    const auto late = select(699'999'999);
     assert(late.write && late.write->ptsNs > 700'000'000);
     frames.close();
     encoder.join();
@@ -232,37 +267,27 @@ void preservesCaptureTimeThroughJitterAndGaps() {
 }
 
 void blockedEncoderNeverOwnsThePreviewLoop() {
-    FrameHandoff<int> frames;
+    FrameHandoff<std::shared_ptr<int>> frames;
     MosaicClock clock;
-    std::latch firstSubmitted(1), reading(1), release(1), available(1);
+    std::latch reading(1), fence(1), swapping(1), swapDone(1), available(1);
+    std::weak_ptr<int> first;
     std::thread encoder([&] {
-        const FrameHandoff<int>::Frame* second = nullptr;
-        const auto submit = [&](const auto& frame) {
-            if (frame.image == 1) firstSubmitted.count_down();
-            else if (frame.image == 2) second = &frame;
-            else assert(frame.image == 61 && frame.ptsNs == 1'000'000'000);
-            return true;
-        };
-        int completed = 0;
-        const auto finish = [&](const auto& frame) {
-            if (completed == 0) {
-                // Both draws were submitted before the first read fence. Neither
-                // texture may be overwritten while the third bank is withdrawn.
-                assert(second);
+        int submitted = 0;
+        const auto submit = [&](auto& frame) {
+            if (!submitted++) {
                 reading.count_down();
-                release.wait();
-                assert(frame.image == 1 && frame.ptsNs == 0);
-                assert(second->image == 2 && second->ptsNs == 16'666'666);
-            } else if (completed == 1) {
-                assert(&frame == second);
+                fence.wait();
+                assert(*frame.image == 1 && frame.ptsNs == 0);
+                frame.image.reset();
+                swapping.count_down();
+                swapDone.wait();
             } else {
-                assert(frame.image == 61);
+                assert(*frame.image == 61 && frame.ptsNs == 1'000'000'000);
             }
-            ++completed;
             return true;
         };
-        assert(frames.consume([&] { available.count_down(); }, submit, finish));
-        assert(completed == 3);
+        assert(frames.consume([&] { available.count_down(); }, submit));
+        assert(submitted == 2);
     });
     int previews = 0, dropped = 0;
     for (int i = 0; i <= 60; ++i) {
@@ -271,26 +296,30 @@ void blockedEncoderNeverOwnsThePreviewLoop() {
         ++previews;
         const auto selected = frames.select(captureNs);
         dropped += selected.dropped;
-        if (i < 3) {
-            assert(selected.write && selected.write->ptsNs == captureNs && !selected.retired);
-            selected.write->image = previews;
+        if (!i) {
+            selected.write->image = std::make_shared<int>(1);
+            first = selected.write->image;
             frames.submit();
-            if (i == 0) firstSubmitted.wait();
-            if (i == 1) reading.wait();
+            reading.wait();
         } else {
+            // Neither GPU work nor a blocked swap may queue a second image.
             assert(!selected.write);
-            if (i == 3) assert(selected.retired && selected.retired->image == 3);
-            else assert(!selected.retired);
+            if (i == 2) {
+                assert(!first.expired());
+                fence.count_down();
+                swapping.wait();
+                assert(first.expired());
+            }
         }
     }
-    assert(previews == 61 && dropped == 58);
-    release.count_down();
+    assert(previews == 61 && dropped == 59);
+    swapDone.count_down();
     available.wait();
-    const auto resumed = frames.select(std::nullopt);
+    const auto resumed = frames.select(nullopt);
     assert(!resumed.dropped && resumed.write && resumed.write->ptsNs == 1'000'000'000);
-    resumed.write->image = previews;
+    resumed.write->image = std::make_shared<int>(previews);
     frames.submit();
-    frames.close(); // Closing must still deliver the already submitted final image.
+    frames.close();
     encoder.join();
 }
 
@@ -321,33 +350,6 @@ void codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress() {
     assert(backlog.admit(2'300'000'000, presented, dequeued));
 }
 
-void failureDrainsSubmittedReadsWithoutTakingAnotherFrame() {
-    for (const bool swapFails : {true, false}) {
-        FrameHandoff<int> frames;
-        const auto queue = [&](int image) {
-            auto* frame = frames.select(image * 10'000).write;
-            assert(frame);
-            frame->image = image;
-            frames.submit();
-        };
-        queue(1);
-        const auto submit = [&](const auto& frame) {
-            assert(frame.image <= 2);
-            queue(frame.image + 1);
-            if (frame.image == 2) frames.close();
-            return frame.image == 1 || !swapFails;
-        };
-        int finished = 0;
-        const auto finish = [&](const auto& frame) {
-            ++finished;
-            assert(frame.image == finished);
-            return swapFails || frame.image != 1;
-        };
-        assert(!frames.consume([] { assert(false); }, submit, finish));
-        assert(finished == (swapFails ? 1 : 2));
-    }
-}
-
 void acquireFenceRequiresReadinessWithoutErrors() {
     int pipeFds[2];
     assert(pipe(pipeFds) == 0);
@@ -370,53 +372,31 @@ void failedPreSwapWaitKeepsImageUntilGpuDrain() {
         initial->image = std::make_shared<int>(1);
         first = initial->image;
         frames.submit();
-        const auto finish = [](auto& frame) {
-            // A second attempt no longer has a fence and would release the image.
-            if (*frame.image == 1) {
-                *frame.image = 0;
-                return false;
-            }
-            frame.image.reset();
-            return true;
-        };
-        const auto present = [&](auto& frame) {
-            if (&frame == initial) {
-                frames.select(1'000).write->image = std::make_shared<int>(2);
-                frames.submit();
-                frames.close();
-            }
-            return frames.finishPrevious(finish);
-        };
-        assert(!frames.consume([] { assert(false); }, present, finish));
-        assert(!first.expired());
+        assert(!frames.select(1'000).write);
+        assert(!frames.consume([] { assert(false); }, [](auto&) { return false; }));
+        assert(!frames.select(2'000).write && !first.expired());
+        frames.close();
     }
     assert(first.expired());
 }
 
 void closeWithoutAConsumerPickup() {
-    FrameHandoff<int> queued;
-    queued.select(123).write->image = 42;
-    queued.submit();
-    queued.close();
-    const auto unexpected = [] { assert(false); };
-    int lastImage = 0;
-    const auto submit = [](const auto& frame) { return frame.ptsNs == 123; };
-    const auto finish = [&](const auto& frame) {
-        lastImage = frame.image;
-        return true;
-    };
-    assert(queued.consume(unexpected, submit, finish));
-    assert(lastImage == 42);
-
-    FrameHandoff<int> withdrawn;
-    withdrawn.select(0).write->image = 100;
-    withdrawn.submit();
-    assert(withdrawn.select(1'000).retired->image == 100);
-    withdrawn.close();
-    // The producer has detached: no stale image, no callback into a dead preview loop.
-    lastImage = 0;
-    assert(withdrawn.consume(unexpected, submit, finish));
-    assert(lastImage == 0);
+    for (bool submitted : {false, true}) {
+        FrameHandoff<int> frames;
+        if (submitted) {
+            frames.select(123).write->image = 42;
+            frames.submit();
+            assert(!frames.select(1'000).write);
+        }
+        frames.close();
+        // Finish the borrowed frame once, never resume a detached producer.
+        int delivered = 0;
+        assert(frames.consume([] { assert(false); }, [&](const auto& frame) {
+            ++delivered;
+            return frame.ptsNs == 123 && frame.image == 42;
+        }));
+        assert(delivered == (submitted ? 1 : 0));
+    }
 }
 
 void frameClockConvergesOutFirstFrameDispatchJitterSmoothly() {
@@ -467,6 +447,7 @@ void arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow() {
 
 int main() {
     sensorCadenceIsIndependentOfCallbackBurstsAndWindowBoundaries();
+    bufferLifetimeSeparatesSensorGapsFromEncoderRetention();
     latestFrameDoesNotInheritTheOldestCallbackTime();
     onlyFreshFramesKeepTheirOwnSlotOnline();
     followsFastestCameraInsteadOfCountingEveryCallback();
@@ -478,7 +459,6 @@ int main() {
     preservesCaptureTimeThroughJitterAndGaps();
     blockedEncoderNeverOwnsThePreviewLoop();
     codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();
-    failureDrainsSubmittedReadsWithoutTakingAnotherFrame();
     acquireFenceRequiresReadinessWithoutErrors();
     failedPreSwapWaitKeepsImageUntilGpuDrain();
     closeWithoutAConsumerPickup();

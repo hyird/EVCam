@@ -1,6 +1,6 @@
 #include "render_loop.h"
 
-#include "log.h"
+#include "diagnostics/log.h"
 
 #include <android/looper.h>
 #include <sys/eventfd.h>

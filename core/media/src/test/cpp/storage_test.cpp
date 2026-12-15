@@ -1,8 +1,11 @@
-#include "playback/mp4.h"
 #include "playback/playback_files.h"
-#include "playback/storage.h"
+#include "playback/recovery_file.h"
+#include "playback/recovery_samples.h"
 #include "playback/staging.h"
 #include "recording/segment_space.h"
+#include "storage/file_publication.h"
+#include "storage/mp4.h"
+#include "storage/storage.h"
 
 #include <algorithm>
 #include <cassert>
@@ -11,7 +14,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <set>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using evcam::cleanupStorage;
@@ -289,6 +294,92 @@ void testStaging(const fs::path& scratch) {
     assert(fs::file_size(unrelated) == 5 && fs::is_symlink(recordings / "20260228_120002.mp4.recording"));
 }
 
+void testPreemptedRecovery(const fs::path& scratch) {
+    using evcam::recovery::Descriptor;
+    using evcam::recovery::Pause;
+    using evcam::recovery::RepairFile;
+    const auto dir = scratch / "EVCam_Video" / "recordings";
+    fs::create_directories(dir);
+    const std::vector<std::string> dirs{dir};
+    const auto target = (dir / "20260228_235910.mp4").string();
+    const auto stage = target + ".recording";
+    const auto index = stage + ".idx";
+    const auto finalized = dir / "20260228_235909.mp4";
+    put(finalized, completeMovie());
+    // One-byte NALs have the same four-byte prefix in MP4 and Annex B.
+    const uint8_t sample[] = {0, 0, 0, 1, 0x65};
+    const std::string bytes(reinterpret_cast<const char*>(sample), sizeof(sample));
+    put(stage, "x" + bytes + bytes);
+    put(target + ".lock", "");
+    {
+        Descriptor journal(open(index.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+        assert(evcam::writer::writeRecoverySample(journal.fd, 0, true, sample, sizeof(sample)));
+        assert(evcam::writer::writeRecoverySample(journal.fd, 1000, true, sample, sizeof(sample)));
+    }
+    {
+        Pause retiring;
+        {
+            Pause starting;
+            Descriptor video(open(finalized.c_str(), O_RDONLY));
+            assert(!evcam::mp4::inspect(video.fd, fs::file_size(finalized), Pause::active).payload);
+            // Writer validation and foreground scans remain available.
+            assert(evcam::mp4::inspect(video.fd, fs::file_size(finalized)).complete);
+            const auto files = scanPlayback(dirs, false);
+            assert(files.size() == 1 && files.front().path == finalized);
+        }
+        evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    }
+
+    struct Aborted {};
+    try {
+        evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
+            const auto path = file.root + '/' + file.name;
+            assert(!evcam::activateStaging(path));
+            Descriptor journal(open((path + ".recording.idx").c_str(), O_RDONLY));
+            evcam::mp4::Layout layout;
+            layout.payload = 1;
+            layout.end = file.original.st_size;
+            std::optional<Pause> writer;
+            RepairFile output(file);
+            assert(output.fd() >= 0);
+            const auto count = evcam::recovery::replaySamples(file.source, layout, journal.fd,
+                [&](const uint8_t* data, const evcam::writer::RecoverySample& record) {
+                    assert(!writer);
+                    assert(write(output.fd(), data, record.size) == static_cast<ssize_t>(record.size));
+                    writer.emplace();  // Start while this file is already being remuxed.
+                    return true;
+                });
+            assert(count == 0 && writer);
+            assert(output.publish().error == ECANCELED);
+            assert(file.publish(file.source).error == ECANCELED);
+            throw Aborted{};
+        });
+        assert(false);
+    } catch (const Aborted&) {
+        assert(!fs::exists(target) && fs::file_size(stage) == 1 + 2 * sizeof(sample));
+        assert(fs::file_size(index) == 2 * evcam::writer::kRecoverySampleRecordBytes);
+        for (const auto& item : fs::directory_iterator(dir))
+            assert(item.path().string().find(".repair-") == std::string::npos);
+    }
+
+    // An interrupted visitor must release the claim. Retry from the original
+    // journal rather than accepting the partial output as a completed segment.
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
+        Descriptor journal(openat(file.directory, (file.name + ".recording.idx").c_str(), O_RDONLY));
+        evcam::mp4::Layout layout;
+        layout.payload = 1;
+        layout.end = file.original.st_size;
+        RepairFile output(file);
+        const auto count = evcam::recovery::replaySamples(file.source, layout, journal.fd,
+            [&](const uint8_t* data, const evcam::writer::RecoverySample& record) {
+                return write(output.fd(), data, record.size) == static_cast<ssize_t>(record.size);
+            });
+        assert(count == 2 && output.publish());
+    });
+    assert(!fs::exists(stage) && fs::file_size(target) == 2 * sizeof(sample));
+    assert(fs::exists(target + ".lock"));
+}
+
 void testPublicationProbe(const fs::path& scratch) {
     const auto dir = scratch / "recordings";
     const auto alias = scratch / "alias";
@@ -413,6 +504,7 @@ int main() {
     testCleanup(root, recordings);
     testContainer(temp);
     testStaging(fs::path(temp) / "recovery");
+    testPreemptedRecovery(fs::path(temp) / "preempted");
     testPublicationProbe(fs::path(temp) / "probe");
     testInterruptedReservation(fs::path(temp) / "reservation");
     testLockedReservation(fs::path(temp) / "locked-reservation");

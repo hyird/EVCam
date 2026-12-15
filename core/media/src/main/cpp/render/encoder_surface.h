@@ -1,86 +1,27 @@
 #pragma once
 
-#include "camera/camera_input.h"
+#include "diagnostics/timing.h"
 #include "frame_handoff.h"
 #include "gpu_timing.h"
+#include "hardware_frame.h"
+#include "renderer.h"
 #include "scene.h"
 #include "watermark.h"
-#include "window_policy.h"
-
-#include <EGL/eglext.h>
-#include <media/NdkImage.h>
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <vector>
 
 namespace evcam {
 
+class EncoderEglContext;
 class SegmentWriter;
-
-// Cached per-AHardwareBuffer EGLImageKHR shared across reusable BufferQueue slots.
-// Outlives in-flight encoder frames even if the camera session detaches its cache.
-struct EglImageSlot {
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLImageKHR image = EGL_NO_IMAGE_KHR;
-
-    EglImageSlot(EGLDisplay d, EGLImageKHR img) noexcept : display(d), image(img) {}
-    EglImageSlot(const EglImageSlot&) = delete;
-    EglImageSlot& operator=(const EglImageSlot&) = delete;
-    ~EglImageSlot() {
-        const auto& ext = EglExt::get();
-        if (image != EGL_NO_IMAGE_KHR && display != EGL_NO_DISPLAY && ext.destroyImageKHR) {
-            ext.destroyImageKHR(display, image);
-        }
-    }
-};
-
-// Cross-context zero-copy AHardwareBuffer + EGLImageKHR wrapper.
-// `owner` is declared first so AImageReader outlives AImage_delete() and `eglSlot`.
-struct HardwareFrame {
-    std::shared_ptr<ImageReaderHandle> owner;
-    std::shared_ptr<EglImageSlot> eglSlot;
-    AImage* image = nullptr;
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLImageKHR eglImage = EGL_NO_IMAGE_KHR;
-    EGLSyncKHR acquireSync = EGL_NO_SYNC_KHR;
-    uint64_t id = 0;
-
-    HardwareFrame() = default;
-    HardwareFrame(const HardwareFrame&) = delete;
-    HardwareFrame& operator=(const HardwareFrame&) = delete;
-    ~HardwareFrame() {
-        const auto& ext = EglExt::get();
-        if (acquireSync != EGL_NO_SYNC_KHR && display != EGL_NO_DISPLAY && ext.destroySyncKHR) {
-            ext.destroySyncKHR(display, acquireSync);
-        }
-        if (image) AImage_delete(image);
-    }
-};
-
-// Four independent zero-copy hardware frames, never an intermediate RGBA FBO copy.
-struct CapturedInputs {
-    std::array<std::shared_ptr<HardwareFrame>, kCameraCount> frames{};
-    std::shared_ptr<const LensTable> lenses;
-    uint64_t lensRevision = 0;
-    uint8_t enableMask = 0;
-    // Guards release of `frames` back to Camera HAL until the encoder GPU finishes sampling.
-    GpuFence readFence{};
-
-    void clear(EGLDisplay display) {
-        readFence.destroy(display);
-        for (auto& frame : frames) frame.reset();
-        lenses.reset();
-        enableMask = 0;
-    }
-};
+class ThumbnailReadback;
 
 class EncoderSurface final {
 public:
@@ -102,12 +43,11 @@ private:
     using Frames = FrameHandoff<CapturedInputs>;
     void run(SegmentWriter& writer, WatermarkAtlas atlas, const std::function<void()>& resume);
     bool initialize(const WatermarkAtlas& atlas);
-    bool ensureThumbnailTarget();
-    void startThumbnailReadback(SegmentWriter& writer, const CameraImages& images);
-    void harvestThumbnail(SegmentWriter& writer, bool wait);
+    void consume(SegmentWriter& writer, EncoderEglContext& egl, const std::function<void()>& resume);
     bool inputsReady(const CapturedInputs& capture);
-    bool present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame);
-    bool finishFrame(Frames::Frame& frame);
+    bool present(EncoderEglContext& egl, ThumbnailReadback& thumbnail, Frames::Frame& frame);
+    bool finishRead(CapturedInputs& capture);
+    void reportTiming(const TimingWindow::Report& report);
 
     const EGLDisplay display_;
     const EGLConfig config_;
@@ -115,13 +55,9 @@ private:
     const int width_, height_;
     SceneProgram scene_;
     Watermark watermark_;
-    std::array<GLuint, kCameraCount> oesTextures_{};
     std::array<uint64_t, kCameraCount> boundFrameIds_{};
     CameraImages images_{};
     uint64_t appliedLensRevision_ = 0;
-    GLuint thumbFbo_ = 0, thumbTex_ = 0, thumbPbo_ = 0;
-    GLsync thumbSync_ = nullptr;
-    std::vector<uint8_t> thumbScratch_;
     bool eglWaitSyncSupported_ = false;
     Frames frames_;
     CodecBacklog backlog_;
@@ -129,12 +65,11 @@ private:
     std::atomic<int64_t> presented_{0}, skipped_{0};
     std::atomic<int64_t> gopRejected_{0}, backlogRejected_{0}, gopWaitUs_{0};
     int64_t blockedSinceNs_ = -1;
-    SwapTiming presentTiming_;
+    TimingWindow presentTiming_;
     GpuTiming gpuTiming_;
     int64_t swapMaxUs_ = 0, fenceMaxUs_ = 0, cpuSyncWaits_ = 0;
     int64_t lastReportedSkipped_ = 0, lastReportedGopRej_ = 0, lastReportedBacklogRej_ = 0;
-    SwapTiming::Clock::time_point nextSlowWarn_{};
-    SwapTiming::Clock::time_point nextFenceWarn_{};
+    WarningGate slowWaitWarnings_, ispWarnings_;
     std::atomic<bool> failed_{false};
     std::mutex initMutex_;
     std::condition_variable initialized_;

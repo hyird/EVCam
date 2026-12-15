@@ -2,8 +2,8 @@
 
 #include "camera/camera_input.h"
 #include "encoder_surface.h"
-#include "log.h"
-#include "trace.h"
+#include "diagnostics/log.h"
+#include "diagnostics/trace.h"
 
 #include <pthread.h>
 #include <sys/resource.h>
@@ -395,16 +395,13 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
         if ((previews & (1u << i)) && renderer.renderPreview(i, redraw)) ++counters_.previews[i];
     }
     const auto tickEnd = Clock::now();
-    const auto us = [](Clock::duration d) -> int64_t {
-        return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
-    };
-    const auto totalUs = us(tickEnd - tickStart);
-    const auto latchUs = us(afterLatch - tickStart);
-    const auto compositeUs = us(afterComposite - beforeComposite);
-    const auto previewUs = us(tickEnd - afterComposite);
+    const auto totalUs = elapsedUs(tickEnd - tickStart);
+    const auto latchUs = elapsedUs(afterLatch - tickStart);
+    const auto compositeUs = elapsedUs(afterComposite - beforeComposite);
+    const auto previewUs = elapsedUs(tickEnd - afterComposite);
     auto& stats = tickStats_;
     stats.latchMaxUs = std::max(stats.latchMaxUs, latchUs);
-    stats.offerMaxUs = std::max(stats.offerMaxUs, us(beforeComposite - afterLatch));
+    stats.offerMaxUs = std::max(stats.offerMaxUs, elapsedUs(beforeComposite - afterLatch));
     stats.compositeMaxUs = std::max(stats.compositeMaxUs, compositeUs);
     stats.previewMaxUs = std::max(stats.previewMaxUs, previewUs);
     if (const auto report = tickTiming_.record(tickEnd, tickEnd - tickStart)) {
@@ -416,12 +413,11 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
                 stats.compositeMaxUs, stats.previewMaxUs);
         stats = {};
     }
-    if (totalUs >= 33'000 && tickEnd >= nextSlowTickWarn_) {
+    if (totalUs >= 33'000 && slowTickWarning_.admit(tickEnd)) {
         logWarn("Render tick slow: total=%lld us latch=%lld us composite=%lld us preview=%lld us dirty=0x%x online=0x%x",
                 static_cast<long long>(totalUs), static_cast<long long>(latchUs),
                 static_cast<long long>(compositeUs), static_cast<long long>(previewUs),
                 inputs.dirty, online);
-        nextSlowTickWarn_ = tickEnd + 5s;
     }
     return outcome;
 }

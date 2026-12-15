@@ -2,7 +2,6 @@
 #include "log_channel.h"
 
 #include <android/log.h>
-#include <jni.h>
 
 #include <array>
 #include <cstdarg>
@@ -32,8 +31,7 @@ void emit(int priority, char level, const char* format, va_list args) {
 }
 }  // namespace
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_openLogReader(JNIEnv*, jobject) {
+int openLogReader() {
     return channel.openReader();
 }
 

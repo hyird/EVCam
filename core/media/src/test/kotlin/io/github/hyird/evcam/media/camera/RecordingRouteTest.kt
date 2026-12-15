@@ -37,6 +37,14 @@ class RecordingRouteTest {
         assertFalse(route.publicationVerified(usb))
     }
 
+    @Test fun delayedPublishFailureExcludesOnlyThePreviousDrive() {
+        val route = RecordingRoute(USB)
+        route.publicationFailed(usb, 100, previous = true)
+        assertEquals(USB, route.target(101))
+        assertEquals(usb.directory, route.excludedDirectory(101))
+        assertEquals(null, route.excludedDirectory(600_100))
+    }
+
     @Test fun repeatedProbeFailureRenewsCooldownWithoutBlockingNonUsbDestinations() {
         val route = RecordingRoute(USB)
         route.publicationFailed(usb, 0)

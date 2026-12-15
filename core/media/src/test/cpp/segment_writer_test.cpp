@@ -8,15 +8,32 @@
 #include "recording/recording_health.h"
 #include "recording/sample_queue.h"
 #include "recording/segment_budget.h"
-#include "recording/segment_file.h"
+#include "recording/segment_finalizer.h"
 #include "recording/segment_timeline.h"
+#include "storage/file_publication.h"
+#include "storage/mp4.h"
+#include "storage/recovery_index.h"
+#include "storage/segment_file.h"
 
 #include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <latch>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 // 此独立可执行文件只替换车机不支持的两个系统调用。占位、改名、扫描、
-// 锁和清理仍在真实目录上执行，包含单独编译的 playback/storage.cpp。
+// 锁和清理仍在真实目录上执行，发布模块与本测试一起链接。
 extern "C" int renameat2(int, const char*, int, const char*, unsigned int) noexcept {
     errno = ENOSYS;
     return -1;
@@ -200,6 +217,110 @@ struct RecordingDirectory {
 };
 
 constexpr int64_t kWallMs = 1742300000000;
+
+// The host has no NDK track. Feed sealed files through the same finalization
+// and callback handoff, including real exclusive installation and failures.
+struct SealedFile {
+    SegmentFile file;
+    std::vector<uint8_t> thumbnail;
+    std::latch* retired = nullptr;
+
+    SealedFile(const std::string& directory, uint8_t cover) : thumbnail{cover} {
+        assert(file.create(directory, kWallMs));
+        assert(write(file.indexFd(), &cover, 1) == 1);
+    }
+
+    ~SealedFile() {
+        if (retired) retired->count_down();
+    }
+
+    evcam::writer::FinalizationResult finalize() {
+        const auto result = file.publish();
+        if (!result) return {evcam::RecordingStage::Publish, result.operation};
+        return {};
+    }
+};
+
+using Finalizer = evcam::writer::SegmentFinalizer<SealedFile>;
+
+void slowNotificationAllowsWritesButPreservesPublicationOrder() {
+    RecordingDirectory storage;
+    auto first = std::make_unique<SealedFile>(storage.directory, 'A');
+    auto next = std::make_unique<SealedFile>(storage.directory, 'B');
+    const auto occupied = first->file.path();
+    const auto second = next->file.path();
+    createMarker(occupied, 'X');  // Closing must use the actual redirected path.
+    assert(write(first->file.fd(), "1", 1) == 1);
+    std::latch entered(1), resume(1);
+    std::vector<std::pair<std::string, uint8_t>> notices;
+    Finalizer finalizer([&](const std::string& path, const std::vector<uint8_t>& cover) {
+        assert(cover.size() == 1);
+        if (cover.front() == 'A') {
+            entered.count_down();
+            resume.wait();
+        }
+        notices.emplace_back(path, cover.front());
+    });
+    finalizer.rotate(std::move(first), false);
+    entered.wait();
+    assert(finalizer.failure().stage() == evcam::RecordingStage::None);
+    assert(write(next->file.fd(), "2", 1) == 1);
+    assert(access(second.c_str(), F_OK) == -1 && errno == ENOENT);
+    resume.count_down();
+    finalizer.finish(std::move(next));
+    finalizer.finish(nullptr);  // A drain error can call finish before shutdown.
+    assert(notices.size() == 2 && notices[0].second == 'A' && notices[1].second == 'B');
+    assert(notices[0].first != occupied && notices[1].first == second);
+    checkMarkerAndRemove(notices[0].first, '1');
+    checkMarkerAndRemove(second, '2');
+    checkMarkerAndRemove(occupied, 'X');
+}
+
+void reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(bool changedDirectory) {
+    using evcam::RecordingStage;
+    RecordingDirectory storage, replacement;
+    auto first = std::make_unique<SealedFile>(storage.directory, 'A');
+    auto next = std::make_unique<SealedFile>(changedDirectory ? replacement.directory : storage.directory, 'B');
+    const auto failed = first->file.path();
+    const auto second = next->file.path();
+    assert(write(first->file.fd(), "1", 1) == 1 && write(next->file.fd(), "2", 1) == 1);
+    std::latch retired(1);
+    first->retired = &retired;
+    std::vector<std::string> notices;
+    Finalizer finalizer([&](const std::string& path, const std::vector<uint8_t>& cover) {
+        assert(cover.size() == 1 && cover.front() == 'B');
+        notices.push_back(path);
+    });
+    linkError = EIO;
+    finalizer.rotate(std::move(first), changedDirectory);
+    retired.wait();
+    const auto expected = changedDirectory ? RecordingStage::PreviousDestination : RecordingStage::Publish;
+    assert(finalizer.failure().stage() == expected && !finalizer.failure().message().empty());
+    linkError = ENOSYS;
+    finalizer.finish(std::move(next));
+    assert(finalizer.failure().stage() == expected);
+    assert(notices.size() == 1 && notices.front() == second);
+    checkMarkerAndRemove(failed + ".recording", '1');
+    checkMarkerAndRemove(failed + ".recording.idx", 'A');
+    checkMarkerAndRemove(second, '2');
+}
+
+void exceptionDuringNotificationCannotReplayOrOutliveTheOwner() {
+    RecordingDirectory storage;
+    auto segment = std::make_unique<SealedFile>(storage.directory, 'A');
+    const auto target = segment->file.path();
+    assert(write(segment->file.fd(), "1", 1) == 1);
+    std::string notified;
+    {
+        Finalizer finalizer([&](const std::string& path, const std::vector<uint8_t>&) {
+            notified += path;
+            throw std::runtime_error("delivery failed");
+        });
+        finalizer.rotate(std::move(segment), false);
+    }
+    assert(notified == target);
+    checkMarkerAndRemove(target, '1');
+}
 
 void unsupportedLinksUseExclusiveRenameForRecordingAndRecovery() {
     RecordingDirectory storage;
@@ -517,10 +638,10 @@ void flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps() {
 }
 
 void preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers() {
-    using evcam::writer::SampleQueue;
+    using SampleQueue = evcam::writer::SampleQueue<std::vector<uint8_t>>;
     SampleQueue queue;
     assert(queue.empty() && queue.writable());
-    assert(queue.pushFormat(0));
+    assert(queue.pushFormat({0x67}));
     // One large IDR exceeding half a megabyte shrinks back when popped.
     std::vector<uint8_t> bigIdr(600 << 10, 0x5a);
     assert(queue.pushSample(bigIdr.data(), bigIdr.size(), 1000, 1));
@@ -531,16 +652,70 @@ void preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers() {
     assert(queue.pushEos(34333, 4));
     assert(queue.size() == 4 && queue.bufferedBytes() == bigIdr.size() + sizeof(tail));
 
-    assert(queue.front().kind == SampleQueue::Kind::Format && queue.front().formatIndex == 0);
+    assert(queue.front().kind == SampleQueue::Kind::Format && queue.front().format.at(0) == 0x67);
     queue.pop();
     assert(queue.front().kind == SampleQueue::Kind::Sample && queue.front().ptsUs == 1000);
-    assert(queue.front().payload.size() == bigIdr.size() && queue.front().payload[0] == 0x5a);
+    const auto& payload = queue.front().payload;
+    assert(payload.size() == bigIdr.size() && payload[0] == 0x5a);
     queue.pop();
+    assert(payload.capacity() <= (512U << 10));
     assert(queue.front().kind == SampleQueue::Kind::Sample && queue.front().ptsUs == 34333);
     queue.pop();
     assert(queue.front().kind == SampleQueue::Kind::Eos && queue.bufferedBytes() == 0);
     queue.pop();
     assert(queue.empty() && queue.writable());
+}
+
+void boundedFormatEventsTransferOwnershipExactlyOnce() {
+    struct Format {
+        int* released = nullptr;
+        explicit Format(int* counter = nullptr) : released(counter) {}
+        Format(Format&& other) noexcept : released(std::exchange(other.released, nullptr)) {}
+        Format& operator=(Format&& other) noexcept {
+            if (released) ++*released;
+            released = std::exchange(other.released, nullptr);
+            return *this;
+        }
+        ~Format() { if (released) ++*released; }
+    };
+    using Queue = evcam::writer::SampleQueue<Format>;
+    constexpr auto capacity = Queue::kCapacity;
+    int releases[capacity + 2]{};
+    {
+        Queue queue;
+        for (std::size_t i = 0; i < capacity; ++i) {
+            Format event(&releases[i]);
+            assert(queue.pushFormat(std::move(event)) && !event.released);
+        }
+        assert(!queue.writable() && queue.size() == capacity);
+        Format retry(&releases[capacity]);
+        assert(!queue.pushFormat(std::move(retry)) && retry.released == &releases[capacity]);
+        assert(!queue.pushEos(0, 4));
+        {
+            Format active = std::move(queue.front().format);
+            queue.pop();
+            assert(active.released == &releases[0] && releases[0] == 0);
+            assert(queue.pushFormat(std::move(retry)) && !retry.released);
+            for (std::size_t i = 1; i < capacity; ++i) {
+                assert(queue.front().format.released == &releases[i]);
+                queue.pop();
+                assert(releases[i] == 1);
+            }
+            assert(queue.front().format.released == &releases[capacity]);
+            queue.clear();
+            assert(queue.empty() && queue.writable() && releases[capacity] == 1);
+            assert(releases[0] == 0);
+        }
+        assert(releases[0] == 1);
+        for (std::size_t i = 0; i < capacity - 2; ++i) assert(queue.pushFormat(Format{}));
+        const uint8_t tail[] = {1, 2};
+        assert(queue.writable() && queue.pushSample(tail, sizeof(tail), 99, 5));
+        assert(!queue.writable() && !queue.pushSample(tail, sizeof(tail), 100, 1));
+        assert(queue.pushEos(99, 4));
+        queue.clear();
+        assert(queue.bufferedBytes() == 0 && queue.pushFormat(Format(&releases[capacity + 1])));
+    }
+    for (int released : releases) assert(released == 1);
 }
 
 }  // namespace
@@ -552,6 +727,10 @@ int main() {
     budgetsActualRateWithoutExtrapolatingOneKeyframe();
     firstFailureBelongsToOneRecording();
     preservesPriorAndConcurrentRecordings();
+    slowNotificationAllowsWritesButPreservesPublicationOrder();
+    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(false);
+    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(true);
+    exceptionDuringNotificationCannotReplayOrOutliveTheOwner();
     unsupportedLinksUseExclusiveRenameForRecordingAndRecovery();
     sourceChangedDuringFallbackRollsBackOnlyOurReservation();
     repairedRecordingKeepsProtectionOnUnsupportedStorage();
@@ -563,4 +742,5 @@ int main() {
     truncatedMovieLimitsExtractionToWholeSamples();
     flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps();
     preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers();
+    boundedFormatEventsTransferOwnershipExactlyOnce();
 }
