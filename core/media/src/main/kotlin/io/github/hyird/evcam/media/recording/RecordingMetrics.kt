@@ -26,4 +26,6 @@ internal data class RecordingMetrics(
     val remainingMs: Long = -1,
     val observedBytesPerSecond: Long = 0,
     val gopWaitUs: Long = 0,
+    // The latest capture and completed write use the same session timeline. -1 until the first write.
+    val writeLagMs: Long = -1,
 )

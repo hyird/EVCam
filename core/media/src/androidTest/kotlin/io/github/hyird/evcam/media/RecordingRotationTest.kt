@@ -66,6 +66,8 @@ class RecordingRotationTest {
             assertEquals(RecordingStage.PREPARE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
             assertTrue(first.listFiles()!!.isEmpty())
             check(start(0)) { GlesNative.getLastError() }
+            metrics.read(handle)
+            assertEquals(-1L, metrics.recording().writeLagMs)
             feedUntil { metrics.recording().writtenSamples > 0 }
             assertEquals(RecordingStage.NONE, metrics.fault)
             assertTrue(metrics.recording().dequeuedSamples >= metrics.recording().writtenSamples)
@@ -78,6 +80,8 @@ class RecordingRotationTest {
             assertTrue(GlesNative.usingDirectory(handle, first.path))
             assertFalse(GlesNative.usingDirectory(handle, second.path))
             feedUntil { metrics.recording().segmentIndex == 1 }
+            // The file starts at zero again, but write lag must stay on the session timeline.
+            feedUntil { metrics.recording().writeLagMs in 0L..499L }
             assertTrue(GlesNative.usingDirectory(handle, second.path))
             assertEquals(2_000_000, metrics.recording().bitrate)
             assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })

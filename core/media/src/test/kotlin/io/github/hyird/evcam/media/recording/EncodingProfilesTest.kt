@@ -101,29 +101,25 @@ class EncodingProfilesTest {
         assertTrue(encoders.ranked().isEmpty())
     }
 
-    @Test fun aBitrateCeilingBelowTheFloorDisqualifiesEvenHardware() {
+    @Test fun hardwareBelowTheFixedFloorIsExcludedForBothFormats() {
         val encoders = EncodingProfiles(1920, 1440, 1)
-        encoders.add("avc", false, true, 1..5_999_999) { _, _ -> 1..60 }
-        encoders.add("hevc", true, true, 1..4_199_999) { _, _ -> 1..60 }
-        encoders.add("usable", true, false, 1..4_200_000) { _, _ -> 1..30 }
+        encoders.add("avc", false, true, 1..15_999_999) { _, _ -> 1..60 }
+        encoders.add("hevc", true, true, 1..15_999_999) { _, _ -> 1..60 }
+        encoders.add("usable", true, false, 1..16_000_000) { _, _ -> 1..30 }
         val profile = encoders.ranked().single()
         assertEquals("usable", profile.codecName)
-        assertEquals(4_200_000, profile.bitrate)
-        assertEquals(4_200_000, profile.adjustedBitrate(profile.bitrate, 60.0))
+        assertEquals(16_000_000, profile.bitrate)
     }
 
-    @Test fun adaptsToSuccessfulWritesNotJitterOrStallsAndRecoversWithoutReopening() {
-        val encoders = EncodingProfiles(1280, 720, 60)
-        encoders.add("device", false, true, 2_500_000..5_000_000) { _, _ -> 12..30 }
-        val profile = encoders.ranked().single()
-        assertEquals(30, profile.rateHint)
-        assertEquals(4_000_000, profile.bitrate)
-        assertEquals(profile.bitrate, profile.adjustedBitrate(profile.bitrate, 28.0))
-        assertEquals(profile.bitrate, profile.adjustedBitrate(profile.bitrate, 0.0))
-        val slow = profile.adjustedBitrate(profile.bitrate, 5.0)
-        assertEquals(2_500_000, slow)
-        val fast = profile.adjustedBitrate(slow, 45.0)
-        assertEquals(5_000_000, fast)
-        assertEquals(profile.bitrate, profile.adjustedBitrate(fast, 30.0))
+    @Test fun bothFormatsAndSingleFallbackShareOneBudgetRegardlessOfRateHint() {
+        val encoders = EncodingProfiles(1920, 1536, 60)
+        encoders.add("hevc", true, true, 1..50_000_000, 2) { _, _ -> 12..30 }
+        encoders.add("avc", false, true, 1..50_000_000, 2) { _, _ -> 12..60 }
+        val profiles = encoders.ranked()
+        assertEquals(listOf(60, 60, 30, 30), profiles.map { it.rateHint })
+        for (profile in profiles) {
+            assertEquals(16_000_000..50_000_000, profile.bitrates)
+            assertEquals(50_000_000, profile.bitrate)
+        }
     }
 }

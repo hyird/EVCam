@@ -131,6 +131,10 @@ Metrics Compositor::snapshot() {
         result.backlogRejected = encoder_->backlogRejected();
         result.gopWaitUs = encoder_->gopWaitUs();
         result.writer = writer_->progress();
+        if (result.writer.lastWrittenPtsUs >= 0) {
+            // Compare the same capture clock. A silent camera must not accumulate lag.
+            result.writeLagMs = std::max<int64_t>(0, result.captureUs - result.writer.lastWrittenPtsUs) / 1000;
+        }
     }
     if (fault_) result.fault = fault_->stage();
     return result;
@@ -192,6 +196,7 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
         encoder_ = std::move(encoder);
         startNs_ = start;
         counters_.requested = counters_.dropped = 0;
+        counters_.captureUs = 0;
         counters_.recording = true;
         return true;
     });
@@ -368,6 +373,7 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
         std::optional<int64_t> input;
         if (captureNs && *captureNs >= startNs_) {
             input = *captureNs - startNs_;
+            counters_.captureUs = *input / 1000;
             ++counters_.requested;
         }
         if (!encoder_->offer(renderer, input, *writer_, counters_.dropped)) {

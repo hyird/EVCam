@@ -104,7 +104,7 @@ struct SegmentWriter::Impl {
     Impl(const RecordingConfig& config, Finalized finalized, const std::shared_ptr<RecordingFault>& fault)
         : options{config.directory, config.segmentDurationMs, config.reservedBytes},
           finalized(std::move(finalized)), fault(fault), hevc(config.hevc), width(config.width), height(config.height),
-          laneCount(config.dual ? 2 : 1), bitrate(config.bitrate),
+          laneCount(config.dual ? 2 : 1), initialBitrate(config.bitrate), bitrate(config.bitrate),
           timeline(config.startWallMs, config.segmentDurationMs, config.rateHint) {}
 
     ~Impl() { stop(kDefaultDrainMs); }
@@ -115,7 +115,7 @@ struct SegmentWriter::Impl {
     const Finalized finalized;
     const std::shared_ptr<RecordingFault> fault;
     const bool hevc;
-    const int width, height, laneCount;
+    const int width, height, laneCount, initialBitrate;
     struct Lane {
         Codec codec;
         Window surface;
@@ -128,7 +128,7 @@ struct SegmentWriter::Impl {
     std::thread worker;
     writer::SegmentFile file;
     std::atomic<int64_t> drainMs{-1};
-    std::atomic<int64_t> dequeued{0}, written{0}, bytes{0};
+    std::atomic<int64_t> dequeued{0}, written{0}, bytes{0}, lastWrittenPtsUs{-1};
     std::atomic<int> segment{0}, bitrate, requestedBitrate{0};
     std::atomic<bool> failed{false}, interrupted{false}, wantThumbnail{true};
     std::atomic<Stage> stage{Stage::Codec};
@@ -392,7 +392,9 @@ struct SegmentWriter::Impl {
             setError("Invalid next segment settings");
             return false;
         }
-        if (!preflight(options, bitrate.load(), writer::observedRate(segmentBytes, elapsedUs - firstUs)))
+        // Load may clear mid-segment. Reserve for a return to the starting target.
+        if (!preflight(options, std::max(initialBitrate, bitrate.load()),
+                       writer::observedRate(segmentBytes, elapsedUs - firstUs)))
             return storageError();
         return true;
     }
@@ -563,6 +565,7 @@ struct SegmentWriter::Impl {
         }
         enter(Stage::Write);
 
+        // Keep the session PTS for segment stats and load feedback across segment boundaries.
         const int64_t rawPtsUs = info.presentationTimeUs;
         info.offset = 0;
         info.presentationTimeUs = sample.presentationUs;
@@ -610,6 +613,7 @@ struct SegmentWriter::Impl {
             }
             checkpointUs = sample.presentationUs;
         }
+        lastWrittenPtsUs = rawPtsUs;
         ioUs.fetch_add(elapsedUsSince(started), std::memory_order_relaxed);
         if (laneCount == 1 && sample.syncOverdue) {
             // Close and publish the intact current segment before upgrading to
@@ -628,7 +632,7 @@ struct SegmentWriter::Impl {
         return true;
     }
 
-    // Rate control follows measured throughput, independently of the file rotation clock.
+    // Both lanes share one live target, independent of the file rotation clock.
     bool applyBitrate() {
         const int target = requestedBitrate.exchange(0);
         if (target <= 0 || target == bitrate.load()) return true;
@@ -825,7 +829,8 @@ WriterProgress SegmentWriter::progress() const {
     const auto& s = *impl_;
     const auto written = s.written.load();
     return {s.stage.load(), s.dequeued.load(), written, s.bytes.load(), s.segment.load(), s.bitrate.load(),
-            s.ioUs.load(), s.syncUs.load(), s.rotationUs.load(), s.remainingMs.load(), s.observedBytesPerSecond.load()};
+            s.ioUs.load(), s.syncUs.load(), s.rotationUs.load(), s.remainingMs.load(),
+            s.observedBytesPerSecond.load(), s.lastWrittenPtsUs.load()};
 }
 void SegmentWriter::interrupt() { impl_->interrupted = true; }
 

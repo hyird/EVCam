@@ -6,7 +6,6 @@ import android.media.MediaFormat
 import io.github.hyird.evcam.domain.camera.RecordingBitrate
 import io.github.hyird.evcam.domain.settings.RecordingCodec
 import io.github.hyird.evcam.platform.log.AppLog
-import kotlin.math.abs
 import kotlin.math.ceil
 
 internal data class EncodingProfile(
@@ -17,17 +16,9 @@ internal data class EncodingProfile(
     val width: Int,
     val height: Int,
     val rateHint: Int,
-    private val budget: RecordingBitrate,
-    private val bitrates: IntRange,
+    val bitrates: IntRange,
 ) {
-    val bitrate = budget.target(rateHint.toDouble()).coerceIn(bitrates)
-
-    // A stalled mux is not a low frame rate. Ignore small changes from sampling jitter.
-    fun adjustedBitrate(current: Int, writtenFps: Double): Int {
-        if (writtenFps <= 0) return current
-        val next = budget.target(writtenFps).coerceIn(bitrates)
-        return if (abs(next - current) >= current * 0.1) next else current
-    }
+    val bitrate get() = bitrates.last
 }
 
 /** A codec may accept a lower rate hint, never a smaller surface or a sub-floor target. */
@@ -37,6 +28,7 @@ internal class EncodingProfiles(
     fps: Int,
     private val selection: RecordingCodec = RecordingCodec.AUTO,
 ) {
+    private val budget = RecordingBitrate(width, height)
     private val inputFps = if (fps > 0) fps else 30
     private val profiles = ArrayDeque<EncodingProfile>()
 
@@ -85,11 +77,10 @@ internal class EncodingProfiles(
         if (!selection.accepts(hevc)) return
         val rates = ratesFor(width, height) ?: return
         if (rates.isEmpty()) return
-        val budget = RecordingBitrate(width, height, hevc)
-        val allowed = maxOf(bitrates.first, budget.minimum)..bitrates.last
+        val allowed = budget.supportedRange(bitrates)
         if (allowed.isEmpty()) return
         profiles.add(EncodingProfile(name, hevc, hardware, hardware && instances >= 2,
-            width, height, inputFps.coerceIn(rates), budget, allowed))
+            width, height, inputFps.coerceIn(rates), allowed))
     }
 
     fun ranked(): ArrayDeque<EncodingProfile> {

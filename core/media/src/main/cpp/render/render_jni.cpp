@@ -414,12 +414,13 @@ extern "C" JNIEXPORT void JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_readMetrics(JNIEnv* env, jobject, jlong handle, jlongArray destination) {
     const auto stats = owner(handle).snapshot();
     const auto& writer = stats.writer;
-    constexpr int header = 23;
+    constexpr int header = 24;
     std::array<jlong, header + 2 * kCameraCount> fields{
         stats.composite, stats.fpsMilli, stats.requested, stats.rendered, writer.written, stats.dropped, writer.segment,
         writer.bytes, writer.bitrate, stats.recording, static_cast<jlong>(stats.fault), stats.online,
         writer.dequeued, static_cast<jlong>(writer.stage), stats.gopRejected, stats.lateRejected, stats.backlogRejected,
-        writer.ioUs, writer.syncUs, writer.rotationUs, writer.remainingMs, writer.observedBytesPerSecond, stats.gopWaitUs};
+        writer.ioUs, writer.syncUs, writer.rotationUs, writer.remainingMs, writer.observedBytesPerSecond, stats.gopWaitUs,
+        stats.writeLagMs};
     for (int i = 0; i < kCameraCount; ++i) {
         fields[header + 2 * i] = stats.latched[i];
         fields[header + 2 * i + 1] = stats.previews[i];

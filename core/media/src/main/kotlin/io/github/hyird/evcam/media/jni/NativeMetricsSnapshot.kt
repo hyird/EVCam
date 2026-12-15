@@ -17,6 +17,7 @@ internal class NativeMetricsSnapshot {
         gopRejected = values[14], lateRejected = values[15], backlogRejected = values[16],
         ioUs = values[17], syncUs = values[18], rotationUs = values[19],
         remainingMs = values[20], observedBytesPerSecond = values[21], gopWaitUs = values[22],
+        writeLagMs = values[23],
     )
     val active: Boolean get() = values[9] != 0L
     val fault: RecordingStage get() = RecordingStage.entries[values[10].toInt()]
@@ -25,5 +26,5 @@ internal class NativeMetricsSnapshot {
     fun latched(index: Int): Long = values[HEADER + 2 * index]
     fun previewFrames(index: Int): Long = values[HEADER + 2 * index + 1]
 
-    private companion object { const val HEADER = 23 }
+    private companion object { const val HEADER = 24 }
 }

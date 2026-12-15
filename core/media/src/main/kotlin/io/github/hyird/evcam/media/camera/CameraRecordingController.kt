@@ -155,7 +155,7 @@ internal class CameraRecordingController(
                 )
             }
             val profile = encoders.firstOrNull() ?: return@async null
-            StoragePreparation.prepare(context, location, checked, plan?.bitrate ?: profile.bitrate,
+            StoragePreparation.prepare(context, location, checked, maxOf(profile.bitrate, plan?.bitrate ?: 0),
                 config.segmentDurationMs, reserved, plan, segments.latest)
         }.also { job -> job.invokeOnCompletion { if (it == null) wake() } }
     }
@@ -317,14 +317,13 @@ internal class CameraRecordingController(
         var current: RecordingTarget,
         private var durationMs: Long,
     ) {
-        val progress = RecordingProgress(SystemClock.elapsedRealtime())
+        val progress = RecordingProgress(SystemClock.elapsedRealtime(), profile.bitrates)
         var segment = 0
         var bitrate = profile.bitrate
         var preparedSegment = -1
         var destination = current
         private var queued = current
         private var requestedBitrate = profile.bitrate
-        private var nextRequest = 0L
         private var lastReportAt = progress.startedAt
         private var lastStats = RecordingMetrics(0, 0, 0, 0, 0, 0, profile.bitrate)
         private var nextReport = progress.startedAt + REPORT_INTERVAL_MS
@@ -346,11 +345,11 @@ internal class CameraRecordingController(
         fun update(config: RecordingConfig, stats: RecordingMetrics, slots: List<CameraSlot>, now: Long) {
             segment = stats.segmentIndex + 1
             bitrate = stats.bitrate
-            val next = profile.adjustedBitrate(bitrate, progress.fps)
-            if (next != bitrate && (next != requestedBitrate || now >= nextRequest)) {
+            val next = progress.targetBitrate
+            if (next != requestedBitrate) {
+                AppLog.i(TAG, "Bitrate $requestedBitrate -> $next lag=${progress.averageLagMs}ms drops=${progress.droppedPercent}%")
                 native.requestBitrate(next)
                 requestedBitrate = next
-                nextRequest = now + RETRY_MS
             }
             if (now >= nextReport) {
                 reportWindow(stats, slots, now)

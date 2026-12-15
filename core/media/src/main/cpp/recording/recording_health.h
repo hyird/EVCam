@@ -38,6 +38,7 @@ struct WriterProgress {
     int64_t dequeued = 0, written = 0, bytes = 0, segment = 0, bitrate = 0;
     int64_t ioUs = 0, syncUs = 0, rotationUs = 0;
     int64_t remainingMs = -1, observedBytesPerSecond = 0;
+    int64_t lastWrittenPtsUs = -1;
 };
 
 }  // namespace evcam

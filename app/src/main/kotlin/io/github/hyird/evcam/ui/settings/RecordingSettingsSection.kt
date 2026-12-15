@@ -39,11 +39,10 @@ class RecordingSettingsSection(
     }
 
     private fun summaryFor(size: Size): String {
-        fun minimum(hevc: Boolean): String {
-            val bps = RecordingBitrate(size.width, size.height, hevc).minimum
-            return String.format(Locale.US, "%.2f", bps / 1_000_000.0).trimEnd('0').trimEnd('.')
-        }
-        return "帧率和码率自动调整。目标码率下限：H.264 ${minimum(false)} Mbps，H.265 ${minimum(true)} Mbps。"
+        val budget = RecordingBitrate(size.width, size.height)
+        fun mbps(bps: Int) = String.format(Locale.US, "%.2f", bps / 1_000_000.0).trimEnd('0').trimEnd('.')
+        return "单路预算 ${mbps(budget.singleCamera)} Mbps，四路合成上限 ${mbps(budget.maximum)} Mbps。" +
+            "目标码率随负载自动调整，最低 ${mbps(RecordingBitrate.MINIMUM)} Mbps，最高受编码器限制。"
     }
 
     private fun bindControls(row: LinearLayout, summary: TextView, sizes: List<Size>, config: RecordingConfig) {

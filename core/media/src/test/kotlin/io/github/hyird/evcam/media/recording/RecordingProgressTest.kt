@@ -8,8 +8,8 @@ import org.junit.Test
 
 class RecordingProgressTest {
     @Test fun submittedFramesAreNotWritesAndStalledProgressIsNotRecording() {
-        val progress = RecordingProgress(500)
-        val submitted = RecordingMetrics(30, 30, 0, 0, 0, 0, 900_000)
+        val progress = RecordingProgress(500, 16_000_000..50_000_000)
+        val submitted = RecordingMetrics(30, 30, 0, 0, 0, 0, 50_000_000)
         assertEquals(RecordingStage.NONE, progress.update(800, submitted))
         assertEquals(RecordingPhase.STARTING, progress.phase)
         progress.update(900, submitted.copy(writtenSamples = 1, dequeuedSamples = 1))
@@ -30,27 +30,29 @@ class RecordingProgressTest {
     }
 
     @Test fun storageAndKeyframeWaitsDoNotMasqueradeAsCodecQueueStalls() {
-        val submitted = RecordingMetrics(120, 30, 0, 90, 0, 0, 2_000_000)
+        val range = 16_000_000..50_000_000
+        val submitted = RecordingMetrics(120, 30, 0, 90, 0, 0, 50_000_000)
         for (stage in listOf(RecordingStage.PREPARE, RecordingStage.WRITE, RecordingStage.INDEX,
             RecordingStage.SYNC, RecordingStage.PUBLISH, RecordingStage.KEYFRAME)) {
-            val progress = RecordingProgress(0)
+            val progress = RecordingProgress(0, range)
             val blocked = submitted.copy(muxStage = stage, dequeuedSamples = 28)
             assertEquals(RecordingStage.NONE, progress.update(2_000, blocked))
             assertEquals(RecordingPhase.RECOVERING, progress.phase)
             assertEquals(RecordingStage.NONE, progress.update(4_999, blocked.copy(requestedFrames = 121)))
             assertEquals(stage, progress.update(5_000, blocked.copy(requestedFrames = 122)))
         }
-        assertEquals(RecordingStage.CODEC, RecordingProgress(0).update(5_000, submitted))
-        assertEquals(RecordingStage.PRESENT, RecordingProgress(0).update(5_000, submitted.copy(renderedFrames = 0)))
+        assertEquals(RecordingStage.CODEC, RecordingProgress(0, range).update(5_000, submitted))
+        assertEquals(RecordingStage.PRESENT, RecordingProgress(0, range).update(5_000, submitted.copy(renderedFrames = 0)))
     }
 
     @Test fun onlySustainedEncoderRejectionTriggersFallbackNotDiskOrGpuPressure() {
-        fun sample(s: Long) = RecordingMetrics(30 * s, 18 * s, 18 * s, 12 * s, 0, 110_000 * s, 2_000_000,
+        val range = 16_000_000..50_000_000
+        fun sample(s: Long) = RecordingMetrics(30 * s, 18 * s, 18 * s, 12 * s, 0, 110_000 * s, 50_000_000,
             gopRejected = 6 * s, lateRejected = s, backlogRejected = 5 * s, ioUs = 5_000 * s)
-        val dual = RecordingProgress(0)
-        val slowDisk = RecordingProgress(0)
-        val upstream = RecordingProgress(0)
-        val rotating = RecordingProgress(0)
+        val dual = RecordingProgress(0, range)
+        val slowDisk = RecordingProgress(0, range)
+        val upstream = RecordingProgress(0, range)
+        val rotating = RecordingProgress(0, range)
         for (s in 1L..6L) {
             val stats = sample(s)
             dual.update(1_000 * s, stats)
@@ -68,30 +70,82 @@ class RecordingProgressTest {
         assertFalse(dual.overloaded)
 
         // Moderate 13% sustained codec-side rejection (4 drops/30 fps) also triggers dual fallback.
-        val moderate = RecordingProgress(0)
+        val moderate = RecordingProgress(0, range)
         for (s in 1L..6L) {
             moderate.update(1_000 * s, RecordingMetrics(30 * s, 26 * s, 26 * s, 4 * s, 0, 150_000 * s,
-                2_000_000, gopRejected = 2 * s, backlogRejected = 2 * s, ioUs = 4_000 * s))
+                50_000_000, gopRejected = 2 * s, backlogRejected = 2 * s, ioUs = 4_000 * s))
             if (s < 6) assertFalse(moderate.overloaded)
         }
         assertTrue(moderate.overloaded)
     }
 
-    @Test fun sustainedOverloadAdjustsBitrateWithoutRestartingOrChangingSize() {
-        val encoders = EncodingProfiles(1920, 1440, 60)
-        encoders.add("device", false, true, 1..50_000_000) { _, _ -> 1..60 }
-        val profile = encoders.ranked().single()
-        val progress = RecordingProgress(0)
-        var target = profile.bitrate
-        for (s in 1L..10L) {
-            val stats = RecordingMetrics(60 * s, 10 * s, 10 * s, 50 * s, 0, 100_000 * s, target)
-            assertEquals(RecordingStage.NONE, progress.update(1000 * s, stats))
-            assertEquals(RecordingPhase.RECORDING, progress.phase)
-            target = profile.adjustedBitrate(target, progress.fps)
-            assertEquals(6_000_000, target)
+    private class Writer(range: IntRange = 16_000_000..50_000_000) {
+        val progress = RecordingProgress(0, range)
+        private var now = 0L
+        private var frames = 0L
+        private var dropped = 0L
+
+        fun tick(lag: Long, count: Int = 30, lost: Int = 0, ms: Long = 1000, applied: Int = progress.targetBitrate): Int {
+            now += ms
+            frames += count
+            dropped += lost
+            val written = frames - dropped
+            val stats = RecordingMetrics(frames, written, written, dropped, 0, written * 100_000, applied, writeLagMs = lag)
+            assertEquals(RecordingStage.NONE, progress.update(now, stats))
+            return progress.targetBitrate
         }
-        val recovered = RecordingMetrics(660, 160, 160, 500, 1, 3_000_000, target)
-        assertEquals(RecordingStage.NONE, progress.update(11_000, recovered))
-        assertEquals(24_000_000, profile.adjustedBitrate(target, progress.fps))
+    }
+
+    @Test fun sustainedWriteLagLowersTargetEvenAtFullFpsAndRecoversGradually() {
+        val writer = Writer()
+        assertEquals(50_000_000, writer.tick(200))
+        assertEquals(40_000_000, writer.tick(200))
+        assertEquals(30.0, writer.progress.fps, 0.001)
+        repeat(20) { writer.tick(200) }
+        assertEquals(16_000_000, writer.progress.targetBitrate)
+        repeat(4) { assertEquals(16_000_000, writer.tick(30)) }
+        assertEquals(21_000_000, writer.tick(30))
+        repeat(40) { writer.tick(30) }
+        assertEquals(50_000_000, writer.progress.targetBitrate)
+    }
+
+    @Test fun dropsAlsoReduceTargetButUnconfirmedChangesAreNotCompounded() {
+        val writer = Writer()
+        repeat(2) { writer.tick(10, lost = 3) }
+        assertEquals(40_000_000, writer.progress.targetBitrate)
+        repeat(6) { assertEquals(40_000_000, writer.tick(250, applied = 50_000_000)) }
+        repeat(2) { writer.tick(10, lost = 3) }
+        assertEquals(32_000_000, writer.progress.targetBitrate)
+    }
+
+    @Test fun lowInputRateIsNotOverloadAndIdleTimeDoesNotCountAsRecovery() {
+        val writer = Writer()
+        repeat(6) { assertEquals(50_000_000, writer.tick(0, count = 5)) }
+        writer.tick(200)
+        writer.tick(250, count = 0)
+        assertEquals(50_000_000, writer.tick(200))
+        assertEquals(40_000_000, writer.tick(200))
+        repeat(4) { writer.tick(30) }
+        writer.tick(0, count = 0)
+        assertEquals(40_000_000, writer.tick(30))
+    }
+
+    @Test fun usesWholeWindowsAndIgnoresIsolatedSpikesAndModeratePressure() {
+        val writer = Writer()
+        repeat(4) {
+            repeat(3) { writer.tick(30, count = 7, ms = 250) }
+            assertEquals(50_000_000, writer.tick(300, count = 9, ms = 250))
+        }
+        repeat(7) { assertEquals(50_000_000, writer.tick(250, count = 7, ms = 250)) }
+        assertEquals(40_000_000, writer.tick(250, count = 7, ms = 250))
+        repeat(10) { assertEquals(40_000_000, writer.tick(100)) }
+    }
+
+    @Test fun honorsHigherHardwareMinimumAndFixedRateRange() {
+        for (min in listOf(25_000_000, 50_000_000)) {
+            val writer = Writer(min..50_000_000)
+            repeat(20) { writer.tick(300) }
+            assertEquals(min, writer.progress.targetBitrate)
+        }
     }
 }
