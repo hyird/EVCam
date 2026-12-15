@@ -13,6 +13,30 @@ enum class RecordingStage : int64_t {
     Prepare = 5, Write = 6, Index = 7, Sync = 8, Publish = 9, Drain = 10,
 };
 
+// 只有排空线程改变操作和等待状态。空轮询仍在等 IDR，但真实故障按出错操作归类。
+class MuxActivity {
+public:
+    void enter(RecordingStage operation) {
+        operation_ = operation;
+        const bool waiting = waitingForIdr_ && operation == RecordingStage::Codec;
+        reported_.store(waiting ? RecordingStage::Keyframe : operation, std::memory_order_relaxed);
+    }
+
+    void waitForIdr(bool waiting) {
+        if (waitingForIdr_ == waiting) return;
+        waitingForIdr_ = waiting;
+        enter(operation_);
+    }
+
+    RecordingStage operation() const { return operation_; }
+    RecordingStage reported() const { return reported_.load(std::memory_order_relaxed); }
+
+private:
+    RecordingStage operation_ = RecordingStage::Codec;
+    bool waitingForIdr_ = false;
+    std::atomic<RecordingStage> reported_{RecordingStage::Codec};
+};
+
 // One generation, shared by Render, Encode and Mux. Publish the message once,
 // before the stage: cleanup errors must not overwrite the initiating fault.
 class RecordingFault {

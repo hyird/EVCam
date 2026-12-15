@@ -1,5 +1,6 @@
 #pragma once
 
+#include "acquire_fence.h"
 #include "log.h"
 #include "renderer_geometry.h"
 
@@ -8,6 +9,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -81,6 +83,31 @@ struct EglExt {
         return getNativeClientBufferANDROID && createImageKHR && destroyImageKHR && imageTargetTexture2DOES;
     }
 };
+
+enum class AcquireWait { Queued, Ready, Failed };
+
+inline AcquireWait waitForIsp(EGLDisplay display, EGLSyncKHR sync, bool gpuWait, int slot,
+                              std::chrono::steady_clock::time_point& nextWarning) {
+    const auto& ext = EglExt::get();
+    if (gpuWait && ext.waitSyncKHR && ext.waitSyncKHR(display, sync, 0) == EGL_TRUE)
+        return AcquireWait::Queued;
+
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    const EGLint status = ext.clientWaitSyncKHR
+        ? ext.clientWaitSyncKHR(display, sync, 0, kAcquireTimeoutMs * 1'000'000ULL)
+        : EGL_FALSE;
+    const auto error = status == EGL_FALSE && ext.clientWaitSyncKHR ? eglGetError() : EGL_SUCCESS;
+    const auto end = steady_clock::now();
+    const bool ready = status == EGL_CONDITION_SATISFIED_KHR;
+    if ((!ready || end - start >= milliseconds(kAcquireTimeoutMs)) && end >= nextWarning) {
+        logWarn("ISP fence CPU wait: slot=%d status=0x%x error=0x%x clientWait=%d us=%lld drop=%d",
+                slot, status, error, ext.clientWaitSyncKHR != nullptr,
+                static_cast<long long>(duration_cast<microseconds>(end - start).count()), !ready);
+        nextWarning = end + seconds(5);
+    }
+    return ready ? AcquireWait::Ready : AcquireWait::Failed;
+}
 
 constexpr GLuint kPosition = 0, kUv = 1;
 

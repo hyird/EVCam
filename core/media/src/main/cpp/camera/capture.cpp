@@ -48,10 +48,11 @@ ImageReaderHandle::~ImageReaderHandle() {
 bool ImageReaderHandle::startListening() {
     if (!reader) return false;
     listener.context = this;
-    listener.onImageAvailable = [](void* context, AImageReader*) {
+    listener.onImageAvailable = [](void* context, AImageReader* source) {
         auto* self = static_cast<ImageReaderHandle*>(context);
+        if (self->reader != source) return;
         if (auto* owner = self->compositor.load(std::memory_order_acquire)) {
-            owner->signal(self->slot);
+            owner->signal(*self);
         }
     };
     return AImageReader_setImageListener(reader, &listener) == AMEDIA_OK;
@@ -74,7 +75,6 @@ ANativeWindow* ImageReaderHandle::window() const {
 // ANativeWindow_release on it unless ANativeWindow_acquire was explicitly called.
 struct CameraInputHandle {
     std::shared_ptr<ImageReaderHandle> reader;
-    std::string cameraId;
     ACameraManager* manager = ACameraManager_create();
     ACameraDevice* device = nullptr;
     ACaptureSessionOutputContainer* outputs = nullptr;
@@ -102,7 +102,6 @@ struct CameraInputHandle {
     }
 
     bool start(const char* id, ANativeWindow* window, int minFps, int maxFps) {
-        cameraId = id ? id : "";
         if (!manager || !window) {
             setError("Camera %s: missing manager or AImageReader window", id);
             return false;
@@ -134,14 +133,33 @@ struct CameraInputHandle {
                 logWarn("Camera %s rejected %d-%d fps (%d); using device default", id, minFps, maxFps, result);
             }
         }
+        // NDK completes in-flight captures before onClosed, possibly after stopSession.
+        // Retain only this session's counters, never a slot, reader or compositor.
+        using TimingRef = std::shared_ptr<CaptureTiming>;
+        auto retained = std::make_unique<TimingRef>(reader->timing);
         ACameraCaptureSession_stateCallbacks state{
-            .context = nullptr,
-            .onClosed = nullptr,
+            .context = retained.get(),
+            .onClosed = [](void* context, ACameraCaptureSession*) {
+                delete static_cast<TimingRef*>(context);
+            },
             .onReady = nullptr,
             .onActive = nullptr,
         };
-        return ok(ACameraDevice_createCaptureSession(device, outputs, &state, &session), "create capture session") &&
-               ok(ACameraCaptureSession_setRepeatingRequest(session, nullptr, 1, &request, nullptr), "start capture");
+        if (!ok(ACameraDevice_createCaptureSession(device, outputs, &state, &session), "create capture session"))
+            return false;
+        retained.release();
+        ACameraCaptureSession_captureCallbacks capture{};
+        capture.context = reader->timing.get();
+        capture.onCaptureStarted = [](void* context, ACameraCaptureSession*, const ACaptureRequest*, int64_t sensorNs) {
+            static_cast<CaptureTiming*>(context)->sensor.record(sensorNs, monotonicNs());
+        };
+        capture.onCaptureFailed = [](void* context, ACameraCaptureSession*, ACaptureRequest*, ACameraCaptureFailure*) {
+            static_cast<CaptureTiming*>(context)->failures.fetch_add(1, std::memory_order_relaxed);
+        };
+        capture.onCaptureBufferLost = [](void* context, ACameraCaptureSession*, ACaptureRequest*, ANativeWindow*, int64_t) {
+            static_cast<CaptureTiming*>(context)->lost.fetch_add(1, std::memory_order_relaxed);
+        };
+        return ok(ACameraCaptureSession_setRepeatingRequest(session, &capture, 1, &request, nullptr), "start capture");
     }
 };
 
@@ -155,6 +173,7 @@ CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* 
     AImageReader* raw = createImageReader(width, height, cameraId);
     if (!raw) return nullptr;
     auto reader = std::make_shared<ImageReaderHandle>(raw, &compositor, slot);
+    reader->cameraId = cameraId;
     if (!reader->startListening()) {
         setError("Camera %s: AImageReader_setImageListener failed", cameraId);
         return nullptr;
@@ -191,16 +210,13 @@ void closeCameraSlot(Compositor* compositor, int slot, CameraInputHandle* raw) {
     const ImageReaderHandle* expected = nullptr;
     if (capture) {
         const auto started = std::chrono::steady_clock::now();
-        const std::string id = capture->cameraId;
         capture->stopSession();
-        if (capture->reader) {
-            capture->reader->disableListener();
-            expected = capture->reader.get();
-        }
+        capture->reader->disableListener();
+        expected = capture->reader.get();
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started).count();
         logInfo("Camera closed slot=%d id=%s elapsed=%lldms",
-                slot, id.c_str(), static_cast<long long>(elapsedMs));
+                slot, expected->cameraId.c_str(), static_cast<long long>(elapsedMs));
     }
     if (compositor && slot >= 0 && slot < kCameraCount) {
         compositor->destroyInput(slot, expected);

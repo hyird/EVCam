@@ -105,9 +105,9 @@ internal class CameraRecordingController(
         if (!metrics.active || fault != RecordingStage.NONE || overloaded) {
             val error = if (!metrics.active) native.recordingError() else ""
             AppLog.w(TAG, "Interrupt $fault dualOverload=$overloaded ${current.current.directory}: $stats $error")
-            finish()
+            finish(fault)
             when {
-                fault.storage -> storageFailure(current.current)
+                fault.storage -> storageFailure(current.current, fault == RecordingStage.PUBLISH)
                 fault == RecordingStage.CAPTURE || fault == RecordingStage.PRESENT ->
                     retry(RecordingNotice.WriteStalled, 0)
                 else -> encoderFailure(
@@ -138,6 +138,8 @@ internal class CameraRecordingController(
     private fun prepare(config: RecordingConfig, now: Long, fps: Int, current: Session?, plan: RecordingMetrics?) {
         val location = route.target(now)
         val checked = current?.current
+        val destination = current?.destination
+        val excludedUsb = route.excludedDirectory(now)
         val reserved = reserve
         probe = control.async {
             if (encoders.isEmpty()) {
@@ -155,9 +157,21 @@ internal class CameraRecordingController(
                 )
             }
             val profile = encoders.firstOrNull() ?: return@async null
-            StoragePreparation.prepare(context, location, checked, maxOf(profile.bitrate, plan?.bitrate ?: 0),
-                config.segmentDurationMs, reserved, plan, segments.latest)
+            StoragePreparation.prepare(context, location, checked, destination, excludedUsb,
+                maxOf(profile.bitrate, plan?.bitrate ?: 0), config.segmentDurationMs, reserved, plan, segments.latest)
         }.also { job -> job.invokeOnCompletion { if (it == null) wake() } }
+    }
+
+    private fun verified(result: StoragePreparation) {
+        if (result.publication == true && route.publicationVerified(result.target)) {
+            AppLog.i(TAG, "USB publication recovered; retrying retained recordings")
+            PlaybackCacheMaintainer.recover(context)
+        }
+    }
+
+    private fun quarantine(target: RecordingTarget, now: Long) {
+        route.publicationFailed(target, now)
+        AppLog.w(TAG, "USB publication failed: ${target.directory}, cooldown=${RecordingRoute.PUBLICATION_COOLDOWN_MS}ms")
     }
 
     private fun scheduleProbe(now: Long, target: RecordingTarget) {
@@ -180,12 +194,16 @@ internal class CameraRecordingController(
                 storageFailure(current.current)
                 return false
             } else {
-                // A failed prediction must not truncate a valid segment. An unavailable
-                // alternative USB volume can be deferred without leaving internal storage.
+                verified(result)
+                // Never truncate a valid segment or queue an untested alternative.
                 current.destination = if (!result.ready && result.target.location == StorageLocation.USB &&
-                    current.current.location != StorageLocation.USB) {
-                    AppLog.w(TAG, "Deferred USB switch: ${result.target.directory} not ready, staying on ${current.current.location}")
-                    route.usbFailed(now)
+                    result.target != current.current) {
+                    if (result.publication == false) {
+                        quarantine(result.target, now)
+                    } else {
+                        AppLog.w(TAG, "Deferred USB switch: ${result.target.directory} not ready, staying on ${current.current.location}")
+                        route.usbFailed(now)
+                    }
                     current.current
                 } else result.target
                 scheduleProbe(now, current.destination)
@@ -218,8 +236,9 @@ internal class CameraRecordingController(
             return
         }
         val target = prepared.target
+        verified(prepared)
         if (!prepared.ready) {
-            storageFailure(target)
+            storageFailure(target, prepared.publication == false)
             return
         }
         val profile = encoders.first()
@@ -234,7 +253,7 @@ internal class CameraRecordingController(
             val fault = native.metrics().fault
             AppLog.e(TAG, "Start failed $fault: ${profile.codecName} ${profile.width}×${profile.height}: ${native.recordingError()}")
             when {
-                fault.storage -> storageFailure(target)
+                fault.storage -> storageFailure(target, fault == RecordingStage.PUBLISH)
                 fault == RecordingStage.CAPTURE -> retry(RecordingNotice.WriteStalled, RETRY_MS)
                 else -> encoderFailure(EncoderFailureCause.START_FAILED, fault)
             }
@@ -248,10 +267,11 @@ internal class CameraRecordingController(
         notice = RecordingNotice.WaitingForFrame
     }
 
-    private fun storageFailure(target: RecordingTarget) {
+    private fun storageFailure(target: RecordingTarget, publication: Boolean = false) {
         if (target.location == StorageLocation.USB) {
             StoragePathHelper.clearCache()
-            route.usbFailed(SystemClock.elapsedRealtime())
+            val now = SystemClock.elapsedRealtime()
+            if (publication) quarantine(target, now) else route.usbFailed(now)
             retry(RecordingNotice.UsbUnwritable, 0)
         } else retry(RecordingNotice.StorageUnavailable, RETRY_MS)
     }
@@ -295,22 +315,27 @@ internal class CameraRecordingController(
         retryAt = 0
     }
 
-    private fun finish() {
+    private fun finish(interruptedAt: RecordingStage = RecordingStage.NONE) {
         cancelProbe()
-        if (session == null) return
+        val retiring = session ?: return
+        retiring.confirmDestination()
+        val target = retiring.current
         session = null
         finalizing = true
         released = lifetime.retire(control, native::stopRecording) { fault ->
             finalizing = false
             if (fault != RecordingStage.NONE) {
-                AppLog.e(TAG, "Recording drain failed at $fault")
+                AppLog.e(TAG, "Recording drain failed at $fault target=${target.location}")
+                if (fault == RecordingStage.PUBLISH && interruptedAt != fault && target.location == StorageLocation.USB) {
+                    quarantine(target, SystemClock.elapsedRealtime())
+                }
                 if (phase == RecordingPhase.IDLE) notice = RecordingNotice.SaveFailed
             }
             wake()
         }
     }
 
-    suspend fun awaitInputsReleased() { released?.await() }
+    suspend fun awaitInputsReleased(onSlow: () -> Unit) { released?.awaitEncoderRelease(onSlow) }
 
     private inner class Session(
         val profile: EncodingProfile,
@@ -347,8 +372,10 @@ internal class CameraRecordingController(
             bitrate = stats.bitrate
             val next = progress.targetBitrate
             if (next != requestedBitrate) {
-                AppLog.i(TAG, "Bitrate $requestedBitrate -> $next lag=${progress.averageLagMs}ms drops=${progress.droppedPercent}%")
-                native.requestBitrate(next)
+                if (next != bitrate) {
+                    AppLog.i(TAG, "Bitrate $bitrate -> $next lag=${progress.averageLagMs}ms drops=${progress.droppedPercent}%")
+                    native.requestBitrate(next)
+                }
                 requestedBitrate = next
             }
             if (now >= nextReport) {

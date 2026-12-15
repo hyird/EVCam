@@ -12,6 +12,7 @@ import io.github.hyird.evcam.domain.camera.CameraSpec
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.jni.NativeCompositor
+import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.platform.concurrent.MediaParallelism
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.RecordingConfig
@@ -27,7 +28,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /** The service owns the main scope. Only the control coroutine and its slot jobs borrow the JNI owner. */
 class CameraEngine(
@@ -250,12 +250,12 @@ class CameraEngine(
             coroutineScope { for (slot in current.slots) launch { slot.close() } }
             val t1 = SystemClock.elapsedRealtime()
             slotsMs = t1 - t0
-            inputsTimedOut = withTimeoutOrNull(RELEASE_INPUTS_TIMEOUT_MS) {
-                current.recorder.awaitInputsReleased()
-            } == null
+            current.recorder.awaitInputsReleased {
+                inputsTimedOut = true
+                AppLog.w(TAG, "Encoder still owns recording inputs after ${SystemClock.elapsedRealtime() - t1}ms; deferring EGL shutdown")
+            }
             val t2 = SystemClock.elapsedRealtime()
             inputsMs = t2 - t1
-            if (inputsTimedOut) AppLog.w(TAG, "Timed out waiting for recording inputs release after ${inputsMs}ms")
             current.native.close()
             nativeMs = SystemClock.elapsedRealtime() - t2
         }
@@ -278,6 +278,10 @@ class CameraEngine(
         private val sizeLabel = "${config.size.width}×${config.size.height}"
         private var descriptions = descriptions()
         private var nextReport = 0L
+        private val inputs = InputBatch()
+        private var lastPollUptime = -1L
+        private var lastPollElapsed = 0L
+        private var nextGapReport = 0L
         private var liveMask = 0
         private var compositeReady = false
         private var lastNotice: RecordingNotice? = null
@@ -312,10 +316,51 @@ class CameraEngine(
             nextReport = 0
         }
 
+        private fun pollInputs(metrics: NativeMetricsSnapshot, elapsed: Long, readStarted: Long) {
+            val now = SystemClock.uptimeMillis()
+            val gap = if (lastPollUptime < 0) 0L else now - lastPollUptime
+            val sleep = if (lastPollUptime < 0) 0L else (elapsed - lastPollElapsed - gap).coerceAtLeast(0L)
+            lastPollUptime = now
+            lastPollElapsed = elapsed
+            inputs.reset()
+            var changes: StringBuilder? = null
+            var warning = false
+            for (slot in slots) {
+                val change = slot.poll(control, manager, config.size, metrics, now)
+                inputs.include(slot.index, slot.monitor, now)
+                if (change == null) continue
+                if (changes == null) changes = StringBuilder()
+                if (change !is InputChange.Recovered) warning = true
+                changes.append(' ').append(slot.spec.name).append('/').append(slot.spec.cameraId).append(':')
+                if (change == InputChange.Expired) changes.append("No fresh frames")
+                else changes.append(change)
+                if (change == InputChange.Reconnect || change == InputChange.FirstFrameTimeout) {
+                    changes.append(" retryInMs=").append((slot.monitor.retryAt - now).coerceAtLeast(0))
+                }
+            }
+            // Summarize the same borrowed snapshot before the recorder can replace it.
+            val slow = gap >= 1_500L || now - readStarted >= 1_000L || sleep >= 1_500L
+            if (changes == null && (!slow || now < nextGapReport)) return
+            if (slow) nextGapReport = now + 30_000L
+            val frames = slots.joinToString(" ") { slot ->
+                val seen = slot.monitor.lastFrameSeenAt
+                val age = if (seen < 0) -1L else now - seen
+                "${slot.spec.name}/${slot.spec.cameraId}:${metrics.latched(slot.index)}/$age"
+            }
+            val stats = metrics.recording()
+            val message = "Inputs${changes ?: ""} uptimeMs=$now pollGapMs=$gap readMs=${now - readStarted} sleepMs=$sleep " +
+                "native=0x${metrics.onlineMask.toString(16)} live=0x${liveMask.toString(16)}->0x${inputs.liveMask.toString(16)} " +
+                "confirming=0x${inputs.confirmingMask.toString(16)} expired1s=0x${inputs.recentExpiredMask.toString(16)} " +
+                "latched/lastSeenAgeMs=[$frames] recording=${recorder.phase} active=${metrics.active} fault=${metrics.fault} " +
+                "mux=${stats.muxStage} requested/rendered/written=${stats.requestedFrames}/${stats.renderedFrames}/${stats.writtenSamples}"
+            if (warning || slow) AppLog.w(TAG, message) else AppLog.i(TAG, message)
+        }
+
         suspend fun poll() {
+            val readStarted = SystemClock.uptimeMillis()
             val metrics = native.metrics()
             val now = SystemClock.elapsedRealtime()
-            for (slot in slots) slot.poll(control, manager, config.size, metrics, now)
+            pollInputs(metrics, now, readStarted)
             preview = PreviewSnapshot(
                 sizeLabel,
                 descriptions,
@@ -324,14 +369,15 @@ class CameraEngine(
                 metrics.compositeFrames,
                 metrics.compositeFpsMilli,
             )
-            if (requested) recorder.poll(config, slots, metrics, now)
-            else if (recorder.finalizing) return
+            if (requested) {
+                if (!inputs.deferDrain(metrics.active)) recorder.poll(config, slots, metrics, now)
+            } else if (recorder.finalizing) return
             val hasComposite = metrics.compositeFrames > 0L
-            if (now >= nextReport || hasComposite != compositeReady || metrics.onlineMask != liveMask ||
+            if (now >= nextReport || hasComposite != compositeReady || inputs.liveMask != liveMask ||
                 lastStatus?.phase != recorder.phase || lastNotice != recorder.notice
             ) {
                 compositeReady = hasComposite
-                liveMask = metrics.onlineMask
+                liveMask = inputs.liveMask
                 lastNotice = recorder.notice
                 nextReport = now + 500L
                 publish(
@@ -359,7 +405,6 @@ class CameraEngine(
 
     private companion object {
         const val TAG = "CameraEngine"
-        const val RELEASE_INPUTS_TIMEOUT_MS = 5_000L
         val devices = Semaphore(1)
     }
 }

@@ -2,6 +2,7 @@
 
 #include "camera/camera_input.h"
 #include "frame_handoff.h"
+#include "gpu_timing.h"
 #include "scene.h"
 #include "watermark.h"
 #include "window_policy.h"
@@ -104,9 +105,9 @@ private:
     bool ensureThumbnailTarget();
     void startThumbnailReadback(SegmentWriter& writer, const CameraImages& images);
     void harvestThumbnail(SegmentWriter& writer, bool wait);
+    bool inputsReady(const CapturedInputs& capture);
     bool present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame);
     bool finishFrame(Frames::Frame& frame);
-    void clearBanks();
 
     const EGLDisplay display_;
     const EGLConfig config_;
@@ -123,16 +124,17 @@ private:
     std::vector<uint8_t> thumbScratch_;
     bool eglWaitSyncSupported_ = false;
     Frames frames_;
-    Frames::Frame* pendingRelease_ = nullptr;
     CodecBacklog backlog_;
     int extraFrames_ = 0;
     std::atomic<int64_t> presented_{0}, skipped_{0};
     std::atomic<int64_t> gopRejected_{0}, backlogRejected_{0}, gopWaitUs_{0};
     int64_t blockedSinceNs_ = -1;
     SwapTiming presentTiming_;
+    GpuTiming gpuTiming_;
     int64_t swapMaxUs_ = 0, fenceMaxUs_ = 0, cpuSyncWaits_ = 0;
     int64_t lastReportedSkipped_ = 0, lastReportedGopRej_ = 0, lastReportedBacklogRej_ = 0;
     SwapTiming::Clock::time_point nextSlowWarn_{};
+    SwapTiming::Clock::time_point nextFenceWarn_{};
     std::atomic<bool> failed_{false};
     std::mutex initMutex_;
     std::condition_variable initialized_;

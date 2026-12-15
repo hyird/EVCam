@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <condition_variable>
+#include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
@@ -28,6 +29,23 @@ std::mutex stagingGuard;
 std::vector<std::string> activeStaging;
 std::mutex mutationGuard;
 std::condition_variable mutationEnded;
+
+// 和录制端共用路径登记，验证期间保护原名，改名发布期间保护候选名。
+class StagingClaim {
+public:
+    explicit StagingClaim(std::string path) : path_(std::move(path)) {
+        if (!activateStaging(path_)) path_.clear();
+    }
+    StagingClaim(const StagingClaim&) = delete;
+    StagingClaim& operator=(const StagingClaim&) = delete;
+    explicit operator bool() const { return !path_.empty(); }
+    ~StagingClaim() {
+        if (!path_.empty()) retireStaging(path_);
+    }
+
+private:
+    std::string path_;
+};
 
 // Serialize lock/delete/recovery only for the same destination. A slow marker
 // fsync on a removed drive must not prevent cleanup on internal storage.
@@ -151,13 +169,29 @@ const char* childName(const std::string& root, const std::string& path) {
 
 bool absent(int fd, const char* name) {
     struct stat info;
-    return fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+    if (fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+    errno = EEXIST;
+    return false;
 }
 
 // An inaccessible marker, a symlink or an unrelated file at this name must
 // never cause a protected video to be erased. Only our empty marker is mutable.
 bool protectedVideo(int fd, const char* name) {
     return !absent(fd, (std::string(name) + ".lock").c_str());
+}
+
+bool createMarker(int fd, const char* marker, struct stat* created = nullptr) {
+    const int file = openat(fd, marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (file < 0) return false;
+    const bool flushed = (!created || fstat(file, created) == 0) && TEMP_FAILURE_RETRY(fsync(file)) == 0;
+    const int error = errno;
+    if (close(file) != 0 || !flushed) {
+        if (!flushed) errno = error;
+        return false;
+    }
+    // Directory fsync is not supported by every emulated/FAT mount.
+    TEMP_FAILURE_RETRY(fsync(fd));
+    return true;
 }
 
 bool changeMarker(int fd, const char* name, bool locked) {
@@ -169,13 +203,8 @@ bool changeMarker(int fd, const char* name, bool locked) {
         if (unlinkat(fd, marker.c_str(), 0) != 0) return false;
     } else {
         if (!absent(fd, marker.c_str())) return false;
-        if (!locked) return true;
-        const int file = openat(fd, marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-        if (file < 0) return false;
-        const bool flushed = TEMP_FAILURE_RETRY(fsync(file)) == 0;
-        if (close(file) != 0 || !flushed) return false;
+        return !locked || createMarker(fd, marker.c_str());
     }
-    // Directory fsync is not supported by every emulated/FAT mount.
     TEMP_FAILURE_RETRY(fsync(fd));
     return true;
 }
@@ -257,38 +286,81 @@ void visitStaging(const std::vector<std::string>& directories, void (*visit)(con
         }
         for (const auto& target : candidates) {
             const auto staging = target + ".recording";
-            struct stat staged;
-            if (!absent(fd, target.c_str()) || !readable(fd, staging.c_str(), staged)) continue;
-            const auto path = root + '/' + target;
-            {
-                std::lock_guard guard(stagingGuard);
-                if (std::find(activeStaging.begin(), activeStaging.end(), path) != activeStaging.end())
-                    continue;
-            }
+            // 兼容发布在排他创建和重命名之间断电，可能留下空的常规文件。
+            struct stat staged, placeholder;
+            const bool occupied = !absent(fd, target.c_str());
+            if (occupied && (!regular(fd, target.c_str(), placeholder) || placeholder.st_size != 0)) continue;
+            StagingClaim claim(root + '/' + target);
+            if (!claim || !readable(fd, staging.c_str(), staged)) continue;
             const int source = openat(fd, staging.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (source < 0) continue;
             struct stat opened;
             if (fstat(source, &opened) == 0 && unchanged(staged, opened))
-                visit({fd, source, target, staged});
+                visit({fd, source, target, staged, root, occupied ? &placeholder : nullptr});
             close(source);
         }
     }
 }
 
-bool StagedVideo::publish(int output, const char* replacement) const {
+writer::Publication StagedVideo::publish(int output, const char* replacement) const {
     const auto staging = name + ".recording";
-    struct stat ready, current;
-    if (TEMP_FAILURE_RETRY(fsync(output)) != 0 || fstat(output, &ready) != 0 || ready.st_size <= 0)
+    struct stat ready;
+    if (TEMP_FAILURE_RETRY(fsync(output)) != 0) return {"fsync-output", errno};
+    if (fstat(output, &ready) != 0) return {"stat-output", errno};
+    if (ready.st_size <= 0) return {"empty-output", EINVAL};
+    const auto matches = [&](const char* path, const struct stat& expected) {
+        struct stat current;
+        if (fstatat(directory, path, &current, AT_SYMLINK_NOFOLLOW) != 0) return false;
+        if (S_ISREG(current.st_mode) && current.st_nlink == 1 && unchanged(expected, current)) return true;
+        errno = ESTALE;
         return false;
-    FileMutation mutation(directory, name);
-    if (!mutation || !regular(directory, staging.c_str(), current) || !unchanged(original, current)) return false;
-    if (replacement && (!regular(directory, replacement, current) || !unchanged(ready, current)))
-        return false;
-    if (!writer::install(directory, replacement ? replacement : staging.c_str(), name.c_str()))
-        return false;
-    if (replacement) unlinkat(directory, staging.c_str(), 0);
-    TEMP_FAILURE_RETRY(fsync(directory));
-    return true;
+    };
+    const auto install = [&](const char* target) -> writer::Publication {
+        if (placeholder && !matches(name.c_str(), *placeholder)) return {"stat-placeholder", errno};
+        if (!matches(staging.c_str(), original)) return {"stat-staging", errno};
+        if (replacement && !matches(replacement, ready)) return {"stat-repair", errno};
+        const auto result = writer::install(directory, replacement ? replacement : staging.c_str(), target, ready);
+        if (result) {
+            if (replacement && matches(staging.c_str(), original)) unlinkat(directory, staging.c_str(), 0);
+            TEMP_FAILURE_RETRY(fsync(directory));
+        }
+        return result;
+    };
+    if (!placeholder) {
+        FileMutation mutation(directory, name);
+        if (!mutation) return {"stat-directory", errno};
+        return install(name.c_str());
+    }
+
+    // 保留原占位和锁。只取时间戳，避免为已有后缀的录像追加第二个后缀。
+    const auto timestamp = name.substr(0, 15);
+    for (int suffix = 1; suffix <= 999; ++suffix) {
+        char ending[16];
+        std::snprintf(ending, sizeof(ending), "_%03d.mp4", suffix);
+        const auto target = timestamp + ending;
+        StagingClaim claim(root + '/' + target);
+        if (!claim) continue;
+        FileMutation mutation(directory, target);
+        if (!mutation) return {"stat-directory", errno};
+        const auto marker = target + ".lock";
+        if (!absent(directory, target.c_str()) || !absent(directory, marker.c_str()) ||
+            !absent(directory, (target + ".recording").c_str()) ||
+            !absent(directory, (target + ".recording.idx").c_str()) ||
+            !absent(directory, (target.substr(0, target.size() - 4) + ".jpg").c_str())) {
+            if (errno == EEXIST) continue;
+            return {"stat-target", errno};
+        }
+        if (!protectedVideo(directory, name.c_str())) return install(target.c_str());
+
+        // 成片可见前先持久化新锁；失败时只撤销本次创建的锁。
+        struct stat created{}, current;
+        const auto result = createMarker(directory, marker.c_str(), &created)
+            ? install(target.c_str()) : writer::Publication{"create-lock", errno};
+        if (!result && created.st_nlink == 1 && regular(directory, marker.c_str(), current) && unchanged(created, current))
+            unlinkat(directory, marker.c_str(), 0);
+        return result;
+    }
+    return {"select-target", EEXIST};
 }
 
 std::vector<PlaybackFile> scanPlayback(const std::vector<std::string>& directories, bool photos,

@@ -70,12 +70,17 @@ class RecordingRecoveryTest {
             // Simulate a previously protected recording interrupted before publication.
             assertTrue(NativePlayback.setLocked(roots, final.path, true))
             check(final.renameTo(live))
+            File(live.path + ".idx").writeBytes(journal)
             val broken = File(directory, "20240201_000001.mp4.recording")
             val corrupt = File(directory, "20240201_000002.mp4.recording")
             val tail = File(directory, "20240201_000003.mp4.recording")
             val missingMovie = interruptedMdat(complete)
             broken.writeBytes(missingMovie)
             File(broken.path + ".idx").writeBytes(journal)
+            // 曾在排他占位后断电，不能覆盖空文件或已有后缀，锁必须随重封装成片保留。
+            val placeholder = File(broken.path.removeSuffix(".recording")).apply { check(createNewFile()) }
+            val originalLock = File(placeholder.path + ".lock").apply { check(createNewFile()) }
+            val occupied = File(directory, "20240201_000001_001.mp4.recording.idx").apply { writeBytes(journal) }
             // The same index may not authorize mismatched sample bytes.
             val damaged = missingMovie.copyOf()
             val firstNal = ByteBuffer.wrap(damaged).getInt(0) + 16 + 4
@@ -90,7 +95,7 @@ class RecordingRecoveryTest {
             val entries = NativePlayback.scan(roots, photos = false).associateBy { it.path }
             assertEquals(3, entries.size)
             assertTrue(entries.getValue(final.path).locked)
-            assertFalse(live.exists())
+            assertFalse(live.exists() || File(live.path + ".idx").exists())
             assertArrayEquals(complete, final.readBytes())
             assertFalse(NativePlayback.deleteVideo(roots, final.path))
             assertTrue(NativePlayback.setLocked(roots, final.path, false))
@@ -100,7 +105,11 @@ class RecordingRecoveryTest {
             assertTrue(NativePlayback.setLocked(roots, final.path, false))
             assertTrue(NativePlayback.deleteVideo(roots, final.path))
 
-            val repaired = File(broken.path.removeSuffix(".recording"))
+            val repaired = File(directory, "20240201_000001_002.mp4")
+            assertTrue(entries.getValue(repaired.path).locked)
+            assertFalse(NativePlayback.deleteVideo(roots, repaired.path))
+            assertTrue(placeholder.isFile && placeholder.length() == 0L && originalLock.isFile)
+            assertArrayEquals(journal, occupied.readBytes())
             assertTimestamps(samples.dropLast(1), repaired)
             assertFalse(broken.exists() || File(broken.path + ".idx").exists())
             assertArrayEquals(damaged, corrupt.readBytes())
@@ -111,10 +120,14 @@ class RecordingRecoveryTest {
 
             // Re-entry may not overwrite a completed recording, even if a new
             // valid staging file has the exact same timestamp.
-            broken.writeBytes(complete)
+            val conflict = File(repaired.path + ".recording").apply { writeBytes(complete) }
+            val conflictIndex = File(conflict.path + ".idx").apply { writeBytes(journal) }
             NativePlayback.recover(roots)
             assertTimestamps(samples.dropLast(1), repaired)
-            assertArrayEquals(complete, broken.readBytes())
+            assertArrayEquals(complete, conflict.readBytes())
+            assertArrayEquals(journal, conflictIndex.readBytes())
+            assertTrue(NativePlayback.scan(roots, false, arrayOf(repaired.path)).single().locked)
+            assertFalse(directory.listFiles()!!.any { ".repair-" in it.name })
         } finally {
             surface?.release()
             if (handle != 0L) GlesNative.release(handle)

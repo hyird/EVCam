@@ -8,7 +8,16 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+
+// A timeout is diagnostic only. The detached encoder still borrows the EGL display until join.
+internal suspend fun Deferred<Unit>.awaitEncoderRelease(onSlow: () -> Unit) {
+    if (withTimeoutOrNull(5_000L) { await() } == null) {
+        onSlow()
+        await()
+    }
+}
 
 /** The file owner can outlive the EGL owner, including across service recreation. */
 internal class RecordingLifetime(private val activity: (Boolean) -> Unit) {

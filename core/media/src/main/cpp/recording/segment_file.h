@@ -3,6 +3,7 @@
 #include "playback/storage.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -14,27 +15,85 @@
 
 namespace evcam::writer {
 
-// Publish within one directory without replacing a previously recorded file.
-inline bool install(int dirfd, const char* staging, const char* target) {
-    if (renameat2(dirfd, staging, dirfd, target, RENAME_NOREPLACE) == 0) return true;
-    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP && errno != EPERM)
-        return false;
-    if (linkat(dirfd, staging, dirfd, target, 0) == 0) {
-        unlinkat(dirfd, staging, 0);
-        return true;
-    }
-    if (errno != EPERM && errno != EOPNOTSUPP && errno != EACCES) return false;
+// 同时保留最终操作和触发兼容路径的原因，不能让清理操作改写故障诊断。
+struct Publication {
+    const char* operation;
+    int error;
+    int renameError = 0;
+    int linkError = 0;
+    explicit operator bool() const { return error == 0; }
+};
 
-    // Emulated storage and FAT can lack both operations. Reserve the destination
-    // exclusively, then replace only that reservation. No media is copied.
-    const int reservation = openat(dirfd, target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (reservation < 0) return false;
-    const bool installed = renameat(dirfd, staging, dirfd, target) == 0;
-    const int error = errno;
-    if (!installed) unlinkat(dirfd, target, 0);
+inline bool sameFile(int dir, const char* name, const struct stat& opened,
+                     nlink_t links = 1, off_t size = -1) {
+    struct stat current{};
+    if (fstatat(dir, name, &current, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    if (S_ISREG(current.st_mode) && current.st_nlink == links && current.st_dev == opened.st_dev &&
+        current.st_ino == opened.st_ino && (size < 0 || current.st_size == size)) return true;
+    errno = ESTALE;
+    return false;
+}
+
+inline Publication install(int dir, const char* staging, const char* target, const struct stat& source) {
+    if (!sameFile(dir, staging, source)) return {"stat-source", errno};
+    if (renameat2(dir, staging, dir, target, RENAME_NOREPLACE) == 0) return {"renameat2", 0};
+    const int renameError = errno;
+    if (renameError != ENOSYS && renameError != EINVAL && renameError != EOPNOTSUPP && renameError != EPERM)
+        return {"renameat2", renameError, renameError};
+    if (linkat(dir, staging, dir, target, 0) == 0) {
+        // 两个名字并存时回放会拒绝这个文件。撤销失败的发布时不能误删别人的目标。
+        if (sameFile(dir, staging, source, 2) && unlinkat(dir, staging, 0) == 0)
+            return {"linkat", 0, renameError};
+        const int error = errno;
+        if (sameFile(dir, target, source, 2)) unlinkat(dir, target, 0);
+        return {"unlinkat-source", error, renameError};
+    }
+    const int linkError = errno;
+    if (linkError != ENOSYS && linkError != EPERM && linkError != EOPNOTSUPP && linkError != EACCES)
+        return {"linkat", linkError, renameError, linkError};
+
+    // FAT、部分车机 FUSE 同时缺少前两种操作。持有排他创建的占位描述符，
+    // 只替换或回滚仍指向它的空文件；从不以普通 rename 直接覆盖未知目标。
+    const int reservation = openat(dir, target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (reservation < 0) return {"openat-reserve", errno, renameError, linkError};
+    struct stat reserved{};
+    const bool identified = fstat(reservation, &reserved) == 0;
+    Publication result{"stat-reserve", 0, renameError, linkError};
+    if (!identified) result.error = errno;
+    else if (!sameFile(dir, staging, source)) result = {"stat-source", errno, renameError, linkError};
+    else if (!sameFile(dir, target, reserved, 1, 0)) result.error = errno;
+    else result = {"renameat", renameat(dir, staging, dir, target) == 0 ? 0 : errno, renameError, linkError};
+    if (!result && identified && sameFile(dir, target, reserved, 1, 0)) unlinkat(dir, target, 0);
     close(reservation);
-    errno = error;
-    return installed;
+    return result;
+}
+
+inline bool probePublication(const char* directory) {
+    const int saved = errno;
+    const int dir = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    char staging[64], target[64];
+    const auto nonce = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::snprintf(staging, sizeof(staging), ".evcam-%d-%llx.tmp", getpid(), nonce);
+    std::snprintf(target, sizeof(target), ".evcam-%d-%llx.ok", getpid(), nonce);
+    const int file = openat(dir, staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int error = file < 0 ? errno : 0;
+    if (file >= 0) {
+        struct stat info{};
+        const auto count = TEMP_FAILURE_RETRY(write(file, "1", 1));
+        if (count != 1) error = count < 0 ? errno : EIO;
+        else if (TEMP_FAILURE_RETRY(fsync(file)) != 0) error = errno;
+        if (fstat(file, &info) == 0) {
+            if (!error) error = install(dir, staging, target, info).error;
+            const char* owned = error ? staging : target;
+            if ((!sameFile(dir, owned, info, 1, info.st_size) || unlinkat(dir, owned, 0) != 0) && !error)
+                error = errno;
+        } else if (!error) error = errno;
+        if (close(file) != 0 && !error) error = errno;
+    }
+    close(dir);
+    errno = error ? error : saved;
+    return error == 0;
 }
 
 // The drain thread owns both descriptors. Recovery skips registered staging paths.
@@ -200,45 +259,41 @@ public:
     void retain() { finish(true); }
 
     // The muxer is stopped, flushed and independently validated by the caller.
-    bool publish() {
-        const bool closed = close(std::exchange(fd_, -1)) == 0;
-        int error = errno;
+    Publication publish() {
+        const auto base = path_.rfind('/') + 1;
+        const auto parent = path_.substr(0, base - 1);
         std::string target;
-        const bool installed = closed && matches(staging_, identity_) && publishExclusive(target);
-        if (closed) error = errno;
-        if (installed) removeIndex();
-        retireStaging(path_);
-        if (installed) path_ = std::move(target);
-        else path_.clear();
-        close(std::exchange(indexFd_, -1));
-        if (installed) {
-            // Persist the rename and index removal where directory sync is
-            // supported; some Android emulated storage providers reject it.
-            const auto parent = path_.substr(0, path_.rfind('/'));
+        Publication result{"close-source", 0};
+        if (close(std::exchange(fd_, -1)) != 0) result.error = errno;
+        else {
+            // 拔盘或换盘时，检查、占位和改名必须落在同一个目录实例。
             const int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (dir >= 0) {
-                TEMP_FAILURE_RETRY(fsync(dir));
+            if (dir < 0) result = {"open-directory", errno};
+            else {
+                result = publishExclusive(dir, base, target);
+                if (result) {
+                    removeIndex(dir, base);
+                    TEMP_FAILURE_RETRY(fsync(dir));
+                }
                 close(dir);
             }
-        } else {
-            errno = error;
         }
-        return installed;
+        retireStaging(path_);
+        if (result) path_ = std::move(target);
+        else path_.clear();
+        close(std::exchange(indexFd_, -1));
+        if (!result) errno = result.error;
+        return result;
     }
 
 private:
     static bool matches(const std::string& path, const struct stat& identity) {
-        struct stat current{};
-        if (lstat(path.c_str(), &current) != 0) return false;
-        if (S_ISREG(current.st_mode) && current.st_dev == identity.st_dev &&
-            current.st_ino == identity.st_ino) return true;
-        errno = ESTALE;
-        return false;
+        return sameFile(AT_FDCWD, path.c_str(), identity);
     }
 
-    static bool absent(const std::string& path) {
+    static bool absent(const std::string& path, int dir = AT_FDCWD, size_t base = 0) {
         struct stat entry{};
-        if (lstat(path.c_str(), &entry) != 0) return errno == ENOENT;
+        if (fstatat(dir, path.c_str() + base, &entry, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
         errno = EEXIST;
         return false;
     }
@@ -250,25 +305,26 @@ private:
         return stem_ + ending;
     }
 
-    bool publishExclusive(std::string& target) {
+    Publication publishExclusive(int dir, size_t base, std::string& target) {
         for (int suffix = suffix_; suffix <= 999; ++suffix) {
             const bool moved = suffix != suffix_;
             target = name(suffix);
-            if (!absent(target) || !absent(target + ".lock") ||
-                (moved && (!absent(target + ".recording") || !absent(target + ".recording.idx")))) {
+            if (!absent(target, dir, base) || !absent(target + ".lock", dir, base) ||
+                (moved && (!absent(target + ".recording", dir, base) ||
+                           !absent(target + ".recording.idx", dir, base)))) {
                 if (errno == EEXIST) continue;
-                return false;
+                return {"stat-target", errno};
             }
-            if (install(AT_FDCWD, staging_.c_str(), target.c_str())) return true;
-            if (errno != EEXIST) return false;
+            const auto result = install(dir, staging_.c_str() + base, target.c_str() + base, identity_);
+            if (result.error != EEXIST) return result;
         }
-        errno = EEXIST;
-        return false;
+        return {"select-target", EEXIST};
     }
 
-    void removeIndex() const {
+    void removeIndex(int dir = AT_FDCWD, size_t base = 0) const {
+        const char* name = index_.c_str() + base;
         struct stat info{};
-        if (fstat(indexFd_, &info) == 0 && matches(index_, info)) unlink(index_.c_str());
+        if (fstat(indexFd_, &info) == 0 && sameFile(dir, name, info, 1, info.st_size)) unlinkat(dir, name, 0);
     }
 
     void finish(bool retain) {

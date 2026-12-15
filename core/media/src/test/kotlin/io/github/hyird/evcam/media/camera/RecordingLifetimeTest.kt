@@ -46,6 +46,30 @@ class RecordingLifetimeTest {
         lifetime.end()
     }
 
+    @Test fun slowEncoderStillGatesEglButNotDiskPublication() = runTest {
+        val lifetime = RecordingLifetime {}
+        val encoder = CompletableDeferred<Unit>()
+        val disk = CompletableDeferred<Unit>()
+        val slow = CompletableDeferred<Unit>()
+        assertTrue(lifetime.begin())
+        val released = lifetime.retire(this, { release ->
+            encoder.await()
+            release()
+            disk.await()
+            RecordingStage.NONE
+        }) {}
+        val close = launch { released.awaitEncoderRelease { slow.complete(Unit) } }
+        slow.await()
+        testScheduler.runCurrent()
+        assertFalse(close.isCompleted)
+        encoder.complete(Unit)
+        close.join()
+        assertFalse(lifetime.available)
+        disk.complete(Unit)
+        testScheduler.runCurrent()
+        assertTrue(lifetime.available)
+    }
+
     @Test fun serviceCancellationDuringOrBeforeRetirementCannotAbandonTheWriter() = runTest {
         for (cancelFirst in listOf(true, false)) {
             val control = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))

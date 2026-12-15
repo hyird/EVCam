@@ -1,10 +1,13 @@
+#include "camera/capture_timing.h"
 #include "recording/segment_timeline.h"
+#include "render/acquire_fence.h"
 #include "render/frame_clock.h"
 #include "render/frame_handoff.h"
 
 #include <array>
 #include <cassert>
 #include <latch>
+#include <memory>
 #include <semaphore>
 #include <thread>
 
@@ -13,6 +16,57 @@ using evcam::FrameClock;
 using evcam::FrameHandoff;
 using evcam::MosaicClock;
 using std::nullopt;
+
+void sensorCadenceIsIndependentOfCallbackBurstsAndWindowBoundaries() {
+    evcam::CaptureTiming timing;
+    assert(timing.sensor.take(1'000'000).ageMs == -1);
+    // Sensor timestamps are not in the callback timebase. Two frames arrive in
+    // a burst after a reader stall, despite the regular sensor period.
+    timing.sensor.record(0, 500'000'000);
+    timing.sensor.record(33'000'000, 533'000'000);
+    timing.reader.record(600'000'000, 600'000'000);
+    timing.reader.record(601'000'000, 601'000'000);
+    const auto sensor = timing.sensor.take(610'000'000);
+    const auto reader = timing.reader.take(610'000'000);
+    assert(sensor.count == 2 && sensor.maxGapUs == 33'000 && sensor.ageMs == 77);
+    assert(reader.count == 2 && reader.maxGapUs == 1'000 && reader.ageMs == 9);
+
+    // Reporting must not reset the last-seen time or hide a gap across windows.
+    const auto stalled = timing.reader.take(3'601'000'000);
+    assert(!stalled.count && !stalled.maxGapUs && stalled.ageMs == 3000);
+    timing.reader.record(3'701'000'000, 3'701'000'000);
+    const auto resumed = timing.reader.take(3'700'999'999);
+    assert(resumed.count == 1 && resumed.maxGapUs == 3'100'000 && resumed.ageMs == 0);
+    // Restarting sensor clocks do not turn into giant positive gaps.
+    timing.sensor.record(1'000'000, 3'702'000'000);
+    timing.sensor.record(35'000'000, 3'736'000'000);
+    assert(timing.sensor.take(3'737'000'000).maxGapUs == 34'000);
+}
+
+void latestFrameDoesNotInheritTheOldestCallbackTime() {
+    using namespace std::chrono_literals;
+    evcam::ArrivalCoalescer peers;
+    peers.consumed(0b11, {34'000'000, 34'000'000});
+    peers.consumed(0b11, {67'000'000, 67'000'000});
+    evcam::ArrivalBatch batch;
+    assert(batch.queue(0, 100'000'000));
+    assert(!batch.queue(0, 101'000'000));
+    assert(peers.deadlineNs(batch.dirty, 0b11, batch.firstNs, 101'000'000) == 101'500'000);
+    // The render thread is delayed for two periods. There is still only one
+    // wake for this slot, but acquireLatest returns the newest exposure.
+    assert(!batch.queue(0, 166'000'000));
+    assert(batch.queue(1, 167'000'000));
+    assert(batch.dirty == 0b11 && batch.latestNs[1] == 167'000'000);
+    FrameClock clock;
+    assert(clock.latch(500'000'000, batch.latestNs[0]) == 166'000'000);
+    evcam::InputHealth health;
+    health.received(evcam::InputHealth::Time(std::chrono::nanoseconds(batch.latestNs[0])));
+    assert(!health.expire(evcam::InputHealth::Time(3100ms)));
+    assert(health.expire(evcam::InputHealth::Time(3166ms)));
+    batch.dirty = 0;
+    assert(batch.queue(0, 199'000'000));
+    assert(batch.firstNs[0] == 199'000'000 && batch.latestNs[0] == 199'000'000);
+}
 
 void onlyFreshFramesKeepTheirOwnSlotOnline() {
     using namespace std::chrono_literals;
@@ -294,6 +348,51 @@ void failureDrainsSubmittedReadsWithoutTakingAnotherFrame() {
     }
 }
 
+void acquireFenceRequiresReadinessWithoutErrors() {
+    int pipeFds[2];
+    assert(pipe(pipeFds) == 0);
+    const auto [reader, writer] = pipeFds;
+    assert(evcam::pollAcquireFence(reader, 0) == ETIMEDOUT);
+    assert(write(writer, "x", 1) == 1);
+    assert(evcam::pollAcquireFence(reader, 0) == 0);
+    close(writer);
+    // A readable fd with a simultaneous hangup is not a completed acquire fence.
+    assert(evcam::pollAcquireFence(reader, 0) == EIO);
+    close(reader);
+    assert(evcam::pollAcquireFence(reader, 0) == EBADF);
+}
+
+void failedPreSwapWaitKeepsImageUntilGpuDrain() {
+    std::weak_ptr<int> first;
+    {
+        FrameHandoff<std::shared_ptr<int>> frames;
+        auto* initial = frames.select(0).write;
+        initial->image = std::make_shared<int>(1);
+        first = initial->image;
+        frames.submit();
+        const auto finish = [](auto& frame) {
+            // A second attempt no longer has a fence and would release the image.
+            if (*frame.image == 1) {
+                *frame.image = 0;
+                return false;
+            }
+            frame.image.reset();
+            return true;
+        };
+        const auto present = [&](auto& frame) {
+            if (&frame == initial) {
+                frames.select(1'000).write->image = std::make_shared<int>(2);
+                frames.submit();
+                frames.close();
+            }
+            return frames.finishPrevious(finish);
+        };
+        assert(!frames.consume([] { assert(false); }, present, finish));
+        assert(!first.expired());
+    }
+    assert(first.expired());
+}
+
 void closeWithoutAConsumerPickup() {
     FrameHandoff<int> queued;
     queued.select(123).write->image = 42;
@@ -367,6 +466,8 @@ void arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow() {
 }  // namespace
 
 int main() {
+    sensorCadenceIsIndependentOfCallbackBurstsAndWindowBoundaries();
+    latestFrameDoesNotInheritTheOldestCallbackTime();
     onlyFreshFramesKeepTheirOwnSlotOnline();
     followsFastestCameraInsteadOfCountingEveryCallback();
     delayedCallbacksDoNotStartAnotherMosaic();
@@ -378,6 +479,8 @@ int main() {
     blockedEncoderNeverOwnsThePreviewLoop();
     codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();
     failureDrainsSubmittedReadsWithoutTakingAnotherFrame();
+    acquireFenceRequiresReadinessWithoutErrors();
+    failedPreSwapWaitKeepsImageUntilGpuDrain();
     closeWithoutAConsumerPickup();
     frameClockConvergesOutFirstFrameDispatchJitterSmoothly();
     arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow();

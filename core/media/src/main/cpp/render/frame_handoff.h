@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace evcam {
 
@@ -65,21 +66,27 @@ public:
         state_.notify_one();
     }
 
-    // Submit N+1 before waiting for N. Taking N+2 lets the producer wrap
-    // around to N, so a failed read fence must stop the consumer first.
+    // The consumer can finish N after drawing N+1 but before its blocking swap.
+    // Consume the pending read exactly once, even if the wait fails.
+    template<class Finish>
+    bool finishPrevious(Finish finish) {
+        auto* frame = std::exchange(previous_, nullptr);
+        return !frame || finish(*frame);
+    }
+
+    // Taking N+2 lets the producer wrap around to N. Stop before that on a failed read.
     template<class Resume, class Present, class Finish>
     bool consume(const Resume& resume, Present present, Finish finish) {
-        Frame* previous = nullptr;
         while (auto* frame = wait(resume)) {
             const bool submitted = present(*frame);
-            if (previous && !finish(*previous)) {
+            if (!finishPrevious(finish)) {
                 if (submitted) finish(*frame);
                 return false;
             }
             if (!submitted) return false;
-            previous = frame;
+            previous_ = frame;
         }
-        return !previous || finish(*previous);
+        return finishPrevious(finish);
     }
 
     // The producer has detached. A submitted last frame is still delivered.
@@ -109,6 +116,7 @@ private:
     static_assert(std::atomic<int>::is_always_lock_free);
     std::atomic<int> state_{0};
     std::array<Frame, kBankCount> banks_{};
+    Frame* previous_ = nullptr;  // Consumer only.
     int next_ = 0;
     int64_t lastNs_ = -1000;
     std::optional<int64_t> pending_;

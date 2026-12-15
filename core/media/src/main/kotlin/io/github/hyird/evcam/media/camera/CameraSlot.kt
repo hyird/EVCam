@@ -24,10 +24,8 @@ internal class CameraSlot(
 ) {
     private var transition: Job? = null
     private var camera = 0L
-    private val monitor = InputMonitor()
+    val monitor = InputMonitor()
     private var advertisedFps = 0
-    private var openedAtMs = 0L
-    private var firstFrameLogged = false
     val live get() = monitor.live
     val fps get() = monitor.fps
     val rateHint get() = monitor.rateHint(advertisedFps)
@@ -35,33 +33,32 @@ internal class CameraSlot(
         private set
 
     // Polling never joins a slow HAL. Independent camera opens and closes run on cameraIo.
-    fun poll(control: CoroutineScope, manager: CameraManager, requestedSize: Size, metrics: NativeMetricsSnapshot, now: Long) {
-        if (transition?.isCompleted == false) return
+    fun poll(
+        control: CoroutineScope, manager: CameraManager, requestedSize: Size, metrics: NativeMetricsSnapshot, now: Long,
+    ): InputChange? {
+        if (transition?.isCompleted == false) return null
         val latched = metrics.latched(index)
         if (camera != 0L) {
-            if (!monitor.stalled(now, metrics.online(index), latched)) {
-                if (!firstFrameLogged && monitor.live && openedAtMs > 0L) {
-                    firstFrameLogged = true
-                    AppLog.perf(TAG, "firstFrame", now - openedAtMs, "${spec.name}/${spec.cameraId}")
-                }
-                return
+            val firstFrame = !monitor.live && !monitor.confirming
+            val change = monitor.observe(now, metrics.online(index), latched)
+            if (change == InputChange.Reconnect || change == InputChange.FirstFrameTimeout) {
+                transition = control.launch { releaseCamera() }
+            } else if (firstFrame && monitor.live) {
+                AppLog.perf(TAG, "firstFrame", now - monitor.openedAt, "${spec.name}/${spec.cameraId}")
             }
-            AppLog.w(TAG, "No fresh frames: ${spec.name}/${spec.cameraId}")
-            monitor.failed(now)
-            transition = control.launch { releaseCamera() }
-        } else if (monitor.mayOpen(now)) {
+            return change
+        }
+        // A different size or camera mapping creates a fresh slot. Retrying the same
+        // unsupported stream configuration cannot make it available.
+        if (requestedSize != unsupportedSize && monitor.mayOpen(now)) {
             transition = control.launch {
                 open(manager, requestedSize)
-                val finishedAt = SystemClock.elapsedRealtime()
-                if (camera != 0L) {
-                    openedAtMs = finishedAt
-                    firstFrameLogged = false
-                    monitor.opened(finishedAt, latched)
-                } else {
-                    monitor.failed(finishedAt)
-                }
+                val finishedAt = SystemClock.uptimeMillis()
+                if (camera != 0L) monitor.opened(finishedAt, latched)
+                else if (unsupportedSize == null) monitor.failed(finishedAt)
             }
         }
+        return null
     }
 
     private suspend fun open(manager: CameraManager, requestedSize: Size) {
@@ -70,7 +67,7 @@ internal class CameraSlot(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: CameraAccessException) {
-            AppLog.w(TAG, "Cannot access ${spec.name}/${spec.cameraId}: ${error.message}")
+            AppLog.w(TAG, "Camera2 query failed ${spec.name}/${spec.cameraId} reason=${error.reason}: ${error.message}")
             return
         } catch (error: RuntimeException) {
             AppLog.w(TAG, "Cannot query ${spec.name}/${spec.cameraId}: ${error.message}")

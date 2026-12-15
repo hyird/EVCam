@@ -3,6 +3,7 @@
 #include "camera/camera_input.h"
 #include "log.h"
 #include "recording/segment_budget.h"
+#include "recording/segment_file.h"
 #include "recording/segment_space.h"
 #include "watermark.h"
 
@@ -324,6 +325,19 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_startRecording(
     return owner(handle).startRecording(
         config, std::move(atlas),
         [callback](const std::string& name, const std::vector<uint8_t>& rgba) { callback->notify(name, rgba); });
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_probePublication(JNIEnv* env, jobject, jstring directory) {
+    const char* path = env->GetStringUTFChars(directory, nullptr);
+    if (!path) return false;
+    const bool ready = writer::probePublication(path);
+    if (!ready) {
+        const int error = errno;
+        setError("USB publication probe failed in %s: errno=%d (%s)", path, error, strerror(error));
+    }
+    env->ReleaseStringUTFChars(directory, path);
+    return ready;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

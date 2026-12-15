@@ -73,14 +73,9 @@ EncoderSurface::EncoderSurface(EGLDisplay display, EGLConfig config, int clientV
 
 EncoderSurface::~EncoderSurface() {
     stop();
-    clearBanks();
-}
-
-void EncoderSurface::clearBanks() {
-    pendingRelease_ = nullptr;
-    for (auto& bank : frames_.banks()) {
-        bank.image.clear(display_);
-    }
+    // On failure the worker may exit during a final offer. Only after detach and
+    // join are all banks idle and all sampled images protected by glFinish().
+    for (auto& bank : frames_.banks()) bank.image.clear(display_);
 }
 
 bool EncoderSurface::start(SegmentWriter& writer, WatermarkAtlas atlas, std::function<void()> resume) {
@@ -131,7 +126,9 @@ bool EncoderSurface::initialize(const WatermarkAtlas& atlas) {
         images_[i].online = false;
     }
     glViewport(0, 0, width_, height_);
-    return glOk("initialize encoder OES pipeline");
+    if (!glOk("initialize encoder OES pipeline")) return false;
+    gpuTiming_.initialize("encoder");
+    return true;
 }
 
 bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer,
@@ -273,9 +270,20 @@ bool EncoderSurface::finishFrame(Frames::Frame& frame) {
             nextSlowWarn_ = waitEnd + std::chrono::seconds(5);
         }
     }
+    if (!ok) return false;  // Keep the image until GPU drain and producer detach.
     frame.image.clear(display_);
-    if (pendingRelease_ == &frame) pendingRelease_ = nullptr;
-    return ok;
+    return true;
+}
+
+bool EncoderSurface::inputsReady(const CapturedInputs& capture) {
+    for (int i = 0; i < kCameraCount; ++i) {
+        const auto& hw = capture.frames[i];
+        if (!hw || hw->id == boundFrameIds_[i] || hw->acquireSync == EGL_NO_SYNC_KHR) continue;
+        const auto result = waitForIsp(display_, hw->acquireSync, eglWaitSyncSupported_, i, nextFenceWarn_);
+        if (result != AcquireWait::Queued) ++cpuSyncWaits_;
+        if (result == AcquireWait::Failed) return false;
+    }
+    return true;
 }
 
 bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame) {
@@ -295,30 +303,18 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
         if (!online) continue;
         const auto& hw = *capture.frames[i];
         if (boundFrameIds_[i] != hw.id) {
-            if (hw.acquireSync != EGL_NO_SYNC_KHR) {
-                if (!(eglWaitSyncSupported_ && ext.waitSyncKHR &&
-                      ext.waitSyncKHR(display_, hw.acquireSync, 0) == EGL_TRUE) &&
-                    ext.clientWaitSyncKHR) {
-                    const auto waitStart = SwapTiming::Clock::now();
-                    ext.clientWaitSyncKHR(display_, hw.acquireSync, 0, 2'000'000'000ULL);
-                    const auto waitEnd = SwapTiming::Clock::now();
-                    const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                        waitEnd - waitStart).count();
-                    ++cpuSyncWaits_;
-                    if (waitUs >= 5'000 && waitEnd >= nextSlowWarn_) {
-                        logWarn("Encode ISP fence CPU clientWait: slot=%d %" PRId64 " us", i, waitUs);
-                        nextSlowWarn_ = waitEnd + std::chrono::seconds(5);
-                    }
-                }
-            }
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTextures_[i]);
             ext.imageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(hw.eglImage));
             if (!glOk("encoder glEGLImageTargetTexture2DOES")) return false;
             boundFrameIds_[i] = hw.id;
         }
     }
-    scene_.render(images_);
-    if (!watermark_.drawTime()) return false;
+    bool drawn = false;
+    gpuTiming_.measure([&] {
+        scene_.render(images_);
+        drawn = watermark_.drawTime();
+    });
+    if (!drawn) return false;
     if (writer.takeThumbnailRequest()) startThumbnailReadback(writer, images_);
     if (!ext.presentationTimeANDROID || !ext.presentationTimeANDROID(display_, surface, frame.ptsNs)) {
         return eglFailure("eglPresentationTimeANDROID");
@@ -327,7 +323,7 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
     if (!read) return false;
     glFlush();
     // Reclaim the previously sampled camera AImages before blocking on encoder BufferQueue backpressure.
-    if (pendingRelease_ && !finishFrame(*pendingRelease_)) {
+    if (!frames_.finishPrevious([this](Frames::Frame& previous) { return finishFrame(previous); })) {
         read.destroy(display_);
         return false;
     }
@@ -342,7 +338,6 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
     const int64_t swapUs = std::chrono::duration_cast<std::chrono::microseconds>(presentEnd - swapStart).count();
     swapMaxUs_ = std::max(swapMaxUs_, swapUs);
     capture.readFence = read;
-    pendingRelease_ = &frame;
     ++presented_;
     if (const auto report = presentTiming_.record(presentEnd, presentEnd - presentStart)) {
         const int64_t curSkipped = skipped_.load(std::memory_order_relaxed);
@@ -499,9 +494,9 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
     if (started) {
         int active = 0;
         const auto submit = [&](Frames::Frame& frame) {
-            const int lane = writer.submitInput(frame.ptsNs);
+            // Dropping after reserving a dual-codec timestamp would leave a hole in the GOP.
+            const int lane = inputsReady(frame.image) ? writer.submitInput(frame.ptsNs) : -1;
             if (lane < 0) {
-                // Neither lane can start the next independent GOP yet.
                 frame.image.clear(display_);
                 ++skipped_;
                 return true;
@@ -525,9 +520,6 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
     }
     if (current) {
         glFinish();
-    }
-    clearBanks();
-    if (current) {
         for (GLuint& tex : oesTextures_) {
             if (tex) glDeleteTextures(1, &tex);
             tex = 0;
@@ -537,6 +529,7 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
         if (thumbFbo_) glDeleteFramebuffers(1, &thumbFbo_);
         if (thumbTex_) glDeleteTextures(1, &thumbTex_);
         thumbPbo_ = thumbFbo_ = thumbTex_ = 0;
+        gpuTiming_.release();
         watermark_.release();
         scene_.release();
         eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

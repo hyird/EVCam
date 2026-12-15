@@ -1,10 +1,13 @@
 #pragma once
 
+#include "capture_timing.h"
+
 #include <android/native_window.h>
 #include <media/NdkImageReader.h>
 
 #include <atomic>
 #include <memory>
+#include <string>
 
 namespace evcam {
 
@@ -14,7 +17,9 @@ struct ImageReaderHandle {
     AImageReader* reader = nullptr;
     std::atomic<Compositor*> compositor{nullptr};
     int slot = -1;
+    std::string cameraId;
     AImageReader_ImageListener listener{};
+    std::shared_ptr<CaptureTiming> timing = std::make_shared<CaptureTiming>();
 
     ImageReaderHandle(AImageReader* raw, Compositor* owner, int slotIndex);
     ~ImageReaderHandle();

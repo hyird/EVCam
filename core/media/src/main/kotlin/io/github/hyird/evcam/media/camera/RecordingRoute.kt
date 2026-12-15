@@ -9,6 +9,8 @@ internal class RecordingRoute(preferred: StorageLocation) {
     var preferred = preferred
         private set
     private var usbRetryAt = 0L
+    private var failedDirectory: File? = null
+    private var publicationRetryAt = 0L
 
     fun refresh(preferred: StorageLocation) {
         this.preferred = preferred
@@ -16,6 +18,24 @@ internal class RecordingRoute(preferred: StorageLocation) {
     }
 
     fun usbFailed(now: Long) { usbRetryAt = now + 30_000L }
+
+    // A mount or settings change can identify another drive. It is not proof
+    // that the same drive can publish MP4s, even if canWrite() succeeds.
+    fun publicationFailed(target: RecordingTarget, now: Long) {
+        if (target.location != StorageLocation.USB) return
+        failedDirectory = target.directory
+        publicationRetryAt = now + PUBLICATION_COOLDOWN_MS
+        usbRetryAt = publicationRetryAt
+    }
+
+    fun excludedDirectory(now: Long): File? = if (now < publicationRetryAt) failedDirectory else null
+
+    fun publicationVerified(target: RecordingTarget): Boolean {
+        if (target.location != StorageLocation.USB || failedDirectory != target.directory) return false
+        failedDirectory = null
+        publicationRetryAt = 0
+        return true
+    }
 
     fun target(now: Long): StorageLocation =
         if (preferred == StorageLocation.USB && now < usbRetryAt) StorageLocation.INTERNAL else preferred
@@ -27,5 +47,9 @@ internal class RecordingRoute(preferred: StorageLocation) {
         val stop = affected(root, current)
         if (stop || affected(root, pending)) usbFailed(now)
         return stop
+    }
+
+    companion object {
+        const val PUBLICATION_COOLDOWN_MS = 10 * 60_000L
     }
 }

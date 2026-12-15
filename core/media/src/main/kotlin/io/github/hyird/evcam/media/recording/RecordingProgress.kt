@@ -13,8 +13,12 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
     private var overloadedSince: Long? = null
     private var lagSum = 0L
     private var lagSamples = 0
+    private val dropHistory = arrayOfNulls<RecordingMetrics>(4)
+    private var nextWindow = 0
     private var busyWindows = 0
     private var clearWindows = 0
+    private var increaseAfter = startedAt
+    private var unconfirmedSince: Long? = null
     var targetBitrate = bitrates.last
         private set
     var averageLagMs = -1L
@@ -69,7 +73,7 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
         averageLagMs = if (lagSamples > 0) lagSum / lagSamples else -1
         lagSum = 0
         lagSamples = 0
-        adjustBitrate(metrics.bitrate, saved)
+        adjustBitrate(metrics, dropped, saved, now)
 
         // Only sustained codec-side rejection is evidence against dual mode.
         // Exclude startup, rotation, storage pressure and drops upstream of the codec.
@@ -85,20 +89,54 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
         return RecordingStage.NONE
     }
 
-    private fun adjustBitrate(applied: Int, encoded: Long) {
-        // Wait for the writer to accept the previous target. Ignore gaps in camera input.
-        val valid = averageLagMs >= 0 && applied == targetBitrate
-        val busy = valid && (averageLagMs >= 150 || droppedPercent >= 5.0)
-        val clear = valid && encoded > 0 && averageLagMs <= 70 && droppedPercent <= 1.0
+    private fun resetLoad() {
+        dropHistory.fill(null)
+        busyWindows = 0
+        clearWindows = 0
+    }
+
+    private fun sustainedDrops(metrics: RecordingMetrics, dropped: Long): Boolean {
+        // 存各窗口起点，按四窗总帧数计算丢帧率，避免低帧率时单帧损失被放大。
+        dropHistory[nextWindow] = sample
+        nextWindow = (nextWindow + 1) % dropHistory.size
+        val start = dropHistory[nextWindow] ?: return false
+        val losses = metrics.droppedFrames - start.droppedFrames
+        // 当前和此前都要有损失，不能让一次尖峰在后续健康窗口触发降档。
+        return dropped > 0 && losses > dropped && losses >= 4 &&
+            losses * 20 >= metrics.requestedFrames - start.requestedFrames
+    }
+
+    private fun adjustBitrate(metrics: RecordingMetrics, dropped: Long, saved: Long, now: Long) {
+        val applied = metrics.bitrate
+        // Native retries transient failures. After a sustained refusal, rebase on the
+        // confirmed rate and require fresh pressure before asking the driver again.
+        if (applied != targetBitrate) {
+            resetLoad()
+            val since = unconfirmedSince ?: now.also { unconfirmedSince = it }
+            if (now - since >= 30_000L) {
+                targetBitrate = applied.coerceIn(bitrates)
+                unconfirmedSince = null
+            }
+            return
+        }
+        unconfirmedSince = null
+        // 冷却从实际生效算起，只限制上调；断流不能作为负载或恢复的证据。
+        if (applied != sample.bitrate) increaseAfter = now + 30_000L
+        if (averageLagMs < 0) {
+            resetLoad()
+            return
+        }
+
+        val sustained = sustainedDrops(metrics, dropped)
+        val busy = averageLagMs >= 150 || (dropped >= 2 && droppedPercent >= 10.0)
+        val clear = saved > 0 && averageLagMs <= 70 && droppedPercent <= 1.0
         busyWindows = if (busy) busyWindows + 1 else 0
         clearWindows = if (clear) clearWindows + 1 else 0
-        // React to sustained pressure faster than recovery, ignoring short flush and GOP spikes.
-        if (busyWindows >= 2) {
+        if (busyWindows >= 2 || sustained) {
             targetBitrate = (applied * 4 / 5).coerceAtLeast(bitrates.first)
-            busyWindows = 0
-        } else if (clearWindows >= 5) {
+        } else if (clearWindows >= 15 && now >= increaseAfter) {
             targetBitrate = (applied + bitrates.last / 10).coerceAtMost(bitrates.last)
-            clearWindows = 0
         }
+        if (targetBitrate != applied) resetLoad()
     }
 }

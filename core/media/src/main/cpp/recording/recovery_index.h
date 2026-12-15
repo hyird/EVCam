@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <unistd.h>
 #include <vector>
 
@@ -23,6 +24,9 @@ struct RecoverySample {
     bool sync;
     uint32_t size, fingerprint;
 };
+
+// 完整记录、记录间 EOF、截断或非法记录、可重试的系统故障。
+enum class RecoveryRead { Ready, End, Damaged, Error };
 
 namespace index {
 
@@ -52,15 +56,16 @@ inline bool writeAll(int fd, const void* data, size_t size) {
     return true;
 }
 
-inline bool readAll(int fd, void* data, size_t size) {
+inline RecoveryRead readAll(int fd, void* data, size_t size) {
     auto* bytes = static_cast<uint8_t*>(data);
     while (size) {
         const ssize_t count = TEMP_FAILURE_RETRY(read(fd, bytes, size));
-        if (count <= 0) return false;
+        if (count < 0) return RecoveryRead::Error;
+        if (!count) return bytes == data ? RecoveryRead::End : RecoveryRead::Damaged;
         bytes += count;
         size -= count;
     }
-    return true;
+    return RecoveryRead::Ready;
 }
 
 inline uint32_t fingerprint(const uint8_t* data, size_t size, uint32_t hash = 2166136261u) {
@@ -95,18 +100,27 @@ inline bool writeRecoveryHeader(int fd, bool hevc, int width, int height,
            index::writeAll(fd, csd1, len1);
 }
 
-inline bool readRecoveryHeader(int fd, RecoveryHeader& result) {
+inline RecoveryRead readRecoveryHeader(int fd, RecoveryHeader& result) {
     uint32_t header[6];
-    if (!index::readAll(fd, header, sizeof(header)) || header[0] != index::kMagic ||
-        header[1] > 1 || !index::validFormat(header[1], header[2], header[3], header[4], header[5]))
-        return false;
+    auto status = index::readAll(fd, header, sizeof(header));
+    if (status != RecoveryRead::Ready) return status;
+    if (header[0] != index::kMagic || header[1] > 1 ||
+        !index::validFormat(header[1], header[2], header[3], header[4], header[5]))
+        return RecoveryRead::Damaged;
     result.hevc = header[1];
     result.width = header[2];
     result.height = header[3];
-    result.csd0.resize(header[4]);
-    result.csd1.resize(header[5]);
-    return index::readAll(fd, result.csd0.data(), result.csd0.size()) &&
-           index::readAll(fd, result.csd1.data(), result.csd1.size());
+    try {
+        result.csd0.resize(header[4]);
+        result.csd1.resize(header[5]);
+    } catch (const std::bad_alloc&) {
+        errno = ENOMEM;
+        return RecoveryRead::Error;
+    }
+    status = index::readAll(fd, result.csd0.data(), result.csd0.size());
+    if (status == RecoveryRead::Ready)
+        status = index::readAll(fd, result.csd1.data(), result.csd1.size());
+    return status == RecoveryRead::End ? RecoveryRead::Damaged : status;
 }
 
 inline constexpr size_t kRecoverySampleRecordBytes = 20;
@@ -138,12 +152,14 @@ inline bool writeRecoverySample(int fd, int64_t ptsUs, bool sync, const uint8_t*
            index::writeAll(fd, encoded, sizeof(encoded));
 }
 
-inline bool readRecoverySample(int fd, RecoverySample& result) {
+inline RecoveryRead readRecoverySample(int fd, RecoverySample& result) {
     uint32_t sample[5];
-    if (!index::readAll(fd, sample, sizeof(sample)) || sample[1] > INT32_MAX || sample[2] > 1 ||
-        sample[3] <= 4 || sample[3] > index::kMaxSample) return false;
+    const auto status = index::readAll(fd, sample, sizeof(sample));
+    if (status != RecoveryRead::Ready) return status;
+    if (sample[1] > INT32_MAX || sample[2] > 1 || sample[3] <= 4 || sample[3] > index::kMaxSample)
+        return RecoveryRead::Damaged;
     result = {(static_cast<int64_t>(sample[1]) << 32) | sample[0], sample[2] != 0, sample[3], sample[4]};
-    return true;
+    return RecoveryRead::Ready;
 }
 
 inline bool toAnnexB(uint8_t* data, const RecoverySample& sample) {

@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,7 +26,8 @@ object AppLog {
     private const val CURRENT_SESSION_LOG = "current_session.log"
     private const val PREVIOUS_SESSION_LOG = "previous_session.log"
     private val lock = Any()
-    private val buffer = ArrayList<String>()
+    private val buffer = SessionLog(MAX_BUFFER_LINES)
+    @Volatile private var nativeLog: NativeLogInput? = null
     private val logIo = Dispatchers.IO.limitedParallelism(1)
     private val appScope = CoroutineScope(SupervisorJob() + logIo)
     private val saves = Channel<Unit>(Channel.CONFLATED)
@@ -62,19 +64,38 @@ object AppLog {
         i(tag, "perf $operation=${elapsedMs}ms$suffix")
     }
 
+    // Called once when the media library loads. No frame thread calls Java.
+    fun attachNativeLog(fd: Int) {
+        val input = NativeLogInput(fd) {
+            appScope.launch {
+                delay(100) // Coalesce startup and four-camera bursts.
+                synchronized(fileLock) { nativeLog?.drain(buffer::append) }
+                nativeLog?.listen()
+                saveToPersistentLog()
+            }
+        }
+        nativeLog = input
+        input.listen()
+    }
+
     fun saveToPersistentLog() {
         saves.trySend(Unit)
     }
 
-    private fun persistNow(context: Context): List<String> = synchronized(fileLock) {
-        val file = currentSession(context)
-        val snapshot = synchronized(lock) { buffer.toList() }
-        if (file != null && snapshot.isNotEmpty()) writeLines(file, snapshot)
-        snapshot
+    private fun persistNow(context: Context) = synchronized(fileLock) {
+        // Include packets that arrived before a manual export or crash but whose
+        // readiness callback has not run yet.
+        nativeLog?.drain(buffer::append)
+        val file = currentSession(context) ?: return@synchronized
+        runCatching { buffer.persist(file) }.onFailure {
+            Log.w("AppLog", "write log failed: ${file.absolutePath}", it)
+        }
+        Unit
     }
 
     suspend fun collectCurrentLogs(context: Context): List<String> = withContext(logIo) {
-        val snapshot = persistNow(context)
+        persistNow(context)
+        val snapshot = buffer.snapshot()
         val nativeLogcat = captureProcessLogcat()
         if (snapshot.isEmpty() && nativeLogcat.isEmpty()) return@withContext emptyList()
         ensureActive()
@@ -112,8 +133,13 @@ object AppLog {
         }
         if (!process.waitFor(2, TimeUnit.SECONDS)) {
             process.destroy()
+            emptyList()
+        } else if (process.exitValue() != 0) {
+            emptyList()
+        } else {
+            // Native diagnostics already have their own session copy.
+            lines.filterNot { it.contains(" EVCamMedia:") || it.contains("Logcat needs root privileges") }
         }
-        lines
     }.getOrElse { error ->
         Log.w("AppLog", "capture process logcat failed", error)
         emptyList()
@@ -131,12 +157,7 @@ object AppLog {
         if (!shouldBuffer) return
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
         val line = "$timestamp ${levelLabel(level)}/$tag: $message"
-        synchronized(lock) {
-            buffer.add(line)
-            if (buffer.size > MAX_BUFFER_LINES) {
-                buffer.subList(0, buffer.size - MAX_BUFFER_LINES).clear()
-            }
-        }
+        buffer.append(line)
     }
 
     // Guarded by fileLock: the crash handler can run before the first dispatch to logIo.

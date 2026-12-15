@@ -37,6 +37,11 @@ class GopOrder {
 public:
     static constexpr int kFrames = 30;
 
+    // Hantro 运行时请求同步帧可能只返回 TRAIL_R，单路切段也必须等待硬件周期 IDR。
+    static int periodicFrames(std::string_view codecName) {
+        return codecName.starts_with("OMX.hantro.") ? kFrames : 0;
+    }
+
     // MediaCodec converts seconds to frames using the configured rate hint.
     // Hantro HEVC counts the intervening frames, excluding the IDR itself.
     // Hantro AVC uses the full period. Check the actual output on every reuse.

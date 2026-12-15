@@ -101,12 +101,65 @@ class RecordingProgressTest {
         assertEquals(50_000_000, writer.tick(200))
         assertEquals(40_000_000, writer.tick(200))
         assertEquals(30.0, writer.progress.fps, 0.001)
+        repeat(30) { assertEquals(40_000_000, writer.tick(30)) }
+        assertEquals(45_000_000, writer.tick(30))
+        repeat(30) { assertEquals(45_000_000, writer.tick(30)) }
+        assertEquals(50_000_000, writer.tick(30))
         repeat(20) { writer.tick(200) }
         assertEquals(16_000_000, writer.progress.targetBitrate)
-        repeat(4) { assertEquals(16_000_000, writer.tick(30)) }
-        assertEquals(21_000_000, writer.tick(30))
-        repeat(40) { writer.tick(30) }
-        assertEquals(50_000_000, writer.progress.targetBitrate)
+    }
+
+    @Test fun twoBriefLowFpsBurstsDoNotCauseSixRateChangesIn39Seconds() {
+        val writer = Writer(16_000_000..22_600_000)
+        for (second in -1..39) {
+            val rate = when (second) {
+                -1, 0 -> writer.tick(49, count = 16, lost = 1)
+                21, 22 -> writer.tick(36, count = 18, lost = 1)
+                5, 13, 31, 34 -> writer.tick(100)
+                else -> writer.tick(30)
+            }
+            assertEquals("second=$second", 22_600_000, rate)
+            if (second == 0) assertEquals(6.25, writer.progress.droppedPercent, 0.001)
+        }
+    }
+
+    @Test fun rollingLossUsesTotalFramesAndRequiresFreshPressureAfterEachReduction() {
+        val writer = Writer(16_000_000..22_600_000)
+        assertEquals(22_600_000, writer.tick(40, lost = 1))
+        // 4/81 < 5%，但每秒百分比的算术平均值超过 5%。
+        repeat(3) { assertEquals(22_600_000, writer.tick(40, count = 17, lost = 1)) }
+        assertEquals(18_080_000, writer.tick(40, count = 18, lost = 1))
+        repeat(3) { assertEquals(18_080_000, writer.tick(40, count = 18, lost = 1)) }
+        assertEquals(16_000_000, writer.tick(40, count = 18, lost = 1))
+    }
+
+    @Test fun singleBurstCannotTriggerALateReductionAsTheWindowSlides() {
+        val writer = Writer(16_000_000..22_600_000)
+        repeat(3) { writer.tick(30) }
+        assertEquals(22_600_000, writer.tick(30, count = 18, lost = 6))
+        repeat(4) { assertEquals(22_600_000, writer.tick(30, count = 12)) }
+    }
+
+    @Test fun lateConfirmationStartsANewCooldownForEachRecoveryStep() {
+        val writer = Writer(16_000_000..22_600_000)
+        repeat(2) { writer.tick(200) }
+        repeat(30) { assertEquals(18_080_000, writer.tick(30, applied = 22_600_000)) }
+        // 第一次不匹配满 30 秒时已确认，不能回退到旧基准，也不能借用等待期上调。
+        repeat(30) { assertEquals(18_080_000, writer.tick(30)) }
+        assertEquals(20_340_000, writer.tick(30))
+        repeat(30) { assertEquals(20_340_000, writer.tick(30)) }
+        assertEquals(22_600_000, writer.tick(30))
+    }
+
+    @Test fun refusedIncreaseRebasesOnTheAppliedRateAndNeedsFreshClearWindows() {
+        val writer = Writer(16_000_000..22_600_000)
+        repeat(2) { writer.tick(200) }
+        repeat(31) { writer.tick(30) }
+        assertEquals(20_340_000, writer.progress.targetBitrate)
+        repeat(30) { assertEquals(20_340_000, writer.tick(30, applied = 18_080_000)) }
+        assertEquals(18_080_000, writer.tick(30, applied = 18_080_000))
+        repeat(14) { assertEquals(18_080_000, writer.tick(30)) }
+        assertEquals(20_340_000, writer.tick(30))
     }
 
     @Test fun dropsAlsoReduceTargetButUnconfirmedChangesAreNotCompounded() {
@@ -118,6 +171,17 @@ class RecordingProgressTest {
         assertEquals(32_000_000, writer.progress.targetBitrate)
     }
 
+    @Test fun persistentRefusalKeepsRecordingAndFreshPressureCanRequestAgain() {
+        val writer = Writer(16_000_000..24_000_000)
+        repeat(2) { writer.tick(200) }
+        assertEquals(19_200_000, writer.progress.targetBitrate)
+        repeat(30) { assertEquals(19_200_000, writer.tick(200, applied = 24_000_000)) }
+        assertEquals(24_000_000, writer.tick(200, applied = 24_000_000))
+        assertEquals(RecordingPhase.RECORDING, writer.progress.phase)
+        assertEquals(24_000_000, writer.tick(200))
+        assertEquals(19_200_000, writer.tick(200))
+    }
+
     @Test fun lowInputRateIsNotOverloadAndIdleTimeDoesNotCountAsRecovery() {
         val writer = Writer()
         repeat(6) { assertEquals(50_000_000, writer.tick(0, count = 5)) }
@@ -125,9 +189,11 @@ class RecordingProgressTest {
         writer.tick(250, count = 0)
         assertEquals(50_000_000, writer.tick(200))
         assertEquals(40_000_000, writer.tick(200))
-        repeat(4) { writer.tick(30) }
-        writer.tick(0, count = 0)
-        assertEquals(40_000_000, writer.tick(30))
+        repeat(30) { writer.tick(100) }
+        repeat(14) { writer.tick(30) }
+        assertEquals(40_000_000, writer.tick(0, count = 0))
+        repeat(14) { assertEquals(40_000_000, writer.tick(30)) }
+        assertEquals(45_000_000, writer.tick(30))
     }
 
     @Test fun usesWholeWindowsAndIgnoresIsolatedSpikesAndModeratePressure() {

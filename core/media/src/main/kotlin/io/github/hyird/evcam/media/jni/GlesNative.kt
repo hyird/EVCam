@@ -11,12 +11,16 @@ import kotlinx.coroutines.withContext
 internal object GlesNative {
     val isLoaded = try {
         System.loadLibrary("evcam_media")
+        val reader = openLogReader()
+        if (reader >= 0) AppLog.attachNativeLog(reader)
+        else AppLog.w("EVCamMedia", "Failed to open native diagnostic channel")
         true
     } catch (error: UnsatisfiedLinkError) {
         AppLog.e("EVCamMedia", "Cannot load the media library", error)
         false
     }
 
+    private external fun openLogReader(): Int
     external fun create(): Long
     external fun release(handle: Long)
     external fun configure(handle: Long, main: Boolean, blindSpot: Boolean, profiles: FloatArray): Boolean
@@ -41,6 +45,7 @@ internal object GlesNative {
         listener: PlaybackCacheMaintainer.SegmentListener,
         dual: Boolean = false,
     ): Boolean
+    external fun probePublication(directory: String): Boolean
     external fun prepareStorage(
         directory: String, bitrate: Int, durationMs: Long, reserved: Long, measuredBytesPerSecond: Long,
         remainingMs: Long, latest: String?,

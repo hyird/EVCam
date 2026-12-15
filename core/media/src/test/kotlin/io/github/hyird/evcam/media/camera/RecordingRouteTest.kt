@@ -22,6 +22,33 @@ class RecordingRouteTest {
         assertEquals(USB, route.target(102))
     }
 
+    @Test fun publishFailureSurvivesSettingsRefreshAndDefersSameDriveBeyondNextSegment() {
+        val route = RecordingRoute(USB)
+        route.publicationFailed(usb, 100)
+        assertEquals(INTERNAL, route.target(300_100))
+        route.refresh(USB)
+        assertEquals(usb.directory, route.excludedDirectory(300_101))
+        val other = RecordingTarget(USB, File("/storage/USB2/Android/data/app/recordings"))
+        assertFalse(route.publicationVerified(other))
+        assertEquals(usb.directory, route.excludedDirectory(599_999))
+        assertEquals(null, route.excludedDirectory(600_100))
+        assertEquals(USB, route.target(600_100))
+        assertTrue(route.publicationVerified(usb))
+        assertFalse(route.publicationVerified(usb))
+    }
+
+    @Test fun repeatedProbeFailureRenewsCooldownWithoutBlockingNonUsbDestinations() {
+        val route = RecordingRoute(USB)
+        route.publicationFailed(usb, 0)
+        assertEquals(USB, route.target(600_000))
+        route.publicationFailed(usb, 600_001)
+        assertEquals(INTERNAL, route.target(900_000))
+        route.refresh(PUBLIC_DCIM)
+        assertEquals(PUBLIC_DCIM, route.target(900_001))
+        route.refresh(USB)
+        assertEquals(usb.directory, route.excludedDirectory(900_002))
+    }
+
     @Test fun ejectCancelsPendingSwitchWithoutInterruptingTheInternalSegment() {
         val route = RecordingRoute(USB)
         assertFalse(route.eject("/storage/USB1", internal, usb, 500))

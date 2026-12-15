@@ -3,6 +3,7 @@
 #include "camera/camera_input.h"
 #include "encoder_surface.h"
 #include "frame_clock.h"
+#include "gpu_timing.h"
 #include "scene.h"
 #include "trace.h"
 #include "window_policy.h"
@@ -12,7 +13,6 @@
 #include <android/native_window.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
-#include <poll.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -43,6 +43,13 @@ struct Preview {
     bool coversScreen = true;
 };
 
+struct InputWindow {
+    int64_t startNs = 0;
+    unsigned attempts = 0, latched = 0, empty = 0, duplicate = 0, acquireErrors = 0;
+    unsigned ispReady = 0, ispQueued = 0, ispCpu = 0, ispDrop = 0;
+    int64_t queueMaxNs = 0, acquireMaxNs = 0, ispMaxNs = 0, importMaxNs = 0, jitterMaxNs = 0;
+};
+
 struct Camera {
     std::shared_ptr<ImageReaderHandle> input;
     HardwareBufferCache<std::shared_ptr<EglImageSlot>> imageCache;
@@ -50,12 +57,42 @@ struct Camera {
     uint64_t nextCacheMissWarn = 16;
     bool bufferFormatLogged = false;
     Clock::time_point nextFenceWarn{};
+    int64_t nextAcquireWarnNs = 0, lastLatchNs = 0;
+    InputWindow perf;
     std::shared_ptr<HardwareFrame> currentFrame;
     FrameClock clock;
     InputHealth health;
     LensUniforms blindSpot;
     std::atomic<int64_t> lastSensorNs{0};
     std::array<Preview, 2> previews;
+
+    void acquireError(int slot, int64_t nowNs, const char* operation, int status) {
+        if (nowNs < nextAcquireWarnNs) return;
+        setError("Camera %d %s failed (status=%d/0x%x)", slot, operation, status, static_cast<unsigned>(status));
+        nextAcquireWarnNs = nowNs + 5'000'000'000;
+    }
+
+    void report(int slot, int64_t nowNs, const char* reason) {
+        auto& timing = *input->timing;
+        const auto hal = timing.sensor.take(nowNs);
+        const auto reader = timing.reader.take(nowNs);
+        const auto failed = timing.failures.exchange(0, std::memory_order_relaxed);
+        const auto lost = timing.lost.exchange(0, std::memory_order_relaxed);
+        const auto merged = timing.merged.exchange(0, std::memory_order_relaxed);
+        const auto other = perf.attempts - perf.latched - perf.empty - perf.duplicate - perf.acquireErrors - perf.ispDrop;
+        logInfo("Input perf slot=%d id=%s %s windowMs=%" PRId64 " hal=%u sensorGapMaxUs=%" PRId64
+                " fail=%u lost=%u cb=%u cbGapMaxUs=%" PRId64 " merged=%u latch=%u empty=%u dup=%u acqErr=%u "
+                "otherDrop=%u ageMs(hal/cb/latch)=%" PRId64 "/%" PRId64 "/%" PRId64
+                " jitterMaxUs=%" PRId64 " queueMaxUs=%" PRId64 " acquireMaxUs=%" PRId64
+                " ispReady=%u ispGpu=%u ispCpu=%u ispDrop=%u ispSubmitMaxUs=%" PRId64 " importMaxUs=%" PRId64,
+                slot, input->cameraId.empty() ? "synthetic" : input->cameraId.c_str(), reason,
+                (nowNs - perf.startNs) / 1'000'000, hal.count, hal.maxGapUs, failed, lost,
+                reader.count, reader.maxGapUs, merged, perf.latched, perf.empty, perf.duplicate, perf.acquireErrors,
+                other, hal.ageMs, reader.ageMs, ageMs(nowNs, lastLatchNs), perf.jitterMaxNs / 1000,
+                perf.queueMaxNs / 1000, perf.acquireMaxNs / 1000, perf.ispReady, perf.ispQueued, perf.ispCpu, perf.ispDrop,
+                perf.ispMaxNs / 1000, perf.importMaxNs / 1000);
+        perf = {.startNs = nowNs};
+    }
 };
 
 const char* ahbFormatName(uint32_t format) {
@@ -93,6 +130,7 @@ struct Renderer::Impl {
     bool eglWaitSyncSupported = false;
     EGLSurface pbuffer = EGL_NO_SURFACE, current = EGL_NO_SURFACE;
     SceneProgram scene;
+    GpuTiming gpuTiming;
     std::shared_ptr<const LensTable> sharedLenses = std::make_shared<LensTable>();
     uint64_t lensRevision = 1;
     uint64_t nextFrameId = 1;
@@ -115,7 +153,10 @@ struct Renderer::Impl {
             }
             for (auto& preview : camera.previews) detach(preview.output);
         }
-        if (active) scene.release();
+        if (active) {
+            gpuTiming.release();
+            scene.release();
+        }
         if (current != EGL_NO_SURFACE) {
             eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             current = EGL_NO_SURFACE;
@@ -165,6 +206,7 @@ struct Renderer::Impl {
 
         for (int i = 0; i < kCameraCount; ++i) images[i].lensSlot = i;
         if (!scene.initialize(GL_TEXTURE_EXTERNAL_OES, clientVersion)) return false;
+        gpuTiming.initialize("preview");
         const auto* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
         const auto* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
         const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
@@ -359,6 +401,8 @@ bool Renderer::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
     camera.nextCacheMissWarn = 16;
     camera.bufferFormatLogged = false;
     camera.nextFenceWarn = {};
+    camera.nextAcquireWarnNs = camera.lastLatchNs = 0;
+    camera.perf = {.startNs = monotonicNs()};
     camera.currentFrame.reset();
     camera.input = std::move(input);
     camera.clock = {};
@@ -373,7 +417,10 @@ bool Renderer::destroyInput(int slot, const ImageReaderHandle* expected) {
     auto& r = *impl_;
     auto& camera = r.cameras[slot];
     if (expected && camera.input.get() != expected) return false;
-    if (camera.input) camera.input->disableListener();
+    if (camera.input) {
+        camera.input->disableListener();
+        camera.report(slot, monotonicNs(), "detach");
+    }
     camera.imageCache.clear();
     camera.currentFrame.reset();
     camera.input.reset();
@@ -399,15 +446,39 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
     if (!camera.input || !camera.input->reader || !r.images[slot].texture) return std::nullopt;
     if (r.current == EGL_NO_SURFACE && !r.makeCurrent(r.pbuffer)) return std::nullopt;
 
+    auto& perf = camera.perf;
+    ++perf.attempts;
+    const int64_t start = monotonicNs();
+    perf.queueMaxNs = std::max(perf.queueMaxNs, start - arrivalNs);
     AImage* rawImage = nullptr;
     int fenceFd = -1;
     const media_status_t status = AImageReader_acquireLatestImageAsync(
         camera.input->reader, &rawImage, &fenceFd);
-    if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return std::nullopt;
+    const int64_t acquired = monotonicNs();
+    perf.acquireMaxNs = std::max(perf.acquireMaxNs, acquired - start);
+    if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
+        ++perf.empty;
+        return std::nullopt;
+    }
     if (status != AMEDIA_OK || !rawImage) {
-        if (fenceFd >= 0) close(fenceFd);
-        if (rawImage) AImage_delete(rawImage);
-        setError("Camera %d acquireLatestImageAsync failed (%d)", slot, status);
+        if (rawImage) AImage_deleteAsync(rawImage, fenceFd);
+        else if (fenceFd >= 0) close(fenceFd);
+        ++perf.acquireErrors;
+        camera.acquireError(slot, acquired, "acquireLatestImageAsync", status);
+        return std::nullopt;
+    }
+
+    // Metadata does not require waiting for the pixels. Drop a repeated timestamp
+    // before allocating a HardwareFrame, queuing ISP waits or replacing a good image.
+    int64_t sensorNs = 0;
+    if (const auto result = AImage_getTimestamp(rawImage, &sensorNs); result != AMEDIA_OK) {
+        AImage_deleteAsync(rawImage, fenceFd);
+        camera.acquireError(slot, acquired, "AImage_getTimestamp", result);
+        return std::nullopt;
+    }
+    if (camera.currentFrame && sensorNs == camera.lastSensorNs.load(std::memory_order_relaxed)) {
+        ++perf.duplicate;
+        AImage_deleteAsync(rawImage, fenceFd);
         return std::nullopt;
     }
 
@@ -418,55 +489,63 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
     frame->id = r.nextFrameId++;
 
     const auto& ext = EglExt::get();
-    if (fenceFd >= 0) {
-        EGLSyncKHR sync = EGL_NO_SYNC_KHR;
-        if (r.nativeFenceSupported && ext.createSyncKHR && ext.destroySyncKHR) {
-            const EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fenceFd, EGL_NONE};
-            sync = ext.createSyncKHR(r.display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
-        }
-        if (sync != EGL_NO_SYNC_KHR) {
-            // EGL now owns fenceFd. Keep sync on HardwareFrame if GPU-waited so the
-            // independent encoder context also waits on the ISP fence without CPU stall.
-            frame->acquireSync = sync;
-            if (!(r.eglWaitSyncSupported && ext.waitSyncKHR &&
-                  ext.waitSyncKHR(r.display, sync, 0) == EGL_TRUE)) {
-                const auto waitStart = Clock::now();
-                if (ext.clientWaitSyncKHR) {
-                    ext.clientWaitSyncKHR(r.display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
-                                          2'000'000'000ULL);
-                }
-                const auto waitEnd = Clock::now();
-                const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                    waitEnd - waitStart).count();
-                if (waitUs >= 5'000 && waitEnd >= camera.nextFenceWarn) {
-                    logWarn("Camera %d ISP fence CPU clientWait: %" PRId64 " us", slot, waitUs);
-                    camera.nextFenceWarn = waitEnd + std::chrono::seconds(5);
-                }
-                ext.destroySyncKHR(r.display, std::exchange(frame->acquireSync, EGL_NO_SYNC_KHR));
-            }
-        } else {
-            const auto waitStart = Clock::now();
-            pollfd pfd{.fd = fenceFd, .events = POLLIN, .revents = 0};
-            TEMP_FAILURE_RETRY(poll(&pfd, 1, 2000));
+    const auto ispStart = fenceFd >= 0 ? monotonicNs() : 0;
+    const bool nativeFence = fenceFd >= 0 && r.nativeFenceSupported && ext.createSyncKHR && ext.destroySyncKHR;
+    if (nativeFence) {
+        // Already signalled: avoid an EGLSync allocation and redundant waits in
+        // both contexts. A pending fence still follows the GPU-side wait path.
+        const int error = pollAcquireFence(fenceFd, 0);
+        if (!error) {
+            close(std::exchange(fenceFd, -1));
+            ++perf.ispReady;
+        } else if (error != ETIMEDOUT) {
             close(fenceFd);
-            const auto waitEnd = Clock::now();
-            const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                waitEnd - waitStart).count();
-            if (waitUs >= 5'000 && waitEnd >= camera.nextFenceWarn) {
-                logWarn("Camera %d ISP fence poll fallback: %" PRId64 " us", slot, waitUs);
-                camera.nextFenceWarn = waitEnd + std::chrono::seconds(5);
+            ++perf.ispDrop;
+            camera.acquireError(slot, acquired, "ISP fence probe", error);
+            return std::nullopt;
+        }
+    }
+    if (nativeFence && fenceFd >= 0) {
+        // EGL takes ownership of fenceFd on import. Never poll or close it afterwards.
+        const EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fenceFd, EGL_NONE};
+        frame->acquireSync = ext.createSyncKHR(r.display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+        if (frame->acquireSync == EGL_NO_SYNC_KHR) {
+            ++perf.ispDrop;
+            camera.acquireError(slot, acquired, "eglCreateSyncKHR (ISP fence)", eglGetError());
+            return std::nullopt;
+        }
+        const auto result = waitForIsp(r.display, frame->acquireSync, r.eglWaitSyncSupported,
+                                       slot, camera.nextFenceWarn);
+        perf.ispMaxNs = std::max(perf.ispMaxNs, monotonicNs() - ispStart);
+        if (result == AcquireWait::Queued) ++perf.ispQueued;
+        else ++perf.ispCpu;
+        if (result == AcquireWait::Failed) {
+            ++perf.ispDrop;
+            return std::nullopt;
+        }
+        // Only a GPU-side wait needs repeating in the independent encoder context.
+        if (result == AcquireWait::Ready)
+            ext.destroySyncKHR(r.display, std::exchange(frame->acquireSync, EGL_NO_SYNC_KHR));
+    } else if (fenceFd >= 0) {
+        ++perf.ispCpu;
+        const int error = pollAcquireFence(fenceFd, kAcquireTimeoutMs);
+        close(fenceFd);
+        perf.ispMaxNs = std::max(perf.ispMaxNs, monotonicNs() - ispStart);
+        if (error) {
+            ++perf.ispDrop;
+            const auto now = Clock::now();
+            if (now >= camera.nextFenceWarn) {
+                logWarn("Camera %d dropping frame: ISP fence poll failed (%d)", slot, error);
+                camera.nextFenceWarn = now + std::chrono::seconds(5);
             }
+            return std::nullopt;
         }
     }
 
-    int64_t sensorNs = 0;
-    if (AImage_getTimestamp(rawImage, &sensorNs) != AMEDIA_OK) {
-        setError("Camera %d AImage_getTimestamp failed", slot);
-        return std::nullopt;
-    }
+    const int64_t importStart = monotonicNs();
     AHardwareBuffer* ahb = nullptr;
-    if (AImage_getHardwareBuffer(rawImage, &ahb) != AMEDIA_OK || !ahb) {
-        setError("Camera %d AImage_getHardwareBuffer failed", slot);
+    if (const auto result = AImage_getHardwareBuffer(rawImage, &ahb); result != AMEDIA_OK || !ahb) {
+        camera.acquireError(slot, acquired, "AImage_getHardwareBuffer", result);
         return std::nullopt;
     }
     if (!camera.bufferFormatLogged) {
@@ -486,14 +565,14 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
         }
         const EGLClientBuffer clientBuf = ext.getNativeClientBufferANDROID(ahb);
         if (!clientBuf) {
-            eglFailure("eglGetNativeClientBufferANDROID");
+            camera.acquireError(slot, acquired, "eglGetNativeClientBufferANDROID", eglGetError());
             return nullptr;
         }
         constexpr EGLint kImageAttrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
         const EGLImageKHR image = ext.createImageKHR(
             r.display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuf, kImageAttrs);
         if (image == EGL_NO_IMAGE_KHR) {
-            eglFailure("eglCreateImageKHR");
+            camera.acquireError(slot, acquired, "eglCreateImageKHR", eglGetError());
             return nullptr;
         }
         return std::make_shared<EglImageSlot>(r.display, image);
@@ -509,6 +588,12 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
     camera.currentFrame = std::move(frame);
     const auto timestamp = camera.clock.latch(sensorNs, arrivalNs);
     if (timestamp) {
+        ++perf.latched;
+        camera.lastLatchNs = monotonicNs();
+        perf.importMaxNs = std::max(perf.importMaxNs, camera.lastLatchNs - importStart);
+        // Sensor clocks need not match CLOCK_MONOTONIC. Measure excess delivery
+        // delay above FrameClock's estimated baseline, never absolute sensor age.
+        perf.jitterMaxNs = std::max(perf.jitterMaxNs, arrivalNs - *timestamp);
         camera.lastSensorNs.store(sensorNs, std::memory_order_release);
         camera.health.received(InputHealth::Time(std::chrono::nanoseconds(arrivalNs)));
         r.images[slot].online = true;
@@ -571,7 +656,14 @@ void Renderer::capture(CapturedInputs& bank) const {
 }
 
 bool Renderer::expireInput(int slot, InputHealth::Time now) {
-    if (!impl_->cameras[slot].health.expire(now)) return false;
+    auto& camera = impl_->cameras[slot];
+    if (!camera.input) return false;
+    const bool expired = camera.health.expire(now);
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    if (expired || ns - camera.perf.startNs >= 10'000'000'000) {
+        camera.report(slot, monotonicNs(), expired ? "expired" : "sample");
+    }
+    if (!expired) return false;
     impl_->images[slot].online = false;
     return true;
 }
@@ -610,7 +702,7 @@ bool Renderer::renderPreview(int slot, bool redraw) {
             const bool blind = preview.options.useBlindSpotFisheye;
             const auto& profile = blind ? camera.blindSpot : image.profile;
             const int lensSlot = blind ? kCameraCount + slot : slot;
-            r.scene.previewCamera(image.texture, preview.quad, lensSlot, profile);
+            r.gpuTiming.measure([&] { r.scene.previewCamera(image.texture, preview.quad, lensSlot, profile); });
         } else {
             r.scene.offlineBlit();
         }
@@ -623,7 +715,7 @@ bool Renderer::renderComposite() {
     ScopedTrace trace("EVCamRender::renderComposite");
     auto& r = *impl_;
     if (!r.begin(r.composite)) return false;
-    r.scene.render(r.images);
+    r.gpuTiming.measure([&] { r.scene.render(r.images); });
     return r.swap(r.composite);
 }
 

@@ -9,18 +9,11 @@
 #include <sys/resource.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <utility>
 
 namespace evcam {
 using namespace std::chrono_literals;
-namespace {
-
-int64_t nowNs() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-}  // namespace
 
 Compositor::Compositor() : thread_(&Compositor::run, this) {
     std::unique_lock lock(mutex_);
@@ -59,16 +52,17 @@ bool Compositor::invoke(const Command& command, bool redraw) {
     return result_;
 }
 
-void Compositor::signal(int slot) {
-    if (slot < 0 || slot >= kCameraCount) return;
+void Compositor::signal(const ImageReaderHandle& source) {
+    const int64_t arrival = monotonicNs();
+    source.timing->reader.record(arrival, arrival);
     std::scoped_lock lock(mutex_);
-    if (stopping_ || !loop_) return;
-    const unsigned bit = 1u << slot;
-    const int64_t arrival = nowNs();
-    if (!(pending_.dirty & bit)) pending_.arrivalNs[slot] = arrival;
-    pending_.dirty |= bit;
+    if (stopping_ || !loop_ || source.compositor.load(std::memory_order_acquire) != this) return;
+    if (!pending_.queue(source.slot, arrival)) {
+        source.timing->merged.fetch_add(1, std::memory_order_relaxed);
+        return;  // The first callback already scheduled this input.
+    }
     if (const auto waitUntil = coalescer_.deadlineNs(
-            pending_.dirty, published_.online, pending_.arrivalNs, arrival)) {
+            pending_.dirty, published_.online, pending_.firstNs, arrival)) {
         coalesceDeadline_ = Clock::time_point(std::chrono::nanoseconds(*waitUntil));
         loop_->arm(std::min(inputDeadline_, coalesceDeadline_), true);
         return;
@@ -170,7 +164,7 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
         return false;
     }
     fault_ = std::make_shared<RecordingFault>();
-    const auto start = nowNs();
+    const auto start = monotonicNs();
     auto writer = SegmentWriter::start(config, std::move(finalized), fault_);
     if (!writer) return false;
 
@@ -203,7 +197,7 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
         return true;
     });
     if (attached) {
-        const auto startupMs = (nowNs() - start) / 1'000'000;
+        const auto startupMs = (monotonicNs() - start) / 1'000'000;
         logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d bitrate=%d hint=%d elapsed=%lldms",
                 config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0,
                 config.bitrate, config.rateHint, static_cast<long long>(startupMs));
@@ -218,7 +212,7 @@ std::string Compositor::recordingError() const {
 std::unique_ptr<RetiringRecording> Compositor::detachRecording() {
     if (!writer_) return nullptr;
     auto retired = std::make_unique<RetiringRecording>();
-    retired->stoppedNs = nowNs();
+    retired->stoppedNs = monotonicNs();
     const auto detach = [this, &retired] {
         counters_.recording = false;
         retired->encoder = std::move(encoder_);
@@ -238,17 +232,17 @@ void RetiringRecording::joinEncoder() {
 }
 
 void Compositor::releaseEncoder(RetiringRecording& retired) {
-    // EncoderSurface::run already cleared all banks and OES textures before exit.
+    // Join completed the GPU drain. Release remaining AImages before EGL teardown.
     retired.encoder.reset();
 }
 
 RecordingStage RetiringRecording::finish(int64_t timeoutMs) {
-    const auto producerMs = (nowNs() - stoppedNs) / 1'000'000;
+    const auto producerMs = (monotonicNs() - stoppedNs) / 1'000'000;
     writer->stop(timeoutMs);
     const auto& fault = writer->fault();
     const auto progress = writer->progress();
     logInfo("Recording stop: producer=%lld ms total=%lld ms dequeued=%lld written=%lld sync=%lld us rotate=%lld us fault=%d %s",
-            static_cast<long long>(producerMs), static_cast<long long>((nowNs() - stoppedNs) / 1'000'000),
+            static_cast<long long>(producerMs), static_cast<long long>((monotonicNs() - stoppedNs) / 1'000'000),
             static_cast<long long>(progress.dequeued), static_cast<long long>(progress.written),
             static_cast<long long>(progress.syncUs), static_cast<long long>(progress.rotationUs),
             static_cast<int>(fault.stage()), fault.message().c_str());
@@ -307,7 +301,7 @@ bool Compositor::dispatch(Renderer& renderer) {
     const auto now = Clock::now();
     const bool readyInputs = pending_.dirty && (redraw || encoderReady_ || now >= coalesceDeadline_);
     if (redraw || readyInputs || encoderReady_ || now >= inputDeadline_) {
-        const Inputs inputs = pending_;
+        const ArrivalBatch inputs = pending_;
         pending_.dirty = 0;
         coalesceDeadline_ = Clock::time_point::min();
         encoderReady_ = false;
@@ -315,7 +309,7 @@ bool Compositor::dispatch(Renderer& renderer) {
         const DrawOutcome outcome = draw(renderer, inputs, redraw, now);
         lock.lock();
         inputDeadline_ = outcome.nextInputDeadline;
-        if (outcome.latchedMask) coalescer_.consumed(outcome.latchedMask, inputs.arrivalNs);
+        if (outcome.latchedMask) coalescer_.consumed(outcome.latchedMask, inputs.latestNs);
         for (int i = 0; outcome.expiredMask && i < kCameraCount; ++i) {
             if (outcome.expiredMask & (1u << i)) coalescer_.forget(i);
         }
@@ -329,7 +323,7 @@ bool Compositor::dispatch(Renderer& renderer) {
     return true;
 }
 
-Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now) {
+Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch& inputs, bool redraw, Clock::time_point now) {
     ScopedTrace trace("EVCamRender::draw");
     const auto tickStart = Clock::now();
     DrawOutcome outcome;
@@ -338,7 +332,7 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
     for (int i = 0; i < kCameraCount; ++i) {
         const unsigned bit = 1u << i;
         if (inputs.dirty & bit) {
-            captures[i] = renderer.latch(i, inputs.arrivalNs[i]);
+            captures[i] = renderer.latch(i, inputs.latestNs[i]);
             if (captures[i]) {
                 ++counters_.latched[i];
                 outcome.latchedMask |= bit;
@@ -368,6 +362,8 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
     counters_.online = online;
     if (!online) mosaic_ = {};
     const auto captureNs = mosaic_.advance(captures);
+    if (outcome.latchedMask) ++tickStats_.fresh;
+    if (captureNs) ++tickStats_.mosaics;
 
     if (counters_.recording && (writer_->failed() || encoder_->failed())) counters_.recording = false;
     if (counters_.recording && online) {
@@ -377,12 +373,15 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
             input = *captureNs - startNs_;
             counters_.captureUs = *input / 1000;
             ++counters_.requested;
+            ++tickStats_.requests;
         }
+        const auto dropped = counters_.dropped;
         if (!encoder_->offer(renderer, input, *writer_, counters_.dropped)) {
             writer_->fault().record(RecordingStage::Capture, lastError());
             ++counters_.dropped;
             counters_.recording = false;
         }
+        tickStats_.drops += counters_.dropped - dropped;
     }
     const auto beforeComposite = Clock::now();
     if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
@@ -396,11 +395,28 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const Inputs& input
         if ((previews & (1u << i)) && renderer.renderPreview(i, redraw)) ++counters_.previews[i];
     }
     const auto tickEnd = Clock::now();
-    const auto totalUs = std::chrono::duration_cast<std::chrono::microseconds>(tickEnd - tickStart).count();
+    const auto us = [](Clock::duration d) -> int64_t {
+        return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+    };
+    const auto totalUs = us(tickEnd - tickStart);
+    const auto latchUs = us(afterLatch - tickStart);
+    const auto compositeUs = us(afterComposite - beforeComposite);
+    const auto previewUs = us(tickEnd - afterComposite);
+    auto& stats = tickStats_;
+    stats.latchMaxUs = std::max(stats.latchMaxUs, latchUs);
+    stats.offerMaxUs = std::max(stats.offerMaxUs, us(beforeComposite - afterLatch));
+    stats.compositeMaxUs = std::max(stats.compositeMaxUs, compositeUs);
+    stats.previewMaxUs = std::max(stats.previewMaxUs, previewUs);
+    if (const auto report = tickTiming_.record(tickEnd, tickEnd - tickStart)) {
+        logInfo("Render perf ticks=%u freshBatches=%u mosaics=%u requests=%u offerDrop=%u "
+                "tickP95Us=%" PRId64 " tickP99Us=%" PRId64 " maxUs=%" PRId64 " latchMaxUs=%" PRId64
+                " offerMaxUs=%" PRId64 " compositeMaxUs=%" PRId64 " previewMaxUs=%" PRId64,
+                report->count, stats.fresh, stats.mosaics, stats.requests, stats.drops,
+                report->p95Us, report->p99Us, report->maxUs, stats.latchMaxUs, stats.offerMaxUs,
+                stats.compositeMaxUs, stats.previewMaxUs);
+        stats = {};
+    }
     if (totalUs >= 33'000 && tickEnd >= nextSlowTickWarn_) {
-        const auto latchUs = std::chrono::duration_cast<std::chrono::microseconds>(afterLatch - tickStart).count();
-        const auto compositeUs = std::chrono::duration_cast<std::chrono::microseconds>(afterComposite - beforeComposite).count();
-        const auto previewUs = std::chrono::duration_cast<std::chrono::microseconds>(tickEnd - afterComposite).count();
         logWarn("Render tick slow: total=%lld us latch=%lld us composite=%lld us preview=%lld us dirty=0x%x online=0x%x",
                 static_cast<long long>(totalUs), static_cast<long long>(latchUs),
                 static_cast<long long>(compositeUs), static_cast<long long>(previewUs),

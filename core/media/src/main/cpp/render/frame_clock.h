@@ -9,7 +9,7 @@
 
 namespace evcam {
 
-// SurfaceTexture timestamps are monotonic within a camera, not necessarily comparable
+// Image timestamps are monotonic within a camera, not necessarily comparable
 // across cameras. Track the minimum observed transport delay with slew limiting so
 // first-frame Looper jitter cannot permanently skew cross-camera timestamps.
 class FrameClock {
@@ -30,6 +30,22 @@ public:
 private:
     static constexpr int64_t kMaxDriftNs = 500'000'000;
     int64_t previousNs_ = -1, offsetNs_ = 0;
+};
+
+// Keep the first wake deadline fixed, but pair acquireLatestImageAsync with
+// the newest callback. A burst must not backdate capture PTS or input health.
+struct ArrivalBatch {
+    unsigned dirty = 0;
+    std::array<int64_t, kCameraCount> firstNs{}, latestNs{};
+
+    bool queue(int slot, int64_t arrivalNs) {
+        const unsigned bit = 1u << slot;
+        latestNs[slot] = arrivalNs;
+        if (dirty & bit) return false;
+        firstNs[slot] = arrivalNs;
+        dirty |= bit;
+        return true;
+    }
 };
 
 // Multi-channel automotive deserializers deliver same-exposure frames across
@@ -89,7 +105,7 @@ private:
 };
 
 // Only a newly latched sensor timestamp extends the deadline. A callback by
-// itself can be stale or refer to a failed updateTexImage.
+// itself can be stale or refer to a failed acquisition.
 class InputHealth {
 public:
     using Clock = std::chrono::steady_clock;

@@ -1,17 +1,159 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include "recording/bitrate_control.h"
 #include "recording/gop_order.h"
+#include "recording/recording_health.h"
 #include "recording/segment_timeline.h"
 #include "render/frame_handoff.h"
 
 #include <cassert>
+#include <chrono>
 #include <thread>
 
 namespace {
+using namespace std::chrono_literals;
+using evcam::writer::BitrateControl;
+using Change = BitrateControl::Result;
 using evcam::writer::GopOrder;
 using evcam::writer::SegmentTimeline;
 constexpr int group = GopOrder::kFrames;
 constexpr uint8_t avcIdr[] = {0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x65, 0x88};
 constexpr uint8_t avcP[] = {0, 0, 1, 0x41, 0x80};
 constexpr uint8_t hevcIdr[] = {0, 0, 1, 0x40, 1, 0x80, 0, 0, 0, 1, 0x26, 1, 0x80};
+
+void bitrateRetriesAllocationAndCodecRejectionWithoutEarlyAcknowledgement() {
+    BitrateControl bitrate(20'000'000);
+    std::chrono::steady_clock::time_point time{};
+    int preparations = 0, calls = 0;
+    const auto poll = [&] {
+        return bitrate.poll(2, [&](int target) {
+            assert(target == 16'000'000);
+            return ++preparations > 1;
+        }, [&](int lane) {
+            assert(bitrate.applied() == 20'000'000);
+            assert(lane == (calls == 2 ? 1 : 0));
+            return ++calls > 1;
+        }, [&] { return time; }).result;
+    };
+    bitrate.request(16'000'000);
+    assert(poll() == Change::Retry && calls == 0);
+    time += 249ms;
+    assert(poll() == Change::Idle && preparations == 1);
+    time += 1ms;
+    assert(poll() == Change::Retry && calls == 1);
+    time += 499ms;
+    assert(poll() == Change::Idle && preparations == 2);
+    time += 1ms;
+    assert(poll() == Change::Applied && calls == 3 && bitrate.applied() == 16'000'000);
+    time += 10s;
+    assert(poll() == Change::Idle && preparations == 3);
+}
+
+void newerBitrateSupersedesBackoffAndInFlightRequests() {
+    BitrateControl bitrate(20'000'000);
+    const auto now = [] { return std::chrono::steady_clock::time_point{}; };
+    int requested = 0;
+    const auto prepare = [&](int target) { requested = target; return true; };
+    bitrate.request(16'000'000);
+    assert(bitrate.poll(1, prepare, [](int) { return false; }, now).result == Change::Retry);
+    bitrate.request(18'000'000);
+    const auto accepted = bitrate.poll(1, prepare, [&](int) {
+        bitrate.request(19'000'000);
+        return true;
+    }, now);
+    assert(accepted.result == Change::Applied && requested == 18'000'000 && bitrate.applied() == requested);
+    assert(bitrate.poll(1, prepare, [](int) { return true; }, now).result == Change::Applied);
+    assert(requested == 19'000'000 && bitrate.applied() == requested);
+}
+
+void bitrateFailureIsBoundedAndPartialAcceptanceIsFatal() {
+    for (bool superseded : {false, true}) {
+        BitrateControl bitrate(20'000'000);
+        std::chrono::steady_clock::time_point time{};
+        int attempts = 0;
+        const auto poll = [&] {
+            return bitrate.poll(1, [](int) { return true; }, [&](int) {
+                if (++attempts == 4 && superseded) bitrate.request(18'000'000);
+                return attempts > 4;
+            }, [&] { return time; }).result;
+        };
+        bitrate.request(16'000'000);
+        for (int i = 0; i < 3; ++i) {
+            assert(poll() == Change::Retry);
+            time += 2s;
+        }
+        assert(poll() == (superseded ? Change::Idle : Change::Exhausted));
+        assert(bitrate.applied() == 20'000'000);
+        if (superseded) {
+            assert(poll() == Change::Applied && bitrate.applied() == 18'000'000);
+        } else {
+            time += 10s;
+            assert(poll() == Change::Idle && attempts == 4);
+        }
+    }
+
+    BitrateControl dual(20'000'000);
+    dual.request(16'000'000);
+    const auto partial = dual.poll(2, [](int) { return true; }, [](int lane) { return lane == 0; },
+                                   [] { return std::chrono::steady_clock::time_point{}; });
+    assert(partial.result == Change::Partial && dual.applied() == 20'000'000);
+}
+
+void periodicRotationWaitsForAnActualGopAfterTheLastIdr() {
+    using Action = SegmentTimeline::Action;
+    const auto period = GopOrder::periodicFrames("OMX.hantro.video.encoder.hevc");
+    // 提示 30 fps，实际 10 fps。边界前最后一帧是 IDR，超时 2.5 秒时仅收到 26 帧。
+    SegmentTimeline timeline(0, 60'000, 30, period);
+    assert(timeline.next(0, true).action == Action::Start);
+    assert(timeline.next(59'900'000, true).action == Action::Append);
+    for (int i = 1; i < group; ++i) {
+        const auto sample = timeline.next(59'900'000 + i * 100'000LL, false);
+        assert(sample.action == Action::Append && !sample.requestSync && !sample.syncOverdue);
+    }
+    auto missing = timeline;
+    assert(timeline.next(62'900'000, true).action == Action::Start);
+    assert(missing.next(62'900'000, false).syncOverdue);
+
+    // 周期跨越边界时，边界前已出的四帧也算在内，不能一律再等 30 帧。
+    SegmentTimeline starved(0, 60'000, 10, GopOrder::periodicFrames("OMX.hantro.video.encoder.avc"));
+    assert(starved.next(59'500'000, true).action == Action::Start);
+    for (int i = 1; i < group; ++i)
+        assert(!starved.next(59'500'000 + i * 100'000LL, false).syncOverdue);
+    assert(starved.next(62'500'000, false).syncOverdue);
+
+    SegmentTimeline ordinary(0, 60'000, 10, GopOrder::periodicFrames("other.hevc"));
+    assert(ordinary.next(59'900'000, true).action == Action::Start);
+    for (int i = 1; i <= 25; ++i)
+        assert(!ordinary.next(59'900'000 + i * 100'000LL, false).syncOverdue);
+    assert(ordinary.next(62'500'000, false).syncOverdue);
+}
+
+void waitingForIdrSurvivesEmptyPollsButNotStorageOrDrain() {
+    using Stage = evcam::RecordingStage;
+    evcam::MuxActivity activity;
+    SegmentTimeline timeline(0, 60'000, 10);
+    assert(activity.reported() == Stage::Codec);
+    for (int i = 0; i <= 50; ++i) {
+        const auto sample = timeline.next(i * 100'000LL, evcam::writer::startsWithIdr(avcP, false));
+        activity.waitForIdr(sample.action == SegmentTimeline::Action::Skip);
+        activity.enter(Stage::Codec);
+        assert(activity.reported() == Stage::Keyframe && activity.operation() == Stage::Codec);
+    }
+    for (Stage operation : {Stage::Index, Stage::Sync, Stage::Write, Stage::Drain}) {
+        activity.enter(operation);
+        assert(activity.reported() == operation && activity.operation() == operation);
+        activity.enter(Stage::Codec);
+        assert(activity.reported() == Stage::Keyframe);
+    }
+    const auto first = timeline.next(5'100'000, evcam::writer::startsWithIdr(avcIdr, false));
+    assert(first.action == SegmentTimeline::Action::Start);
+    activity.waitForIdr(first.action == SegmentTimeline::Action::Skip);
+    activity.enter(Stage::Write);
+    activity.enter(Stage::Codec);
+    assert(activity.reported() == Stage::Codec);
+}
 
 void periodicIdrsAlignWithEveryLaneReuse() {
     // Measured rates include 27 (HEVC) and 29 (AVC), where truncation
@@ -151,6 +293,11 @@ void concurrentReuseKeepsIrregularCaptureTimes() {
 }  // namespace
 
 int main() {
+    bitrateRetriesAllocationAndCodecRejectionWithoutEarlyAcknowledgement();
+    newerBitrateSupersedesBackoffAndInFlightRequests();
+    bitrateFailureIsBoundedAndPartialAcceptanceIsFatal();
+    periodicRotationWaitsForAnActualGopAfterTheLastIdr();
+    waitingForIdrSurvivesEmptyPollsButNotStorageOrDrain();
     periodicIdrsAlignWithEveryLaneReuse();
     onlyIndependentSyncSamplesCanOpenAGroup();
     congestedLanesCannotOverwriteUnfinishedGroups();

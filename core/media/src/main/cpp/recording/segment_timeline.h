@@ -34,8 +34,11 @@ public:
         bool syncOverdue;
     };
 
-    SegmentTimeline(int64_t startWallMs, int64_t durationMs, int fps)
-        : startWallMs_(startWallMs), durationMs_(durationMs), frameMs_((999LL + fps) / fps) {}
+    SegmentTimeline(int64_t startWallMs, int64_t durationMs, int fps, int periodicFrames = 0)
+        : startWallMs_(startWallMs), durationMs_(durationMs), frameMs_((999LL + fps) / fps),
+          periodicFrames_(periodicFrames) {}
+
+    bool periodicOnly() const { return periodicFrames_ > 0; }
 
     // Called only after next() has selected the opening sync sample.
     void setDurationAtStart(int64_t durationMs) {
@@ -54,6 +57,9 @@ public:
 
     Sample next(int64_t elapsedUs, bool sync) {
         const int64_t wallMs = startWallMs_ + elapsedUs / 1000;
+        // 边界前的 IDR 也会重启硬件周期；相机断流和帧率提示都不能代替实际出帧数。
+        if (sync) framesUntilIdr_ = periodicFrames_;
+        else if (framesUntilIdr_ > 0) --framesUntilIdr_;
         if (sync && wallMs >= boundaryMs_) {
             // Skip missed buckets after a stall, without drifting by the keyframe delay.
             alignBoundary(wallMs);
@@ -65,7 +71,7 @@ public:
         }
 
         // Request one frame early. A codec may ignore the request or respond too early.
-        const bool request = wallMs >= requestMs_;
+        const bool request = !periodicOnly() && wallMs >= requestMs_;
         if (request) requestMs_ = wallMs + 500;
         if (firstUs_ < 0) return {Action::Skip, wallMs, 0, request, false};
 
@@ -73,7 +79,8 @@ public:
         if (wallMs >= boundaryMs_) {
             if (overdueSinceUs_ < 0) overdueSinceUs_ = elapsedUs;
             ++overdueSamples_;
-            overdue = overdueSamples_ >= kOverdueMinSamples && elapsedUs - overdueSinceUs_ >= kOverdueUs;
+            overdue = framesUntilIdr_ == 0 && overdueSamples_ >= kOverdueMinSamples &&
+                      elapsedUs - overdueSinceUs_ >= kOverdueUs;
         }
         return {Action::Append, wallMs, clock_.next(elapsedUs - firstUs_), request, overdue};
     }
@@ -88,6 +95,8 @@ private:
     const int64_t startWallMs_;
     int64_t durationMs_;
     const int64_t frameMs_;
+    const int periodicFrames_;
+    int framesUntilIdr_ = 0;
     Mp4Clock clock_;
     static constexpr int kOverdueMinSamples = 15;
     static constexpr int64_t kOverdueUs = 2'500'000;

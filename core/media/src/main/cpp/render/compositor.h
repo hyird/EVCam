@@ -5,6 +5,7 @@
 #include "render_loop.h"
 #include "renderer.h"
 #include "watermark.h"
+#include "window_policy.h"
 
 #include <array>
 #include <chrono>
@@ -53,7 +54,7 @@ public:
 
     bool ready() const { return ready_; }
     bool invoke(const Command& command, bool redraw = false);
-    void signal(int slot);
+    void signal(const ImageReaderHandle& source);
     bool bindInput(int slot, std::shared_ptr<ImageReaderHandle> input);
     void destroyInput(int slot, const ImageReaderHandle* expected = nullptr);
     int64_t inputTimestamp(int slot);
@@ -69,9 +70,9 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    struct Inputs {
-        unsigned dirty = 0;
-        std::array<int64_t, kCameraCount> arrivalNs{};
+    struct TickStats {
+        unsigned fresh = 0, mosaics = 0, requests = 0, drops = 0;
+        int64_t latchMaxUs = 0, offerMaxUs = 0, compositeMaxUs = 0, previewMaxUs = 0;
     };
     struct DrawOutcome {
         unsigned latchedMask = 0;
@@ -80,7 +81,7 @@ private:
     };
     void run();
     bool dispatch(Renderer& renderer);
-    DrawOutcome draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now);
+    DrawOutcome draw(Renderer& renderer, const ArrivalBatch& inputs, bool redraw, Clock::time_point now);
     void countPreview(Clock::time_point now);
 
     // Only synchronous commands transfer ownership. The control thread may
@@ -95,6 +96,8 @@ private:
     int64_t startNs_ = 0, fpsFrames_ = 0;
     Clock::time_point fpsStart_{};
     Clock::time_point nextSlowTickWarn_{};
+    SwapTiming tickTiming_;
+    TickStats tickStats_;
 
     std::mutex invokeMutex_;
     std::mutex mutex_;
@@ -104,7 +107,7 @@ private:
     const Command* command_ = nullptr;
     bool initialized_ = false, ready_ = false, stopping_ = false, result_ = false;
     bool commandRedraw_ = false, encoderReady_ = false;
-    Inputs pending_;
+    ArrivalBatch pending_;
     ArrivalCoalescer coalescer_;
     Clock::time_point inputDeadline_ = Clock::time_point::max();
     Clock::time_point coalesceDeadline_ = Clock::time_point::min();

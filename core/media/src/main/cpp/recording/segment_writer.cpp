@@ -1,5 +1,6 @@
 #include "segment_writer.h"
 
+#include "bitrate_control.h"
 #include "gop_order.h"
 #include "log.h"
 #include "playback/mp4.h"
@@ -105,7 +106,8 @@ struct SegmentWriter::Impl {
         : options{config.directory, config.segmentDurationMs, config.reservedBytes},
           finalized(std::move(finalized)), fault(fault), hevc(config.hevc), width(config.width), height(config.height),
           laneCount(config.dual ? 2 : 1), initialBitrate(config.bitrate), bitrate(config.bitrate),
-          timeline(config.startWallMs, config.segmentDurationMs, config.rateHint) {}
+          timeline(config.startWallMs, config.segmentDurationMs, config.rateHint,
+                   writer::GopOrder::periodicFrames(config.codecName)) {}
 
     ~Impl() { stop(kDefaultDrainMs); }
 
@@ -129,9 +131,10 @@ struct SegmentWriter::Impl {
     writer::SegmentFile file;
     std::atomic<int64_t> drainMs{-1};
     std::atomic<int64_t> dequeued{0}, written{0}, bytes{0}, lastWrittenPtsUs{-1};
-    std::atomic<int> segment{0}, bitrate, requestedBitrate{0};
+    std::atomic<int> segment{0};
+    writer::BitrateControl bitrate;
     std::atomic<bool> failed{false}, interrupted{false}, wantThumbnail{true};
-    std::atomic<Stage> stage{Stage::Codec};
+    MuxActivity activity;
     std::atomic<int64_t> ioUs{0}, syncUs{0}, rotationUs{0}, remainingMs{-1}, observedBytesPerSecond{0};
     std::mutex thumbnailMutex;
     std::vector<uint8_t> currentThumbnail;
@@ -154,7 +157,7 @@ struct SegmentWriter::Impl {
     std::size_t segMaxQueueDepth = 0, segMaxQueueBytes = 0;
     Clock::time_point nextQueueFullWarn{}, nextSlowIoWarn{};
 
-    void enter(Stage value) { stage.store(value, std::memory_order_relaxed); }
+    void enter(Stage value) { activity.enter(value); }
 
     bool fail(Stage at) {
         fault->record(at, lastError());
@@ -210,10 +213,7 @@ struct SegmentWriter::Impl {
     }
 
     bool start(const RecordingConfig& config) {
-        // Hantro VC8000E OMX drivers emit non-IDR TRAIL_R slices on runtime
-        // request-sync, wasting bitrate while failing closed-GOP cuts; rely on
-        // its native 30-frame periodic hardware IDR cadence instead.
-        if (!config.dual && !config.codecName.starts_with("OMX.hantro.")) {
+        if (!config.dual && !timeline.periodicOnly()) {
             syncRequest.reset(AMediaFormat_new());
             if (!syncRequest) {
                 setError("Cannot allocate sync request");
@@ -288,7 +288,7 @@ struct SegmentWriter::Impl {
         return true;
     }
 
-    bool storageError() { return fail(stage.load(std::memory_order_relaxed)); }
+    bool storageError() { return fail(activity.operation()); }
 
     bool flushIndex() {
         if (!indexBuffered) return true;
@@ -339,8 +339,11 @@ struct SegmentWriter::Impl {
             return storageError();
         }
         const auto publishStart = Clock::now();
-        if (!file.publish()) {
-            setError("Cannot publish MP4 in %s: %s", options.directory.c_str(), strerror(errno));
+        const auto publication = file.publish();
+        if (!publication) {
+            setError("Cannot publish MP4 in %s: op=%s errno=%d (%s) renameat2Errno=%d linkatErrno=%d",
+                     options.directory.c_str(), publication.operation, publication.error, strerror(publication.error),
+                     publication.renameError, publication.linkError);
             return storageError();
         }
         const auto publishMs = elapsedUsSince(publishStart) / 1000;
@@ -353,17 +356,21 @@ struct SegmentWriter::Impl {
         if (totalMs >= 500 || segMaxSyncUs >= 150'000) {
             logWarn("Segment finalized #%d %s: samples=%u size=%" PRId64 "KB dur=%" PRId64 "ms kbps=%" PRId64
                     " stop=%" PRId64 "ms validate=%" PRId64 "ms publish=%" PRId64 "ms total=%" PRId64 "ms"
-                    " maxWrite=%" PRId64 "ms maxSync=%" PRId64 "ms maxQueue=%zu/%zuKB",
+                    " maxWrite=%" PRId64 "ms maxSync=%" PRId64 "ms maxQueue=%zu/%zuKB"
+                    " op=%s renameat2Errno=%d linkatErrno=%d",
                     segment.load() + 1, fileName, segmentSamples, segmentBytes >> 10, durMs, kbps,
                     stopMs, validateMs, publishMs, totalMs, segMaxWriteUs / 1000, segMaxSyncUs / 1000,
-                    segMaxQueueDepth, segMaxQueueBytes >> 10);
+                    segMaxQueueDepth, segMaxQueueBytes >> 10, publication.operation,
+                    publication.renameError, publication.linkError);
         } else {
             logInfo("Segment finalized #%d %s: samples=%u size=%" PRId64 "KB dur=%" PRId64 "ms kbps=%" PRId64
                     " stop=%" PRId64 "ms validate=%" PRId64 "ms publish=%" PRId64 "ms total=%" PRId64 "ms"
-                    " maxWrite=%" PRId64 "ms maxSync=%" PRId64 "ms maxQueue=%zu/%zuKB",
+                    " maxWrite=%" PRId64 "ms maxSync=%" PRId64 "ms maxQueue=%zu/%zuKB"
+                    " op=%s renameat2Errno=%d linkatErrno=%d",
                     segment.load() + 1, fileName, segmentSamples, segmentBytes >> 10, durMs, kbps,
                     stopMs, validateMs, publishMs, totalMs, segMaxWriteUs / 1000, segMaxSyncUs / 1000,
-                    segMaxQueueDepth, segMaxQueueBytes >> 10);
+                    segMaxQueueDepth, segMaxQueueBytes >> 10, publication.operation,
+                    publication.renameError, publication.linkError);
         }
         std::vector<uint8_t> thumbnail;
         {
@@ -393,7 +400,7 @@ struct SegmentWriter::Impl {
             return false;
         }
         // Load may clear mid-segment. Reserve for a return to the starting target.
-        if (!preflight(options, std::max(initialBitrate, bitrate.load()),
+        if (!preflight(options, std::max(initialBitrate, bitrate.applied()),
                        writer::observedRate(segmentBytes, elapsedUs - firstUs)))
             return storageError();
         return true;
@@ -410,7 +417,7 @@ struct SegmentWriter::Impl {
         const bool ready = rotating ? finishSegment(elapsedUs) : applyOptions(elapsedUs);
         if (!ready) return false;
         const int64_t expectedBytes = std::clamp<int64_t>(
-            (static_cast<int64_t>(bitrate.load()) * options.segmentDurationMs) / 8000,
+            (static_cast<int64_t>(bitrate.applied()) * options.segmentDurationMs) / 8000,
             1LL << 20, 512LL << 20);
         if (!file.create(options.directory, wallMs, expectedBytes)) {
             setError("Cannot stage MP4 in %s: %s", options.directory.c_str(), strerror(errno));
@@ -542,6 +549,8 @@ struct SegmentWriter::Impl {
         // emit TRAIL_R or open-GOP slices tagged with BUFFER_FLAG_KEY_FRAME.
         const bool idr = (info.flags & kSyncSample) && writer::startsWithIdr(payload, hevc);
         const auto sample = timeline.next(info.presentationTimeUs, idr);
+        if (sample.action != Timeline::Action::Append)
+            activity.waitForIdr(sample.action == Timeline::Action::Skip);
         ScopedTrace trace("EVCamMux::writeSample");
         if (syncRequest && sample.requestSync && drainMs.load() < 0) {
             const auto status = AMediaCodec_setParameters(lane.codec.get(), syncRequest.get());
@@ -550,10 +559,7 @@ struct SegmentWriter::Impl {
                 syncRequest.reset();
             }
         }
-        if (sample.action == Timeline::Action::Skip) {
-            enter(Stage::Keyframe);
-            return true;
-        }
+        if (sample.action == Timeline::Action::Skip) return true;
 
         const auto started = Clock::now();
         if (sample.action == Timeline::Action::Start) {
@@ -622,7 +628,7 @@ struct SegmentWriter::Impl {
             setError("Single encoder did not emit an IDR keyframe for segment rotation");
             return fail(Stage::Keyframe);
         }
-        enter(Stage::Codec);
+        enter(drainMs.load() < 0 ? Stage::Codec : Stage::Drain);
         if (sample.presentationUs >= nextEstimateUs) {
             observedBytesPerSecond.store(writer::observedRate(segmentBytes, sample.presentationUs),
                                          std::memory_order_relaxed);
@@ -634,25 +640,33 @@ struct SegmentWriter::Impl {
 
     // Both lanes share one live target, independent of the file rotation clock.
     bool applyBitrate() {
-        const int target = requestedBitrate.exchange(0);
-        if (target <= 0 || target == bitrate.load()) return true;
-        if (!bitrateRequest) bitrateRequest.reset(AMediaFormat_new());
-        if (!bitrateRequest) return true;
-        AMediaFormat_setInt32(bitrateRequest.get(), "video-bitrate", target);
-        const int previous = bitrate.load();
-        for (int i = 0; i < laneCount; ++i) {
-            if (AMediaCodec_setParameters(lanes[i].codec.get(), bitrateRequest.get()) != AMEDIA_OK) {
-                if (i > 0) {
-                    setError("Parallel encoders could not agree on bitrate %d", target);
-                    return false;
-                }
-                logWarn("Cannot change video bitrate to %d; keeping %d", target, previous);
+        using Result = writer::BitrateControl::Result;
+        const auto change = bitrate.poll(laneCount, [this](int target) {
+            if (!bitrateRequest) bitrateRequest.reset(AMediaFormat_new());
+            if (!bitrateRequest) return false;
+            AMediaFormat_setInt32(bitrateRequest.get(), "video-bitrate", target);
+            return true;
+        }, [this](int lane) {
+            return AMediaCodec_setParameters(lanes[lane].codec.get(), bitrateRequest.get()) == AMEDIA_OK;
+        }, Clock::now);
+        switch (change.result) {
+            case Result::Idle:
                 return true;
-            }
+            case Result::Applied:
+                logInfo("Video bitrate adjusted to %d bps", change.target);
+                return true;
+            case Result::Retry:
+                logWarn("Cannot change video bitrate to %d; retrying", change.target);
+                return true;
+            case Result::Exhausted:
+                logWarn("Cannot change video bitrate to %d after retries; keeping %d",
+                        change.target, bitrate.applied());
+                return true;
+            case Result::Partial:
+                setError("Parallel encoders could not agree on bitrate %d", change.target);
+                break;
         }
-        bitrate = target;
-        logInfo("Video bitrate adjusted: %d->%d bps", previous, target);
-        return true;
+        return fail(Stage::Codec);
     }
 
     bool drain() {
@@ -667,7 +681,7 @@ struct SegmentWriter::Impl {
             }
             const int64_t timeout = drainMs.load();
             if (timeout < 0) {
-                if (requestedBitrate.load(std::memory_order_relaxed) && !applyBitrate()) return false;
+                if (!applyBitrate()) return false;
             } else if (!sentEos) {
                 enter(Stage::Drain);
                 deadline = steady_clock::now() + milliseconds(timeout);
@@ -695,8 +709,10 @@ struct SegmentWriter::Impl {
             }
 
             if (lane.queue.empty()) {
-                enter(Stage::Index);
-                if (!flushIndex()) return storageError();
+                if (indexBuffered) {
+                    enter(Stage::Index);
+                    if (!flushIndex()) return storageError();
+                }
                 enter(sentEos ? Stage::Drain : Stage::Codec);
                 if (laneCount == 2) {
                     const int peer = 1 - slot;
@@ -765,7 +781,7 @@ struct SegmentWriter::Impl {
     void run() {
         pthread_setname_np(pthread_self(), "EVCamMux");
         setpriority(PRIO_PROCESS, 0, -2);
-        if (!drain()) fail(stage.load(std::memory_order_relaxed));
+        if (!drain()) fail(activity.operation());
         if (indexBuffered && file.indexFd() >= 0) {
             writer::index::writeAll(file.indexFd(), indexBuffer.data(), std::exchange(indexBuffered, 0));
         } else {
@@ -828,13 +844,13 @@ RecordingFault& SegmentWriter::fault() const { return *impl_->fault; }
 WriterProgress SegmentWriter::progress() const {
     const auto& s = *impl_;
     const auto written = s.written.load();
-    return {s.stage.load(), s.dequeued.load(), written, s.bytes.load(), s.segment.load(), s.bitrate.load(),
+    return {s.activity.reported(), s.dequeued.load(), written, s.bytes.load(), s.segment.load(), s.bitrate.applied(),
             s.ioUs.load(), s.syncUs.load(), s.rotationUs.load(), s.remainingMs.load(),
             s.observedBytesPerSecond.load(), s.lastWrittenPtsUs.load()};
 }
 void SegmentWriter::interrupt() { impl_->interrupted = true; }
 
-void SegmentWriter::requestBitrate(int bitrate) { impl_->requestedBitrate = bitrate; }
+void SegmentWriter::requestBitrate(int bitrate) { impl_->bitrate.request(bitrate); }
 
 void SegmentWriter::configureNext(SegmentOptions options) {
     std::scoped_lock guard(impl_->optionsMutex);
