@@ -109,10 +109,9 @@
             android:visibility="gone" />
 
         <LinearLayout
+            android:id="@+id/time_row"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginHorizontal="50dp"
-            android:layout_marginTop="40dp"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             app:layout_constrainedWidth="true"
@@ -123,15 +122,10 @@
 
             <TextView
                 android:id="@+id/tv_datetime"
-                android:layout_width="500dp"
-                android:layout_height="62dp"
-                android:layout_weight="1"
-                android:autoSizeMaxTextSize="38sp"
-                android:autoSizeMinTextSize="10sp"
-                android:autoSizeStepGranularity="1sp"
-                android:autoSizeTextType="uniform"
-                android:maxLines="1"
-                android:textColor="@color/home_overlay_text" />
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top"
+                android:maxLines="1" />
 
             <LinearLayout
                 android:id="@+id/tv_recording_pill"

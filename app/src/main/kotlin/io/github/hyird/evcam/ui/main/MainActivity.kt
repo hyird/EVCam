@@ -4,10 +4,12 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -56,8 +58,20 @@ class MainActivity : AppCompatActivity() {
         previewBinder = MainPreviewBinder(binding) { service }
         recordingUi = MainRecordingUiController(binding, lifecycleScope)
         recordingUi.render(null)
-        TimeWatermark.applyStyle(binding.tvDatetime)
-        binding.tvDatetime.setHorizontallyScrolling(false)
+        binding.textureFront.addOnLayoutChangeListener { view, _, _, _, _, left, top, right, bottom ->
+            if (view.width <= 0 || view.height <= 0) return@addOnLayoutChangeListener
+            if (view.width == right - left && view.height == bottom - top) return@addOnLayoutChangeListener
+            val layout = TimeWatermark.Layout(view.width, view.height)
+            layout.applyStyle(binding.tvDatetime)
+            binding.timeRow.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                marginStart = layout.left
+                topMargin = layout.top
+            }
+            binding.tvDatetime.updateLayoutParams {
+                width = layout.labelWidth
+                height = layout.lineHeight
+            }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {

@@ -20,8 +20,10 @@ bool Watermark::initialize(const WatermarkAtlas& atlas, int clientVersion, int c
     cellHeight_ = atlas.metrics[0];
     spaceAdvance_ = atlas.metrics[1];
     padX_ = atlas.metrics[2];
+    originX_ = atlas.metrics[3];
+    originY_ = atlas.metrics[4];
     for (int i = 0; i < kGlyphCount; ++i) {
-        const int base = 3 + i * 3;
+        const int base = WatermarkAtlas::kHeaderCount + i * 3;
         glyphs_[i] = {atlas.metrics[base], atlas.metrics[base + 1], atlas.metrics[base + 2]};
     }
 
@@ -84,8 +86,8 @@ void Watermark::rebuildVertices(int64_t epochSeconds) {
 
     const float dx = 2.f / width_;
     const float dy = 2.f / height_;
-    float penX = static_cast<float>(width_ / 40);
-    const float top = 1.f - static_cast<float>(height_ / 36) * dy;
+    float penX = originX_;
+    const float top = 1.f - originY_ * dy;
     const float bottom = top - cellHeight_ * dy;
 
     std::size_t out = 0;
