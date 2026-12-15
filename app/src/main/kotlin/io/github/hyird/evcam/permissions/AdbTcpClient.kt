@@ -3,10 +3,7 @@ package io.github.hyird.evcam.permissions
 import android.util.Log
 import io.github.hyird.evcam.permissions.AdbProtocol.ADB_AUTH_RSAPUBLICKEY
 import io.github.hyird.evcam.permissions.AdbProtocol.A_AUTH
-import io.github.hyird.evcam.permissions.AdbProtocol.A_CLSE
-import io.github.hyird.evcam.permissions.AdbProtocol.A_OKAY
 import io.github.hyird.evcam.permissions.AdbProtocol.A_OPEN
-import io.github.hyird.evcam.permissions.AdbProtocol.A_WRTE
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -164,22 +161,7 @@ internal class AdbTcpClient(
         if (isCancelled() || Thread.currentThread().isInterrupted) throw InterruptedException()
         val localId = localIdCounter++
         sendMessage(A_OPEN, localId, 0, (serviceName + "\u0000").toByteArray(Charsets.UTF_8))
-        var streamOpen = true
-        while (streamOpen) {
-            val message = readMessage()
-            when (message.command) {
-                A_OKAY -> Unit
-                A_WRTE -> {
-                    sendMessage(A_OKAY, localId, message.arg0, null)
-                    message.data?.let { onChunk(String(it, Charsets.UTF_8)) }
-                }
-                A_CLSE -> {
-                    sendMessage(A_CLSE, localId, message.arg0, null)
-                    streamOpen = false
-                }
-                else -> streamOpen = false
-            }
-        }
+        AdbProtocol.readStream(requireNotNull(socketIn), requireNotNull(socketOut), localId, onChunk)
     }
 
     private fun connect(host: String, connectTimeoutMs: Int, readTimeoutMs: Int) {

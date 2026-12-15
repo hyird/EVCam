@@ -47,6 +47,34 @@ internal object AdbProtocol {
     private fun AdbMessage.isChallenge() =
         command == A_AUTH && arg0 == ADB_AUTH_TOKEN && data?.size == 20
 
+    /** 本连接串行执行命令。前一条命令迟到的关闭包不能结束当前命令。 */
+    fun readStream(input: InputStream, output: OutputStream, localId: Int, onChunk: (String) -> Unit) {
+        var remoteId = 0
+        while (true) {
+            val message = read(input)
+            if (message.command == A_CLSE && message.arg1 in 1 until localId) continue
+            if (message.arg1 != localId || message.arg0 == 0 || (remoteId != 0 && message.arg0 != remoteId)) {
+                throw IOException("ADB 响应与当前命令不匹配")
+            }
+            if (remoteId == 0) {
+                if (message.command != A_OKAY) throw IOException("ADB 未确认打开命令流")
+                remoteId = message.arg0
+                continue
+            }
+            when (message.command) {
+                A_WRTE -> {
+                    write(output, A_OKAY, localId, remoteId, null)
+                    message.data?.let { onChunk(String(it, Charsets.UTF_8)) }
+                }
+                A_CLSE -> {
+                    write(output, A_CLSE, localId, remoteId, null)
+                    return
+                }
+                else -> throw IOException("ADB 命令流收到意外响应")
+            }
+        }
+    }
+
     fun write(output: OutputStream, command: Int, arg0: Int, arg1: Int, data: ByteArray?) {
         val header = ByteBuffer.allocate(HEADER_LENGTH).order(ByteOrder.LITTLE_ENDIAN)
         header.putInt(command)
