@@ -1,0 +1,43 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace evcam {
+
+// Stable JNI codes. The active mux operation is not itself a failure.
+enum class RecordingStage : int64_t {
+    None = 0, Capture = 1, Present = 2, Codec = 3, Keyframe = 4,
+    Prepare = 5, Write = 6, Index = 7, Sync = 8, Publish = 9, Drain = 10,
+};
+
+// One generation, shared by Render, Encode and Mux. Publish the message once,
+// before the stage: cleanup errors must not overwrite the initiating fault.
+class RecordingFault {
+public:
+    void record(RecordingStage stage, const std::string& message) {
+        std::scoped_lock lock(mutex_);
+        if (stage_.load(std::memory_order_relaxed) != RecordingStage::None) return;
+        message_ = message;
+        stage_.store(stage, std::memory_order_release);
+    }
+
+    RecordingStage stage() const { return stage_.load(std::memory_order_acquire); }
+    std::string message() const { return stage() == RecordingStage::None ? std::string{} : message_; }
+
+private:
+    std::mutex mutex_;
+    std::atomic<RecordingStage> stage_{RecordingStage::None};
+    std::string message_;
+};
+
+struct WriterProgress {
+    RecordingStage stage = RecordingStage::None;
+    int64_t dequeued = 0, written = 0, bytes = 0, segment = 0, bitrate = 0;
+    int64_t ioUs = 0, syncUs = 0, rotationUs = 0;
+    int64_t remainingMs = -1, observedBytesPerSecond = 0;
+};
+
+}  // namespace evcam

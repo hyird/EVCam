@@ -5,6 +5,7 @@
 
 #include "playback/staging.h"
 #include "recording/recovery_index.h"
+#include "recording/recording_health.h"
 #include "recording/segment_budget.h"
 #include "recording/segment_file.h"
 #include "recording/segment_timeline.h"
@@ -25,6 +26,8 @@ void rotatesOnlyAtSyncWithoutDrifting() {
     assert(sample.action == Action::Skip && sample.requestSync);
     sample = timeline.next(230400, true);
     assert(sample.action == Action::Start && sample.wallMs == 55730 && sample.presentationUs == 0);
+    assert(timeline.remainingMs(sample.wallMs) == 4270);
+    assert(timeline.remainingMs(60301) == 0);
 
     // A keyframe just before the wall-clock boundary stays in the old file.
     sample = timeline.next(4460000, true);
@@ -82,15 +85,31 @@ void durationChangesFromTheOpeningSync() {
 }
 
 void budgetsActualRateWithoutExtrapolatingOneKeyframe() {
+    using evcam::writer::observedRate;
     using evcam::writer::spaceTarget;
-    const auto configured = spaceTarget(8000000, 60000, 0, 0, 0);
+    const auto configured = spaceTarget(8000000, 60000, 0, 0);
     assert(configured > 60000000);  // No rolling deletion still needs room to record.
-    assert(spaceTarget(8000000, 60000, 0, 5000000, 5000000) == configured);
-    assert(spaceTarget(8000000, 60000, 0, 2000000, 1000) == configured);
-    const auto measured = spaceTarget(8000000, 60000, 0, 10000000, 5000000);
+    assert(spaceTarget(8000000, 60000, 0, observedRate(5000000, 5000000)) == configured);
+    assert(spaceTarget(8000000, 60000, 0, observedRate(2000000, 1000)) == configured);
+    const auto rate = observedRate(10000000, 5000000);
+    const auto measured = spaceTarget(8000000, 60000, 0, rate);
     assert(measured > 120000000);
-    assert(spaceTarget(8000000, 60000, 1LL << 32, 10000000, 5000000) == measured + (1LL << 32));
+    assert(spaceTarget(8000000, 60000, 0, rate, 5000) == measured + 11250000);
+    assert(spaceTarget(8000000, 60000, 1LL << 32, rate) == measured + (1LL << 32));
     assert(spaceTarget(INT32_MAX, INT64_MAX, INT64_MAX, INT64_MAX, 1000000) == INT64_MAX);
+}
+
+void firstFailureBelongsToOneRecording() {
+    using evcam::RecordingFault;
+    using evcam::RecordingStage;
+    RecordingFault storage;
+    storage.record(RecordingStage::Sync, "volume removed");
+    storage.record(RecordingStage::Drain, "no EOS");
+    RecordingFault encoder;
+    assert(encoder.stage() == RecordingStage::None && encoder.message().empty());
+    encoder.record(RecordingStage::Codec, "unexpected output");
+    assert(storage.stage() == RecordingStage::Sync && storage.message() == "volume removed");
+    assert(encoder.stage() == RecordingStage::Codec && encoder.message() == "unexpected output");
 }
 
 void createMarker(const std::string& path, char value) {
@@ -283,6 +302,7 @@ int main() {
     presentationSurvivesMuxRoundingWithoutShiftingLaterFrames();
     durationChangesFromTheOpeningSync();
     budgetsActualRateWithoutExtrapolatingOneKeyframe();
+    firstFailureBelongsToOneRecording();
     preservesPriorAndConcurrentRecordings();
     collisionSkipsProtectedAndUnfinishedFiles();
     lateOrphanMarkerCannotBeInherited();

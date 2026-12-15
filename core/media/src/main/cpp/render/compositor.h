@@ -18,13 +18,28 @@ namespace evcam {
 
 struct WatermarkSource;
 
-struct Metrics {
+struct RenderCounters {
     std::array<int64_t, kCameraCount> latched{}, previews{};
     unsigned online = 0;
-    int64_t composite = 0, fpsMilli = 0;
-    int64_t requested = 0, rendered = 0, encoded = 0, dropped = 0, segment = 0;
-    int64_t bytes = 0, bitrate = 0;
-    bool recording = false, storageFailed = false;
+    int64_t composite = 0, fpsMilli = 0, requested = 0, dropped = 0;
+    bool recording = false;
+};
+
+struct Metrics : RenderCounters {
+    int64_t rendered = 0, gopRejected = 0, lateRejected = 0, backlogRejected = 0, gopWaitUs = 0;
+    RecordingStage fault = RecordingStage::None;
+    WriterProgress writer;
+};
+
+// Taken in one render command. The compositor must outlive the producer, but
+// not a delayed file close. Neither blocking join borrows the command slot.
+struct RetiringRecording {
+    ~RetiringRecording();
+    std::unique_ptr<SegmentWriter> writer;
+    std::unique_ptr<EncoderSurface> encoder;
+    int64_t stoppedNs = 0;
+    void joinEncoder();
+    RecordingStage finish(int64_t timeoutMs);
 };
 
 // One control coroutine borrows the synchronous command slot. The EGL owner
@@ -44,7 +59,9 @@ public:
     void destroyInput(int slot);
     bool setComposite(ANativeWindow* window);
     bool startRecording(const RecordingConfig& config, WatermarkSource source, SegmentWriter::Finalized finalized);
-    bool stopRecording(int64_t timeoutMs);
+    std::unique_ptr<RetiringRecording> detachRecording();
+    void releaseEncoder(RetiringRecording& retired);
+    std::string recordingError() const;
     void requestBitrate(int bitrate);
     void configureNext(SegmentOptions options);
     bool usingDirectory(const std::string& directory) const;
@@ -66,10 +83,10 @@ private:
     // read the writer's own synchronized state between commands.
     std::unique_ptr<SegmentWriter> writer_;
     std::unique_ptr<EncoderSurface> encoder_;
-    bool storageFailed_ = false;
+    std::shared_ptr<RecordingFault> fault_;
 
     // Render thread only.
-    Metrics counters_;
+    RenderCounters counters_;
     MosaicClock mosaic_;
     int64_t startNs_ = 0, fpsFrames_ = 0;
     Clock::time_point fpsStart_{};
@@ -82,7 +99,8 @@ private:
     bool initialized_ = false, ready_ = false, stopping_ = false, result_ = false;
     bool commandRedraw_ = false, encoderReady_ = false;
     Inputs pending_;
-    Metrics published_;
+    std::string commandError_;
+    RenderCounters published_;
     Clock::time_point lastPreview_{};
     std::thread thread_;
 };

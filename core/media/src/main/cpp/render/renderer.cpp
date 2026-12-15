@@ -3,20 +3,27 @@
 #include "encoder_surface.h"
 #include "frame_clock.h"
 #include "scene.h"
+#include "window_policy.h"
 
 #include <GLES2/gl2ext.h>
 #include <android/native_window.h>
 #include <android/surface_texture.h>
 
+#include <cinttypes>
+
 namespace evcam {
 namespace {
 
 using geometry::Quad;
+using Clock = std::chrono::steady_clock;
 
 struct Window {
     ANativeWindow* window = nullptr;
     EGLSurface surface = EGL_NO_SURFACE;
     bool started = false;
+    SurfaceRetry retry;
+    PreviewBackoff backoff;
+    SwapTiming timing;
 };
 
 struct Preview {
@@ -102,58 +109,106 @@ struct Renderer::Impl {
         return true;
     }
 
-    void detach(Window& output) {
-        if (!output.window) return;
+    void dropSurface(Window& output) {
+        if (output.surface == EGL_NO_SURFACE) return;
         if (current == output.surface && !makeCurrent(pbuffer)) {
             eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             current = EGL_NO_SURFACE;
         }
         eglDestroySurface(display, output.surface);
+        output.surface = EGL_NO_SURFACE;
+        output.started = false;
+    }
+
+    void detach(Window& output) {
+        if (!output.window) return;
+        dropSurface(output);
         ANativeWindow_release(output.window);
         output = {};
     }
 
     bool replace(Window& output, ANativeWindow* window) {
-        if (output.window == window) return true;
         if (!window) {
             detach(output);
             return true;
         }
+        if (output.window == window && output.surface != EGL_NO_SURFACE) return true;
         const EGLSurface surface = eglCreateWindowSurface(display, config, window, nullptr);
         if (surface == EGL_NO_SURFACE) return eglFailure("eglCreateWindowSurface");
         ANativeWindow_acquire(window);
         detach(output);
-        output = {window, surface, false};
+        output.window = window;
+        output.surface = surface;
         return true;
     }
 
+    bool failed(Window& output) {
+        dropSurface(output);
+        output.backoff = {};
+        // Retain only our acquired window lease, not the failed EGL binding.
+        // A hide, replacement or explicit release cancels recovery via detach().
+        if (!output.retry.failed(Clock::now())) detach(output);
+        return false;
+    }
+
     bool begin(Window& output) {
-        if (!makeCurrent(output.surface)) {
-            detach(output);
-            return false;
+        if (!output.window) return false;
+        if (output.surface == EGL_NO_SURFACE) {
+            if (!output.retry.ready(Clock::now())) {
+                output.timing.skip();
+                return false;
+            }
+            if (ANativeWindow_getWidth(output.window) <= 0 || ANativeWindow_getHeight(output.window) <= 0) {
+                detach(output);
+                return false;
+            }
+            output.surface = eglCreateWindowSurface(display, config, output.window, nullptr);
+            if (output.surface == EGL_NO_SURFACE) {
+                eglFailure("eglCreateWindowSurface");
+                return failed(output);
+            }
         }
+        if (!makeCurrent(output.surface)) return failed(output);
         if (!output.started) {
             // Camera arrivals drive rendering; do not wait an extra vsync per target.
-            eglSwapInterval(display, 0);
+            if (!eglSwapInterval(display, 0)) {
+                eglFailure("eglSwapInterval");
+                return failed(output);
+            }
             output.started = true;
         }
         EGLint w, h;
         if (!eglQuerySurface(display, output.surface, EGL_WIDTH, &w) ||
             !eglQuerySurface(display, output.surface, EGL_HEIGHT, &h)) {
             eglFailure("eglQuerySurface");
-            detach(output);
+            return failed(output);
+        }
+        if (w <= 0 || h <= 0) {
+            output.timing.skip();
             return false;
         }
-        if (w <= 0 || h <= 0) return false;
         glViewport(0, 0, w, h);
         return true;
     }
 
-    bool swap(Window& output) {
-        if (eglSwapBuffers(display, output.surface)) return true;
-        eglFailure("eglSwapBuffers");
-        detach(output);
-        return false;
+    bool swap(Window& output, int slot = -1, bool secondary = false) {
+        if (!glOk(slot < 0 ? "render composite" : "render camera preview")) return failed(output);
+        const auto start = Clock::now();
+        const bool presented = eglSwapBuffers(display, output.surface);
+        const auto end = Clock::now();
+        const auto elapsed = end - start;
+        if (const auto report = output.timing.record(end, elapsed)) {
+            const char* target = slot < 0 ? "composite" : secondary ? "secondary" : "primary";
+            logInfo("EGL swap %s slot=%d count=%u skips=%u p95Us=%" PRId64 " p99Us=%" PRId64 " maxUs=%" PRId64,
+                    target, slot, report->count, report->skips, report->p95Us, report->p99Us, report->maxUs);
+        }
+        if (!presented) {
+            eglFailure("eglSwapBuffers");
+            return failed(output);
+        }
+        output.retry.presented();
+        if (slot >= 0 && images[slot].online) output.backoff.presented(end, elapsed);
+        return true;
     }
 
 };
@@ -309,14 +364,23 @@ bool Renderer::hasPreview(int slot) const {
 
 bool Renderer::hasComposite() const { return impl_->composite.window != nullptr; }
 
-bool Renderer::renderPreview(int slot) {
+bool Renderer::renderPreview(int slot, bool redraw) {
     if (!validSlot(slot)) return false;
     auto& r = *impl_;
     auto& camera = r.cameras[slot];
+    const bool online = camera.health.online();
+    const auto now = Clock::now();
     bool drawn = false;
-    for (auto& preview : camera.previews) {
-        if (!preview.output.window || !r.begin(preview.output)) continue;
-        if (camera.health.online()) {
+    for (std::size_t i = 0; i < camera.previews.size(); ++i) {
+        auto& preview = camera.previews[i];
+        auto& output = preview.output;
+        if (!output.window) continue;
+        if (!output.backoff.admit(now, redraw, online)) {
+            output.timing.skip();
+            continue;
+        }
+        if (!r.begin(output)) continue;
+        if (online) {
             if (preview.quad.position != geometry::kScreen) glClear(GL_COLOR_BUFFER_BIT);
             const auto& image = r.images[slot];
             const auto& profile = preview.options.useBlindSpotFisheye ? camera.blindSpot : image.profile;
@@ -324,7 +388,7 @@ bool Renderer::renderPreview(int slot) {
         } else {
             r.scene.offline(geometry::kBlit);
         }
-        if (glOk("render camera preview") && r.swap(preview.output)) drawn = true;
+        if (r.swap(output, slot, i == 1)) drawn = true;
     }
     return drawn;
 }
@@ -333,7 +397,7 @@ bool Renderer::renderComposite() {
     auto& r = *impl_;
     if (!r.begin(r.composite)) return false;
     r.scene.render(r.images);
-    return glOk("render composite") && r.swap(r.composite);
+    return r.swap(r.composite);
 }
 
 }  // namespace evcam

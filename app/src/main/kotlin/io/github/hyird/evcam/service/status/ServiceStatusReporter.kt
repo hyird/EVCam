@@ -2,7 +2,7 @@ package io.github.hyird.evcam.service.status
 
 import android.os.SystemClock
 import io.github.hyird.evcam.domain.camera.CameraStatus
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.camera.CameraSnapshot
 import io.github.hyird.evcam.plugin.StatusBarContract
 import io.github.hyird.evcam.service.CameraForegroundService
 import kotlinx.coroutines.CoroutineScope
@@ -45,8 +45,10 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
         }
     }
 
-    fun publish(next: CameraStatus) {
-        if (!closed && next != current.camera) update(current.copy(camera = next))
+    fun publish(next: CameraSnapshot) {
+        if (closed) return
+        val camera = next.present()
+        if (camera != current.camera) update(current.copy(camera = camera))
     }
 
     private fun delivery(intervalMs: Long, emit: (RecordingUiState) -> Unit) = StatusDelivery(
@@ -54,9 +56,6 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
     )
 
     private fun update(next: RecordingUiState) {
-        if (current.camera.recording != next.camera.recording) {
-            PlaybackCacheMaintainer.setRecordingActive(next.camera.recording)
-        }
         current = next
         foreground?.offer(next)
         ui?.offer(next)
@@ -68,7 +67,6 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
         ui?.close()
         ui = null
         toasts.close()
-        PlaybackCacheMaintainer.setRecordingActive(false)
         foreground?.close() ?: return
         foreground = null
         notifications.close()

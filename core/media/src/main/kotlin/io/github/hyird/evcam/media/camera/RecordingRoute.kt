@@ -20,11 +20,12 @@ internal class RecordingRoute(preferred: StorageLocation) {
     fun target(now: Long): StorageLocation =
         if (preferred == StorageLocation.USB && now < usbRetryAt) StorageLocation.INTERNAL else preferred
 
+    fun affected(root: String, target: RecordingTarget): Boolean =
+        target.location == StorageLocation.USB && target.directory.startsWith(File(root))
+
     fun eject(root: String, current: RecordingTarget, pending: RecordingTarget, now: Long): Boolean {
-        val mount = File(root)
-        fun affected(target: RecordingTarget) = target.location == StorageLocation.USB && target.directory.startsWith(mount)
-        val stop = affected(current)
-        if (stop || affected(pending)) usbFailed(now)
+        val stop = affected(root, current)
+        if (stop || affected(root, pending)) usbFailed(now)
         return stop
     }
 }

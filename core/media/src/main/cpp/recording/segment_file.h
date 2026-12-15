@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <ctime>
 #include <fcntl.h>
-#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -71,15 +70,18 @@ public:
             auto candidate = name(suffix);
             auto staging = candidate + ".recording";
             auto index = staging + ".idx";
-            std::scoped_lock guard(stagingMutex());
             if (!absent(candidate) || !absent(candidate + ".lock")) {
                 if (errno == EEXIST) continue;
                 return false;
             }
+            if (!activateStaging(candidate)) continue;
             constexpr int flags = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC;
             fd_ = open(staging.c_str(), flags, 0644);
             if (fd_ < 0) {
-                if (errno == EEXIST) continue;
+                const int error = errno;
+                retireStaging(candidate);
+                if (error == EEXIST) continue;
+                errno = error;
                 return false;
             }
             struct stat identity{};
@@ -88,6 +90,7 @@ public:
                 const int error = errno;
                 if (matches(staging, identity)) unlink(staging.c_str());
                 close(std::exchange(fd_, -1));
+                retireStaging(candidate);
                 if (error == EEXIST) continue;
                 errno = error;
                 return false;
@@ -97,7 +100,6 @@ public:
             staging_ = std::move(staging);
             index_ = std::move(index);
             identity_ = identity;
-            activateStaging(path_);
             return true;
         }
         errno = EEXIST;
@@ -113,22 +115,13 @@ public:
     bool publish() {
         const bool closed = close(std::exchange(fd_, -1)) == 0;
         int error = errno;
-        bool installed = false;
         std::string target;
-        {
-            std::scoped_lock guard(stagingMutex());
-            if (closed) {
-                installed = matches(staging_, identity_) && publishExclusive(target);
-                error = errno;
-            }
-            retireStaging(path_);
-            if (installed) {
-                path_ = std::move(target);
-                removeIndex();
-            } else {
-                path_.clear();
-            }
-        }
+        const bool installed = closed && matches(staging_, identity_) && publishExclusive(target);
+        if (closed) error = errno;
+        if (installed) removeIndex();
+        retireStaging(path_);
+        if (installed) path_ = std::move(target);
+        else path_.clear();
         close(std::exchange(indexFd_, -1));
         if (installed) {
             // Persist the rename and index removal where directory sync is
@@ -193,13 +186,10 @@ private:
     void finish(bool retain) {
         if (fd_ < 0) return;
         close(std::exchange(fd_, -1));
-        {
-            std::scoped_lock guard(stagingMutex());
-            if (!retain && matches(staging_, identity_) && unlink(staging_.c_str()) == 0)
-                removeIndex();
-            retireStaging(path_);
-            path_.clear();
-        }
+        if (!retain && matches(staging_, identity_) && unlink(staging_.c_str()) == 0)
+            removeIndex();
+        retireStaging(path_);
+        path_.clear();
         close(std::exchange(indexFd_, -1));
     }
 

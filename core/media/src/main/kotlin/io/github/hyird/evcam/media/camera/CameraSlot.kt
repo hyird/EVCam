@@ -99,10 +99,9 @@ internal class CameraSlot(
                 // Record ownership before the cancellable dispatch back. close() joins
                 // this job and must see even a handle returned during cancellation.
                 camera = GlesNative.openCamera(spec.cameraId, output, inputConfig.minFps, inputConfig.maxFps)
+                if (camera == 0L) AppLog.e(TAG, "Cannot open ${spec.name}/${spec.cameraId}: ${GlesNative.getLastError()}")
             }
-            if (camera != 0L) {
-                advertisedFps = inputConfig.rateHint
-            } else AppLog.e(TAG, "Cannot open ${spec.name}/${spec.cameraId}: ${compositor.lastError()}")
+            if (camera != 0L) advertisedFps = inputConfig.rateHint
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: RuntimeException) {

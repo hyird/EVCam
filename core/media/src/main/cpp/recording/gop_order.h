@@ -50,12 +50,13 @@ public:
         return seconds;
     }
 
-    // Reuse a lane only after its previous output was fully drained.
-    // No raw frames queue here.
+    // A read-only hint for Render before capturing. Only Encode reserves an
+    // entry, so a concurrent final submission must still recheck the boundary.
+    bool canSubmit() const { return available(submitted_.load(std::memory_order_acquire)); }
+
     int submit(int64_t ptsUs) {
         const auto next = submitted_.load(std::memory_order_relaxed);
-        if (next % kFrames == 0 && next - completed_.load(std::memory_order_acquire) > kFrames)
-            return -1;
+        if (!available(next)) return -1;
         timestamps_[next % timestamps_.size()] = ptsUs;
         submitted_.store(next + 1, std::memory_order_release);
         return lane(next);
@@ -78,6 +79,10 @@ public:
     void complete() { completed_.fetch_add(1, std::memory_order_release); }
 
 private:
+    bool available(uint64_t next) const {
+        return next % kFrames != 0 || next <= completed_.load(std::memory_order_acquire) + kFrames;
+    }
+
     static int lane(uint64_t index) { return (index / kFrames) % 2; }
     std::array<int64_t, 2 * kFrames> timestamps_{};
     std::atomic<uint64_t> submitted_{0}, completed_{0};

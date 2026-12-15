@@ -1,0 +1,56 @@
+package io.github.hyird.evcam.media.camera
+
+import android.content.Context
+import io.github.hyird.evcam.media.jni.GlesNative
+import io.github.hyird.evcam.media.recording.RecordingMetrics
+import io.github.hyird.evcam.platform.log.AppLog
+import io.github.hyird.evcam.platform.storage.StoragePathHelper
+import io.github.hyird.evcam.platform.storage.StoragePathHelper.RecordingTarget
+import io.github.hyird.evcam.platform.storage.StoragePathHelper.StorageLocation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/** Snapshot inputs only. Never borrow the compositor or read a changing session on the I/O lane. */
+internal class StoragePreparation(
+    val target: RecordingTarget,
+    val checked: RecordingTarget?,
+    val writable: Boolean,
+    val ready: Boolean,
+) {
+    companion object {
+        // A removed drive can leave an uninterruptible system call behind. It
+        // must not hold the only permit needed to prepare internal storage.
+        private val removable = Dispatchers.IO.limitedParallelism(1)
+        private val local = Dispatchers.IO.limitedParallelism(1)
+
+        suspend fun prepare(
+            context: Context,
+            location: StorageLocation,
+            current: RecordingTarget?,
+            bitrate: Int,
+            durationMs: Long,
+            reserve: Long,
+            stats: RecordingMetrics?,
+            latest: File?,
+        ): StoragePreparation = withContext(
+            if (location == StorageLocation.USB || current?.location == StorageLocation.USB) removable else local,
+        ) {
+            val target = StoragePathHelper.recordingTarget(context, location)
+            val writable = current?.location != StorageLocation.USB || current.directory.canWrite()
+            ensureActive()
+            // Regular USB health probes do not trigger a scan. The writer still
+            // rechecks real free space immediately before opening the next MP4.
+            val ready = if (current != null && stats == null) true else {
+                val remaining = if (current == target) stats?.remainingMs ?: 0L else 0L
+                val latestPath = latest?.takeIf { it.parentFile == target.directory }?.absolutePath
+                GlesNative.prepareStorage(target.directory.absolutePath, bitrate, durationMs, reserve,
+                    stats?.observedBytesPerSecond ?: 0L, remaining, latestPath).also {
+                    if (!it) AppLog.w("RecordingStorage", GlesNative.getLastError())
+                }
+            }
+            StoragePreparation(target, current, writable, ready)
+        }
+    }
+}

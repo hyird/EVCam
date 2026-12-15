@@ -34,8 +34,11 @@ object PlaybackCacheMaintainer {
     /** Kept by the writer until EOS. The codec callback only posts, never touches storage. */
     internal class SegmentListener(context: Context) {
         private val app = context.applicationContext
+        @Volatile var latest: File? = null
+            private set
 
         fun onNativeSegmentFinalized(path: String) {
+            latest = File(path)
             if (segments.offer(path)) process.launch(index) {
                 val batch = segments.drain()
                 if (requests.attempt(false) { cache.segmentsFinalized(app, batch) }) {
@@ -51,7 +54,7 @@ object PlaybackCacheMaintainer {
         }
     }
 
-    fun setRecordingActive(active: Boolean) {
+    internal fun setRecordingActive(active: Boolean) {
         maintenance.recordingActive = active
     }
 

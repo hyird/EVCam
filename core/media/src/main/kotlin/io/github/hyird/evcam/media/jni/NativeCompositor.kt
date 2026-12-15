@@ -66,7 +66,8 @@ internal class NativeCompositor : AutoCloseable {
         GlesNative.configureNext(handle, directory.absolutePath, durationMs, reserve)
 
     fun usingDirectory(directory: File): Boolean = GlesNative.usingDirectory(handle, directory.absolutePath)
-    fun stopRecording(): Boolean = GlesNative.stopRecording(handle, 2_000L)
+    suspend fun stopRecording(released: () -> Unit) = GlesNative.stopRecording(handle, 2_000L, released)
+    fun recordingError() = GlesNative.recordingError(handle)
 
     // Borrowed until the next call. No per-frame JNI array allocation.
     fun metrics(): NativeMetricsSnapshot {

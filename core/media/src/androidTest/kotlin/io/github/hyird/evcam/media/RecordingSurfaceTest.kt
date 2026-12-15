@@ -22,6 +22,8 @@ import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
 import io.github.hyird.evcam.media.playback.PlaybackImages
 import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.EncodingProfiles
+import io.github.hyird.evcam.media.recording.RecordingStage
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -152,14 +154,18 @@ class RecordingSurfaceTest {
                     metrics.read(handle)
                     if (metrics.recording().renderedFrames == captures.size.toLong()) break
                     check(metrics.active && SystemClock.elapsedRealtime() < deadline) {
-                        "${metrics.recording()}: ${GlesNative.getLastError()}"
+                        "${metrics.recording()}: ${GlesNative.recordingError(handle)}"
                     }
                     SystemClock.sleep(2)
                 }
             }
-            check(GlesNative.stopRecording(handle, 2_000)) { GlesNative.getLastError() }
-            send(0, Color.BLUE)
-            expectPreview(Color.BLUE)
+            val result = runBlocking {
+                GlesNative.stopRecording(handle, 2_000) {
+                    send(0, Color.BLUE)
+                    expectPreview(Color.BLUE)
+                }
+            }
+            assertEquals(RecordingStage.NONE, result)
             val entry = NativePlayback.scan(arrayOf(output.absolutePath), photos = false).single()
             val file = File(entry.path)
             verifySamples(file, captures, profile)

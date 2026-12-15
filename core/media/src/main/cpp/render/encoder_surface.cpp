@@ -87,7 +87,7 @@ void EncoderSurface::releaseInputs() {
     }
 }
 
-bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t dequeued, int64_t& dropped) {
+bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer, int64_t& dropped) {
     const auto selection = frames_.select(ptsNs);
     if (selection.dropped) ++dropped;
     if (selection.retired) {
@@ -96,7 +96,21 @@ bool EncoderSurface::offer(Renderer& renderer, std::optional<int64_t> ptsNs, int
         eglDestroySyncKHR(display_, std::exchange(selection.retired->image.fence, EGL_NO_SYNC_KHR));
     }
     if (!selection.write) return true;
-    if (!backlog_.admit(selection.write->ptsNs, presented(), dequeued, extraFrames_)) {
+    if (extraFrames_) {
+        // Measure lost capture time, not time spent sleeping on Render (it never waits).
+        if (!writer.canSubmit()) {
+            if (blockedSinceNs_ < 0) blockedSinceNs_ = selection.write->ptsNs;
+            ++gopRejected_;
+            ++dropped;
+            return true;
+        }
+        if (blockedSinceNs_ >= 0) {
+            gopWaitUs_ += (selection.write->ptsNs - blockedSinceNs_) / 1000;
+            blockedSinceNs_ = -1;
+        }
+    }
+    if (!backlog_.admit(selection.write->ptsNs, presented(), writer.dequeuedSamples(), extraFrames_)) {
+        ++backlogRejected_;
         ++dropped;
         return true;
     }
@@ -171,6 +185,7 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const st
     }
 
     const bool started = current && initialize(env, source.type);
+    if (!started) writer.fault().record(RecordingStage::Present, lastError());
     {
         std::scoped_lock lock(initMutex_);
         ready_ = started;
@@ -200,6 +215,7 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const st
             return awaitFence(display_, std::exchange(frame.image.fence, EGL_NO_SYNC_KHR));
         };
         if (!frames_.consume(resume, submit, finish)) {
+            writer.fault().record(RecordingStage::Present, lastError());
             failed_ = true;
             resume();
         }
@@ -219,6 +235,8 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkSource source, const st
             env->ExceptionDescribe();
             env->ExceptionClear();
             setError("Recording watermark failed");
+            writer.fault().record(RecordingStage::Present, lastError());
+            failed_ = true;
         }
         source.vm->DetachCurrentThread();
     }

@@ -1,9 +1,9 @@
 #include "segment_writer.h"
 
 #include "log.h"
-#include "playback/storage.h"
 #include "recovery_index.h"
 #include "segment_budget.h"
+#include "segment_space.h"
 #include "segment_file.h"
 #include "segment_timeline.h"
 #include "gop_order.h"
@@ -13,7 +13,6 @@
 #include <media/NdkMediaFormat.h>
 #include <media/NdkMediaMuxer.h>
 #include <pthread.h>
-#include <sys/statvfs.h>
 
 #include <algorithm>
 #include <array>
@@ -53,6 +52,12 @@ using Extractor = std::unique_ptr<AMediaExtractor, Releaser<AMediaExtractor_dele
 using Codec = std::unique_ptr<AMediaCodec, Releaser<AMediaCodec_delete>>;
 using Window = std::unique_ptr<ANativeWindow, Releaser<ANativeWindow_release>>;
 using Timeline = writer::SegmentTimeline;
+using Stage = RecordingStage;
+using Clock = std::chrono::steady_clock;
+
+int64_t elapsedUsSince(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+}
 
 bool check(media_status_t status, const char* operation) {
     if (status == AMEDIA_OK) return true;
@@ -60,33 +65,11 @@ bool check(media_status_t status, const char* operation) {
     return false;
 }
 
-bool preflight(const SegmentOptions& options, int bitrate, const std::string& latest = {},
-               int64_t previousBytes = 0, int64_t elapsedUs = 0) {
-    const char* directory = options.directory.c_str();
-    struct stat attributes{};
-    struct statvfs space{};
-    if (stat(directory, &attributes) != 0 || access(directory, W_OK | X_OK) != 0 ||
-        statvfs(directory, &space) != 0) {
-        setError("Cannot access recording directory %s: %s", directory, strerror(errno));
-        return false;
-    }
-    if (!S_ISDIR(attributes.st_mode)) {
-        setError("Recording path is not a directory: %s", directory);
-        return false;
-    }
-    const int64_t target = writer::spaceTarget(bitrate, options.segmentDurationMs,
-                                               options.reservedBytes, previousBytes, elapsedUs);
-    const uint64_t blockSize = space.f_frsize ? space.f_frsize : space.f_bsize;
-    if (!blockSize) {
-        setError("Invalid filesystem block size in %s", directory);
-        return false;
-    }
-    const uint64_t blocks = 1 + (target - 1) / blockSize;
-    if (space.f_bavail >= blocks) return true;
-    if (options.reservedBytes > 0 && space.f_blocks >= blocks &&
-        cleanupStorage(options.directory, target, latest).available >= target) return true;
-    setError("Insufficient space in %s: need %lld bytes for reserve and next segment",
-             directory, static_cast<long long>(target));
+bool preflight(const SegmentOptions& options, int bitrate, int64_t observedRate = 0) {
+    const auto target = writer::spaceTarget(bitrate, options.segmentDurationMs, options.reservedBytes, observedRate);
+    if (writer::checkSpace(options.directory, target, false)) return true;
+    setError("Cannot reserve %lld bytes in %s: %s", static_cast<long long>(target),
+             options.directory.c_str(), strerror(errno));
     return false;
 }
 
@@ -114,9 +97,9 @@ bool validateSegment(int fd, int64_t mediaBytes) {
 }  // namespace
 
 struct SegmentWriter::Impl {
-    Impl(const RecordingConfig& config, Finalized finalized)
+    Impl(const RecordingConfig& config, Finalized finalized, const std::shared_ptr<RecordingFault>& fault)
         : options{config.directory, config.segmentDurationMs, config.reservedBytes},
-          finalized(std::move(finalized)), hevc(config.hevc), width(config.width), height(config.height),
+          finalized(std::move(finalized)), fault(fault), hevc(config.hevc), width(config.width), height(config.height),
           laneCount(config.dual ? 2 : 1), bitrate(config.bitrate),
           timeline(config.startWallMs, config.segmentDurationMs, config.rateHint) {}
 
@@ -126,6 +109,7 @@ struct SegmentWriter::Impl {
     SegmentOptions options;
     std::optional<SegmentOptions> pending;
     const Finalized finalized;
+    const std::shared_ptr<RecordingFault> fault;
     const bool hevc;
     const int width, height, laneCount;
     struct Lane {
@@ -140,7 +124,9 @@ struct SegmentWriter::Impl {
     std::atomic<int64_t> drainMs{-1};
     std::atomic<int64_t> dequeued{0}, written{0}, bytes{0};
     std::atomic<int> segment{0}, bitrate, requestedBitrate{0};
-    std::atomic<bool> failed{false}, storageFailed{false}, interrupted{false};
+    std::atomic<bool> failed{false}, interrupted{false};
+    std::atomic<Stage> stage{Stage::Codec};
+    std::atomic<int64_t> ioUs{0}, syncUs{0}, rotationUs{0}, remainingMs{-1}, observedBytesPerSecond{0};
 
     // From start through EOS, only the drain thread touches the following state.
     Timeline timeline;
@@ -153,7 +139,15 @@ struct SegmentWriter::Impl {
     std::array<Buffer, 2> csd{};
     Muxer muxer;
     ssize_t track = -1;
-    int64_t segmentBytes = 0, firstUs = 0, checkpointUs = 0;
+    int64_t segmentBytes = 0, firstUs = 0, checkpointUs = 0, nextEstimateUs = 0;
+
+    void enter(Stage value) { stage.store(value, std::memory_order_relaxed); }
+
+    bool fail(Stage at) {
+        fault->record(at, lastError());
+        failed.store(true);
+        return false;
+    }
 
     bool startCodec(const RecordingConfig& config, Lane& lane) {
         const char* mime = hevc ? kHevc : kAvc;
@@ -268,17 +262,15 @@ struct SegmentWriter::Impl {
         return true;
     }
 
-    bool storageError() {
-        storageFailed = true;
-        return false;
-    }
+    bool storageError() { return fail(stage.load(std::memory_order_relaxed)); }
 
     bool finishSegment(std::optional<int64_t> nextStartUs = std::nullopt) {
         if (!muxer) return true;
+        enter(Stage::Publish);
         const auto status = AMediaMuxer_stop(muxer.get());
         muxer.reset();
-        if (!check(status, "AMediaMuxer_stop") || !segmentBytes ||
-            !validateSegment(file.fd(), segmentBytes)) {
+        if (!segmentBytes) setError("Cannot publish an empty segment");
+        if (!check(status, "AMediaMuxer_stop") || !segmentBytes || !validateSegment(file.fd(), segmentBytes)) {
             file.retain();
             return storageError();
         }
@@ -286,34 +278,29 @@ struct SegmentWriter::Impl {
             setError("Cannot publish MP4 in %s: %s", options.directory.c_str(), strerror(errno));
             return storageError();
         }
-        // One notification delivers both the published path and any removals
-        // by preflight, even if there is insufficient space for the next file.
+        // Publish the completed file even when the next volume is unavailable.
         const bool ready = !nextStartUs || applyOptions(*nextStartUs);
         if (finalized) finalized(file.path());
         return ready;
     }
 
     bool applyOptions(int64_t elapsedUs) {
-        bool switched = false;
+        enter(Stage::Prepare);
         {
             std::scoped_lock guard(optionsMutex);
             if (pending) {
-                switched = pending->directory != options.directory;
                 if (pending->segmentDurationMs != options.segmentDurationMs &&
                     pending->segmentDurationMs > 0)
                     timeline.setDurationAtStart(pending->segmentDurationMs);
                 options = std::move(*pending);
                 pending.reset();
-            } else if (!segmentBytes) {
-                return true;  // The initial configuration already passed preflight.
             }
         }
         if (options.segmentDurationMs <= 0 || options.reservedBytes < 0) {
             setError("Invalid next segment settings");
             return false;
         }
-        const std::string empty;
-        if (!preflight(options, bitrate.load(), switched ? empty : file.path(), segmentBytes, elapsedUs - firstUs))
+        if (!preflight(options, bitrate.load(), writer::observedRate(segmentBytes, elapsedUs - firstUs)))
             return storageError();
         return true;
     }
@@ -335,14 +322,16 @@ struct SegmentWriter::Impl {
             setError("AMediaMuxer_new failed");
             return storageError();
         }
+        enter(Stage::Codec);
         track = AMediaMuxer_addTrack(next.get(), outputFormat.get());
         if (track < 0) {
             setError("AMediaMuxer_addTrack failed: %zd", track);
             return false;
         }
+        enter(Stage::Write);
         if (!check(AMediaMuxer_start(next.get()), "AMediaMuxer_start")) return storageError();
         muxer = std::move(next);
-        segmentBytes = checkpointUs = 0;
+        segmentBytes = checkpointUs = nextEstimateUs = 0;
         firstUs = elapsedUs;
         return true;
     }
@@ -379,11 +368,11 @@ struct SegmentWriter::Impl {
                      static_cast<long long>(info.presentationTimeUs));
             return false;
         }
-        // Credit each dequeued sample once, even if the timeline skips it.
+        // The validated access unit is now private. Reuse the codec lane before
+        // touching disk, without holding an output buffer or queuing another GOP.
         ++dequeued;
-        if (!writeSample(lane, info)) return false;
         if (laneCount == 2) order.complete();
-        return true;
+        return writeSample(lane, info);
     }
 
     bool writeSample(Lane& lane, AMediaCodecBufferInfo info) {
@@ -395,10 +384,20 @@ struct SegmentWriter::Impl {
                 syncRequest.reset();
             }
         }
-        if (sample.action == Timeline::Action::Skip) return true;
+        if (sample.action == Timeline::Action::Skip) {
+            enter(Stage::Keyframe);
+            return true;
+        }
 
-        if (sample.action == Timeline::Action::Start &&
-            !beginSegment(sample.wallMs, info.presentationTimeUs)) return false;
+        const auto started = Clock::now();
+        if (sample.action == Timeline::Action::Start) {
+            // Never pair a new segment index with the previous near-zero forecast.
+            remainingMs.store(-1, std::memory_order_relaxed);
+            const bool rotating = muxer != nullptr;
+            if (!beginSegment(sample.wallMs, info.presentationTimeUs)) return false;
+            if (rotating) rotationUs.store(elapsedUsSince(started), std::memory_order_relaxed);
+        }
+        enter(Stage::Write);
 
         info.offset = 0;
         info.presentationTimeUs = sample.presentationUs;
@@ -409,6 +408,7 @@ struct SegmentWriter::Impl {
         bytes += info.size;
         if (sample.action == Timeline::Action::Start && written.load() > 0) ++segment;
         ++written;
+        enter(Stage::Index);
         if (!writer::writeRecoverySample(file.indexFd(), info.presentationTimeUs, info.flags != 0,
                                          sampleData.data(), info.size)) {
             setError("Cannot append recovery index: %s", strerror(errno));
@@ -416,11 +416,22 @@ struct SegmentWriter::Impl {
         }
         // Catch deferred write errors and detached volumes during long segments.
         if (sample.presentationUs - checkpointUs >= kCheckpointUs) {
+            enter(Stage::Sync);
+            const auto checkpoint = Clock::now();
             if (!file.checkpoint()) {
                 setError("Cannot flush active recording: %s", strerror(errno));
                 return storageError();
             }
+            syncUs.store(elapsedUsSince(checkpoint), std::memory_order_relaxed);
             checkpointUs = sample.presentationUs;
+        }
+        ioUs.fetch_add(elapsedUsSince(started), std::memory_order_relaxed);
+        enter(Stage::Codec);
+        if (sample.presentationUs >= nextEstimateUs) {
+            observedBytesPerSecond.store(writer::observedRate(segmentBytes, sample.presentationUs),
+                                         std::memory_order_relaxed);
+            remainingMs.store(timeline.remainingMs(sample.wallMs), std::memory_order_relaxed);
+            nextEstimateUs = sample.presentationUs + 250'000;
         }
         return true;
     }
@@ -461,6 +472,7 @@ struct SegmentWriter::Impl {
             if (timeout < 0) {
                 if (requestedBitrate.load(std::memory_order_relaxed) && !applyBitrate()) return false;
             } else {
+                enter(Stage::Drain);
                 if (!sentEos) {
                     deadline = steady_clock::now() + milliseconds(timeout);
                     // The producer has joined. A short recording may never
@@ -524,35 +536,38 @@ struct SegmentWriter::Impl {
 
     void run() {
         pthread_setname_np(pthread_self(), "EVCamMux");
-        if (!drain()) failed.store(true);
+        if (!drain()) fail(stage.load(std::memory_order_relaxed));
         // Stop the producer even on a fatal drain error so EGL cannot block on
         // a full queue. A valid prefix can still be finalized after a codec error.
+        enter(Stage::Drain);
         for (int i = 0; i < laneCount; ++i) {
-            if (!check(AMediaCodec_stop(lanes[i].codec.get()), "AMediaCodec_stop")) failed.store(true);
+            if (!check(AMediaCodec_stop(lanes[i].codec.get()), "AMediaCodec_stop")) fail(Stage::Drain);
         }
-        if (!finishSegment()) failed.store(true);
+        finishSegment();
         file.discard();
         if (!failed.load() && !written.load()) {
             setError("Recording ended without a video sync sample");
-            failed.store(true);
+            fail(Stage::Keyframe);
         }
+        enter(Stage::None);
     }
 };
 
 std::unique_ptr<SegmentWriter> SegmentWriter::start(const RecordingConfig& config, Finalized finalized,
-                                                     bool& storageFailed) {
-    storageFailed = false;
+                                                     const std::shared_ptr<RecordingFault>& fault) {
     if (config.width <= 0 || config.height <= 0 || config.bitrate <= 0 || config.rateHint <= 0 ||
         config.segmentDurationMs <= 0 || config.startWallMs < 0 || config.reservedBytes < 0) {
         setError("Invalid recording configuration");
+        fault->record(Stage::Codec, lastError());
         return nullptr;
     }
-    auto impl = std::make_unique<Impl>(config, std::move(finalized));
-    if (!preflight(impl->options, config.bitrate)) {
-        storageFailed = true;
+    auto impl = std::make_unique<Impl>(config, std::move(finalized), fault);
+    // The storage task has prepared the initial directory. Revalidate on the
+    // mux thread at the first sync sample, not on the camera command lane.
+    if (!impl->start(config)) {
+        fault->record(Stage::Codec, lastError());
         return nullptr;
     }
-    if (!impl->start(config)) return nullptr;
     return std::unique_ptr<SegmentWriter>(new SegmentWriter(std::move(impl)));
 }
 
@@ -564,12 +579,16 @@ int SegmentWriter::submitInput(int64_t ptsNs) {
     return impl_->laneCount == 2 ? impl_->order.submit(ptsNs / 1000) : 0;
 }
 int64_t SegmentWriter::dequeuedSamples() const { return impl_->dequeued.load(); }
-int64_t SegmentWriter::writtenSamples() const { return impl_->written.load(); }
-int SegmentWriter::segmentIndex() const { return impl_->segment.load(); }
+bool SegmentWriter::canSubmit() const { return impl_->laneCount == 1 || impl_->order.canSubmit(); }
 bool SegmentWriter::failed() const { return impl_->failed.load(); }
-bool SegmentWriter::storageFailed() const { return impl_->storageFailed.load(); }
-int64_t SegmentWriter::bytesWritten() const { return impl_->bytes.load(); }
-int SegmentWriter::bitrate() const { return impl_->bitrate.load(); }
+RecordingFault& SegmentWriter::fault() const { return *impl_->fault; }
+
+WriterProgress SegmentWriter::progress() const {
+    const auto& s = *impl_;
+    const auto written = s.written.load();
+    return {s.stage.load(), s.dequeued.load(), written, s.bytes.load(), s.segment.load(), s.bitrate.load(),
+            s.ioUs.load(), s.syncUs.load(), s.rotationUs.load(), s.remainingMs.load(), s.observedBytesPerSecond.load()};
+}
 void SegmentWriter::interrupt() { impl_->interrupted = true; }
 
 void SegmentWriter::requestBitrate(int bitrate) { impl_->requestedBitrate = bitrate; }

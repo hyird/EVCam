@@ -25,6 +25,30 @@ class EncodingProfilesTest {
         }
     }
 
+    @Test fun dualRejectionSurvivesRediscoveryButNotADifferentCodecFormatOrResolution() {
+        fun discover(width: Int = 1920): ArrayDeque<EncodingProfile> {
+            val encoders = EncodingProfiles(width, 1080, 30)
+            for (name in listOf("primary", "other")) for (hevc in listOf(true, false)) {
+                encoders.add(name, hevc, true, 1..30_000_000, 2) { _, _ -> 1..30 }
+            }
+            return encoders.ranked()
+        }
+        val history = EncoderHistory()
+        val failed = discover().first()
+        history.rejectDual(failed)
+        val rediscovered = discover()
+        val expected = rediscovered.drop(1)
+        val retry = history.filter(rediscovered)
+        assertEquals(expected, retry.toList())
+        assertEquals(failed.codecName, retry.first().codecName)
+        assertEquals(failed.hevc, retry.first().hevc)
+        assertEquals(false, retry.first().dual)
+        assertTrue(retry.any { it.dual && it.codecName == failed.codecName && it.hevc != failed.hevc })
+        assertTrue(retry.any { it.dual && it.codecName != failed.codecName && it.hevc == failed.hevc })
+        assertTrue(history.filter(discover(1440)).first().dual)
+        assertTrue(EncoderHistory().filter(discover()).first().dual)
+    }
+
     @Test fun manualSelectionDoesNotSubstituteAnotherFormatWhenUnavailable() {
         val encoders = EncodingProfiles(1920, 1440, 30, RecordingCodec.HEVC)
         encoders.add("avc", false, true, 1..30_000_000, 2) { _, _ -> 1..60 }

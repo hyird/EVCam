@@ -1,0 +1,72 @@
+package io.github.hyird.evcam.media.camera
+
+import io.github.hyird.evcam.media.recording.RecordingStage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RecordingLifetimeTest {
+    @Test fun commandsContinueWhileEncoderRetiresAndEglCanCloseBeforeTheFile() = runTest {
+        val events = mutableListOf<String>()
+        val lifetime = RecordingLifetime { events.add(if (it) "busy" else "idle") }
+        val encoder = CompletableDeferred<Unit>()
+        val disk = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<RecordingStage>()
+        val queue = CameraMailbox()
+        assertTrue(lifetime.begin())
+        val released = lifetime.retire(this, { release ->
+            events.add("detach")
+            encoder.await()
+            events.add("encoder")
+            release()
+            disk.await()
+            events.add("publish")
+            RecordingStage.PUBLISH
+        }) { finished.complete(it) }
+        queue.send { events.add("preview") }
+        queue.receive(Long.MAX_VALUE)
+        assertFalse(released.isCompleted)
+        assertEquals(listOf("busy", "detach", "preview"), events)
+        encoder.complete(Unit)
+        released.await()
+        events.add("egl")
+        assertFalse(lifetime.begin())
+        assertFalse(finished.isCompleted)
+        disk.complete(Unit)
+        assertEquals(RecordingStage.PUBLISH, finished.await())
+        assertEquals(listOf("busy", "detach", "preview", "encoder", "egl", "publish", "idle"), events)
+        assertTrue(lifetime.begin())
+        lifetime.end()
+    }
+
+    @Test fun serviceCancellationDuringOrBeforeRetirementCannotAbandonTheWriter() = runTest {
+        for (cancelFirst in listOf(true, false)) {
+            val control = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
+            val activity = mutableListOf<Boolean>()
+            val lifetime = RecordingLifetime { activity += it }
+            assertTrue(lifetime.begin())
+            val unblock = CompletableDeferred<Unit>()
+            val done = CompletableDeferred<RecordingStage>()
+            if (cancelFirst) control.cancel()
+            val released = lifetime.retire(control, { release ->
+                unblock.await()
+                release()
+                RecordingStage.NONE
+            }) { done.complete(it) }
+            control.cancel()
+            assertFalse(lifetime.available)
+            launch { unblock.complete(Unit) }
+            released.await()
+            assertEquals(RecordingStage.NONE, done.await())
+            assertTrue(lifetime.available)
+            assertEquals(listOf(true, false), activity)
+        }
+    }
+}

@@ -2,12 +2,15 @@ package io.github.hyird.evcam.media.recording
 
 import io.github.hyird.evcam.domain.camera.RecordingPhase
 
-/** One writer generation. Never infer success from a codec handle, a submitted frame or a header. */
+/** One writer generation. Submitted or dequeued samples are not successful writes. */
 internal class RecordingProgress(val startedAt: Long) {
     private var sampledAt = startedAt
     private var sample = RecordingMetrics(0, 0, 0, 0, 0, 0, 0)
     private var writtenAt = startedAt
     private var written = 0L
+    private var requestedAt = startedAt
+    private var requested = 0L
+    private var overloadedSince: Long? = null
     var fps = 0.0
         private set
     var droppedPercent = 0.0
@@ -16,13 +19,17 @@ internal class RecordingProgress(val startedAt: Long) {
         private set
     var phase = RecordingPhase.STARTING
         private set
+    val overloaded get() = overloadedSince?.let { sampledAt - it >= 5_000L } == true
 
-    enum class Action { KEEP, RESTART }
-
-    fun update(now: Long, metrics: RecordingMetrics): Action {
-        if (metrics.encodedSamples > written && metrics.bytesWritten > 0L) {
+    /** NONE means keep the current generation. A timeout identifies the blocked stage, not a codec verdict. */
+    fun update(now: Long, metrics: RecordingMetrics): RecordingStage {
+        if (metrics.requestedFrames > requested) {
+            requestedAt = now
+            requested = metrics.requestedFrames
+        }
+        if (metrics.writtenSamples > written && metrics.bytesWritten > 0L) {
             writtenAt = now
-            written = metrics.encodedSamples
+            written = metrics.writtenSamples
         }
         val silence = now - writtenAt
         phase = when {
@@ -30,18 +37,35 @@ internal class RecordingProgress(val startedAt: Long) {
             written == 0L -> RecordingPhase.STARTING
             else -> RecordingPhase.RECORDING
         }
-        if (silence >= 5_000L) return Action.RESTART
+        if (silence >= 5_000L) return when {
+            metrics.muxStage.storage -> metrics.muxStage
+            metrics.muxStage == RecordingStage.KEYFRAME -> RecordingStage.KEYFRAME
+            now - requestedAt >= 5_000L -> RecordingStage.CAPTURE
+            metrics.renderedFrames <= metrics.dequeuedSamples -> RecordingStage.PRESENT
+            else -> RecordingStage.CODEC
+        }
+
         val elapsed = now - sampledAt
-        if (elapsed < 1_000L) return Action.KEEP
-        val requested = metrics.requestedFrames - sample.requestedFrames
+        if (elapsed < 1_000L) return RecordingStage.NONE
+        val arrivals = metrics.requestedFrames - sample.requestedFrames
         val dropped = metrics.droppedFrames - sample.droppedFrames
-        val encoded = metrics.encodedSamples - sample.encodedSamples
+        val saved = metrics.writtenSamples - sample.writtenSamples
         val bytes = metrics.bytesWritten - sample.bytesWritten
-        fps = encoded * 1000.0 / elapsed
+        fps = saved * 1000.0 / elapsed
         bytesPerSecond = bytes * 1000.0 / elapsed
-        droppedPercent = if (requested > 0) dropped * 100.0 / requested else 0.0
+        droppedPercent = if (arrivals > 0) dropped * 100.0 / arrivals else 0.0
+
+        // Only sustained codec-side rejection is evidence against dual mode.
+        // Exclude startup, rotation, storage pressure and drops upstream of the codec.
+        val gop = metrics.gopRejected - sample.gopRejected + metrics.lateRejected - sample.lateRejected
+        val backlog = metrics.backlogRejected - sample.backlogRejected
+        val congested = phase == RecordingPhase.RECORDING && sample.writtenSamples > 0 &&
+            metrics.segmentIndex == sample.segmentIndex && !metrics.muxStage.storage &&
+            metrics.ioUs - sample.ioUs < elapsed * 200 && arrivals >= 10 &&
+            saved * 5 < arrivals * 4 && dropped * 5 >= arrivals && (gop + backlog) * 10 >= arrivals
+        overloadedSince = if (congested) overloadedSince ?: sampledAt else null
         sampledAt = now
         sample = metrics
-        return Action.KEEP
+        return RecordingStage.NONE
     }
 }

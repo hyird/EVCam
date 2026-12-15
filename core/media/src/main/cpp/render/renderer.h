@@ -61,7 +61,8 @@ public:
     std::chrono::steady_clock::time_point inputDeadline(int slot) const;
     bool hasPreview(int slot) const;
     bool hasComposite() const;
-    bool renderPreview(int slot);
+    // Explicit redraws also apply when a camera arrival was coalesced with a command.
+    bool renderPreview(int slot, bool redraw);
     bool renderComposite();
 
 private:

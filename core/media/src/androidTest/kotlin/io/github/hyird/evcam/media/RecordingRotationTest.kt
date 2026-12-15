@@ -13,6 +13,8 @@ import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.recording.RecordingStage
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -44,10 +46,8 @@ class RecordingRotationTest {
             val metrics = NativeMetricsSnapshot()
             fun start(reserve: Long) = GlesNative.startRecording(handle, first.path, 320, 240, 4_000_000, 30,
                 1_000, 1_704_067_200_000L, reserve, "", false, listener)
-            assertFalse(start(Long.MAX_VALUE))
-            metrics.read(handle)
-            assertTrue(metrics.storageFailed && !metrics.active)
-            check(start(0)) { GlesNative.getLastError() }
+            assertFalse(GlesNative.prepareStorage(first.path, 4_000_000, 1_000, Long.MAX_VALUE, 0, 0, null))
+            assertTrue(GlesNative.prepareStorage(first.path, 4_000_000, 1_000, 0, 0, 0, null))
             var number = 0
             fun feedUntil(done: () -> Boolean) {
                 val deadline = SystemClock.elapsedRealtime() + 5_000
@@ -57,12 +57,23 @@ class RecordingRotationTest {
                     producer.unlockCanvasAndPost(canvas)
                     SystemClock.sleep(32)
                     metrics.read(handle)
+                    if (done()) return
                     check(metrics.active && SystemClock.elapsedRealtime() < deadline) {
-                        "${metrics.recording()}: ${GlesNative.getLastError()}"
+                        "${metrics.recording()}: ${GlesNative.recordingError(handle)}"
                     }
-                } while (!done())
+                } while (true)
             }
-            feedUntil { metrics.recording().encodedSamples > 0 }
+            // Free space may have changed since preparation. The muxer must still
+            // refuse the first file and preserve the storage fault through EOS.
+            check(start(Long.MAX_VALUE)) { GlesNative.getLastError() }
+            feedUntil { !metrics.active }
+            assertEquals(RecordingStage.PREPARE, metrics.fault)
+            assertEquals(RecordingStage.PREPARE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
+            assertTrue(first.listFiles()!!.isEmpty())
+            check(start(0)) { GlesNative.getLastError() }
+            feedUntil { metrics.recording().writtenSamples > 0 }
+            assertEquals(RecordingStage.NONE, metrics.fault)
+            assertTrue(metrics.recording().dequeuedSamples >= metrics.recording().writtenSamples)
             val live = first.listFiles()!!.single { it.name.endsWith(".mp4.recording") }
             assertFalse(NativePlayback.setLocked(arrayOf(first.path), live.path.removeSuffix(".recording"), true))
             GlesNative.requestBitrate(handle, 2_000_000)
@@ -74,7 +85,7 @@ class RecordingRotationTest {
             feedUntil { metrics.recording().segmentIndex == 1 }
             assertTrue(GlesNative.usingDirectory(handle, second.path))
             assertEquals(2_000_000, metrics.recording().bitrate)
-            check(GlesNative.stopRecording(handle, 2_000)) { GlesNative.getLastError() }
+            assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
             for (directory in listOf(first, second)) {
                 val segment = NativePlayback.scan(arrayOf(directory.path), photos = false).single()
                 assertFalse(segment.locked)

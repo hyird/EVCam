@@ -42,6 +42,8 @@ public:
         alignBoundary(startWallMs_ + firstUs_ / 1000);
     }
 
+    int64_t remainingMs(int64_t wallMs) const { return std::max<int64_t>(0, boundaryMs_ - wallMs); }
+
     void requireSync() {
         firstUs_ = -1;
         boundaryMs_ = requestMs_ = 0;

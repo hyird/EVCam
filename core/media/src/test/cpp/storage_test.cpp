@@ -2,6 +2,7 @@
 #include "playback/playback_files.h"
 #include "playback/storage.h"
 #include "playback/staging.h"
+#include "recording/segment_space.h"
 
 #include <algorithm>
 #include <cassert>
@@ -143,6 +144,9 @@ void testCleanup(const fs::path& root, const fs::path& recordings) {
     // Counting the locked video toward the budget would destroy the rest in vain.
     assert(cleanupStorage(recordings, initial.available + 9 * megabyte, protectedFile).count == 0);
     assert(fs::exists(oldest) && fs::exists(newer) && fs::exists(later));
+    // A mux-side recheck on a stale plan cannot walk or reclaim the library.
+    assert(!evcam::writer::checkSpace(recordings, initial.available + megabyte, false, protectedFile));
+    assert(fs::exists(oldest) && fs::exists(thumb));
     // Freeing the first eligible video satisfies the actual filesystem reserve.
     const auto first = cleanupStorage(recordings, initial.available + megabyte, protectedFile);
     assert(first.count == 1 && first.bytes == 4 * megabyte + 5);
@@ -232,19 +236,14 @@ void testStaging(const fs::path& scratch) {
     fs::create_directories(alias);
     fs::create_directory_symlink(recordings, alias / "recordings");
     const std::vector<std::string> dirs{root, recordings, alias / "recordings"};
-    {
-        std::lock_guard guard(evcam::stagingMutex());
-        evcam::activateStaging(target);
-    }
+    assert(evcam::activateStaging(target));
+    assert(!evcam::activateStaging(target));
     assert(!lockPlaybackVideo(dirs, target, true));
     const auto marker = target.string() + ".lock";
     assert(!fs::exists(marker));
     put(marker, "");  // A prior installation protected this unfinished clip.
     evcam::visitStaging(dirs, [](const auto&) { assert(false); });
-    {
-        std::lock_guard guard(evcam::stagingMutex());
-        evcam::retireStaging(target);
-    }
+    evcam::retireStaging(target);
     evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
         assert(file.name == "20260228_235900.mp4");
         // A collision created after validation must survive unchanged.

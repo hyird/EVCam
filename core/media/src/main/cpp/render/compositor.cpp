@@ -21,10 +21,15 @@ int64_t nowNs() {
 Compositor::Compositor(JavaVM* vm) : thread_(&Compositor::run, this, vm) {
     std::unique_lock lock(mutex_);
     wake_.wait(lock, [this] { return initialized_; });
+    if (!ready_) relayError(commandError_);
 }
 
 Compositor::~Compositor() {
-    if (writer_) stopRecording(2000);
+    if (auto retired = detachRecording()) {
+        retired->joinEncoder();
+        releaseEncoder(*retired);
+        retired->finish(2000);
+    }
     {
         std::scoped_lock lock(mutex_);
         stopping_ = true;
@@ -35,12 +40,16 @@ Compositor::~Compositor() {
 
 bool Compositor::invoke(const Command& command, bool redraw) {
     std::unique_lock lock(mutex_);
-    if (!loop_) return false;
+    if (!loop_) {
+        relayError(commandError_);
+        return false;
+    }
     command_ = &command;
     commandRedraw_ = redraw;
     loop_->wake();
     // The caller may be lending an ANativeWindow or a stack reference.
     wake_.wait(lock, [this] { return command_ == nullptr; });
+    if (!result_) relayError(commandError_);
     return result_;
 }
 
@@ -71,22 +80,22 @@ Metrics Compositor::snapshot() {
     Metrics result;
     {
         std::scoped_lock lock(mutex_);
-        result = published_;
+        static_cast<RenderCounters&>(result) = published_;
         if (Clock::now() - lastPreview_ > 1s) result.fpsMilli = 0;
     }
     // Drain activity need not coincide with a render tick, especially after
     // the last input goes offline. Never take a storage lock on the EGL thread.
-    result.storageFailed = storageFailed_;
     if (writer_) {
         result.recording &= !writer_->failed() && !encoder_->failed();
         result.rendered = encoder_->presented();
-        result.dropped += encoder_->skipped();
-        result.encoded = writer_->writtenSamples();
-        result.segment = writer_->segmentIndex();
-        result.bytes = writer_->bytesWritten();
-        result.bitrate = writer_->bitrate();
-        result.storageFailed = writer_->storageFailed();
+        result.lateRejected = encoder_->skipped();
+        result.dropped += result.lateRejected;
+        result.gopRejected = encoder_->gopRejected();
+        result.backlogRejected = encoder_->backlogRejected();
+        result.gopWaitUs = encoder_->gopWaitUs();
+        result.writer = writer_->progress();
     }
+    if (fault_) result.fault = fault_->stage();
     return result;
 }
 
@@ -116,9 +125,9 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkSource s
         setError("Already recording");
         return false;
     }
-    storageFailed_ = false;
+    fault_ = std::make_shared<RecordingFault>();
     const auto start = nowNs();
-    auto writer = SegmentWriter::start(config, std::move(finalized), storageFailed_);
+    auto writer = SegmentWriter::start(config, std::move(finalized), fault_);
     if (!writer) return false;
 
     std::unique_ptr<EncoderSurface> encoder;
@@ -133,21 +142,21 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkSource s
     };
     // EGL window creation, codec startup and all joins stay off the preview thread.
     if (!encoder || !encoder->start(*writer, source, resume)) {
-        const auto error = lastError();
+        fault_->record(encoder ? RecordingStage::Present : RecordingStage::Capture, lastError());
         if (encoder) {
             encoder->stop();
             releaseInputs(*encoder);
         }
         writer->interrupt();
         writer->stop(2000);
-        setError("%s", error.c_str());
+        relayError(fault_->message());
         return false;
     }
     return invoke([this, &writer, &encoder, start](Renderer&) {
         writer_ = std::move(writer);
         encoder_ = std::move(encoder);
         startNs_ = start;
-        counters_.requested = counters_.rendered = counters_.dropped = 0;
+        counters_.requested = counters_.dropped = 0;
         counters_.recording = true;
         return true;
     });
@@ -160,21 +169,50 @@ void Compositor::releaseInputs(EncoderSurface& encoder) {
     });
 }
 
-bool Compositor::stopRecording(int64_t timeoutMs) {
-    std::unique_ptr<EncoderSurface> encoder;
-    std::unique_ptr<SegmentWriter> writer;
-    invoke([this, &encoder, &writer](Renderer&) {
+std::string Compositor::recordingError() const {
+    return fault_ ? fault_->message() : lastError();
+}
+
+std::unique_ptr<RetiringRecording> Compositor::detachRecording() {
+    if (!writer_) return nullptr;
+    auto retired = std::make_unique<RetiringRecording>();
+    retired->stoppedNs = nowNs();
+    // No further draw can borrow these pointers after this barrier, even if
+    // the looper has already exited. A cancelled service still owns the joins.
+    const auto detach = [this, &retired] {
         counters_.recording = false;
-        encoder = std::move(encoder_);
-        writer = std::move(writer_);
-        return true;
+        retired->encoder = std::move(encoder_);
+        retired->writer = std::move(writer_);
+    };
+    if (!invoke([&detach](Renderer&) { detach(); return true; })) detach();
+    return retired;
+}
+
+RetiringRecording::~RetiringRecording() = default;
+
+void RetiringRecording::joinEncoder() {
+    encoder->stop([this] {
+        writer->fault().record(RecordingStage::Present, lastError());
+        writer->interrupt();
     });
-    if (!encoder) return true;
-    const bool presented = encoder->stop([&writer] { writer->interrupt(); });
-    releaseInputs(*encoder);
-    const bool finalized = writer->stop(timeoutMs);
-    storageFailed_ = writer->storageFailed();
-    return finalized && presented;
+}
+
+void Compositor::releaseEncoder(RetiringRecording& retired) {
+    releaseInputs(*retired.encoder);
+    retired.encoder.reset();
+}
+
+RecordingStage RetiringRecording::finish(int64_t timeoutMs) {
+    const auto producerMs = (nowNs() - stoppedNs) / 1'000'000;
+    writer->stop(timeoutMs);
+    const auto& fault = writer->fault();
+    const auto progress = writer->progress();
+    logInfo("Recording stop: producer=%lld ms total=%lld ms dequeued=%lld written=%lld sync=%lld us rotate=%lld us fault=%d %s",
+            static_cast<long long>(producerMs), static_cast<long long>((nowNs() - stoppedNs) / 1'000'000),
+            static_cast<long long>(progress.dequeued), static_cast<long long>(progress.written),
+            static_cast<long long>(progress.syncUs), static_cast<long long>(progress.rotationUs),
+            static_cast<int>(fault.stage()), fault.message().c_str());
+    return fault.stage();
 }
 
 void Compositor::run(JavaVM* vm) {
@@ -183,6 +221,7 @@ void Compositor::run(JavaVM* vm) {
     if (vm->AttachCurrentThread(&env, &args) != JNI_OK) {
         setError("Cannot attach EGL thread to the VM");
         std::scoped_lock lock(mutex_);
+        commandError_ = lastError();
         initialized_ = true;
         wake_.notify_one();
         return;
@@ -197,6 +236,7 @@ void Compositor::run(JavaVM* vm) {
         {
             std::scoped_lock lock(mutex_);
             if (ready) loop_ = &loop;
+            else commandError_ = lastError();
             initialized_ = true;
             ready_ = ready;
             wake_.notify_one();
@@ -207,6 +247,7 @@ void Compositor::run(JavaVM* vm) {
             loop_ = nullptr;
             if (!stopping_) {
                 setError("EGL input Looper exited unexpectedly");
+                commandError_ = lastError();
                 result_ = false;
                 command_ = nullptr;
                 wake_.notify_one();
@@ -226,6 +267,7 @@ bool Compositor::dispatch(Renderer& renderer) {
         lock.lock();
         command_ = nullptr;
         result_ = result;
+        if (!result) commandError_ = lastError();
         redraw = commandRedraw_ && result;
         published_ = counters_;
         wake_.notify_one();
@@ -247,7 +289,7 @@ bool Compositor::dispatch(Renderer& renderer) {
 
 void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clock::time_point now) {
     MosaicClock::Captures captures{};
-    unsigned online = 0;
+    unsigned online = 0, previews = 0;
     inputDeadline_ = Clock::time_point::max();
     for (int i = 0; i < kCameraCount; ++i) {
         const unsigned bit = 1u << i;
@@ -260,9 +302,7 @@ void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clo
         const auto deadline = renderer.inputDeadline(i);
         inputDeadline_ = std::min(inputDeadline_, deadline);
         if (deadline != Clock::time_point::max()) online |= bit;
-        if ((captures[i] || redraw || expired) && renderer.hasPreview(i) && renderer.renderPreview(i)) {
-            ++counters_.previews[i];
-        }
+        if ((captures[i] || redraw || expired) && renderer.hasPreview(i)) previews |= bit;
     }
     const bool lost = (counters_.online & ~online) != 0;
     counters_.online = online;
@@ -271,20 +311,23 @@ void Compositor::draw(Renderer& renderer, const Inputs& inputs, bool redraw, Clo
     if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
         (captureNs || !counters_.composite)) countPreview(now);
 
-    if (!counters_.recording) return;
-    if (writer_->failed() || encoder_->failed()) {
-        counters_.recording = false;
-        return;
+    if (counters_.recording && (writer_->failed() || encoder_->failed())) counters_.recording = false;
+    if (counters_.recording && online) {
+        std::optional<int64_t> input;
+        if (captureNs && *captureNs >= startNs_) {
+            input = *captureNs - startNs_;
+            ++counters_.requested;
+        }
+        if (!encoder_->offer(renderer, input, *writer_, counters_.dropped)) {
+            writer_->fault().record(RecordingStage::Capture, lastError());
+            ++counters_.dropped;
+            counters_.recording = false;
+        }
     }
-    if (!online) return;
-    std::optional<int64_t> input;
-    if (captureNs && *captureNs >= startNs_) {
-        input = *captureNs - startNs_;
-        ++counters_.requested;
-    }
-    if (!encoder_->offer(renderer, input, writer_->dequeuedSamples(), counters_.dropped)) {
-        ++counters_.dropped;
-        counters_.recording = false;
+    // A slow auxiliary BufferQueue must not delay this tick's main surface
+    // or its recording handoff. Each optional window has its own backoff.
+    for (int i = 0; previews && i < kCameraCount; ++i) {
+        if ((previews & (1u << i)) && renderer.renderPreview(i, redraw)) ++counters_.previews[i];
     }
 }
 

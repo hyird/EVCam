@@ -77,8 +77,14 @@ void congestedLanesCannotOverwriteUnfinishedGroups() {
     constexpr int64_t resumed = blocked + 400'000;
     SegmentTimeline timeline(0, group * 20, 50);
     for (int i = 0; i < 2 * group; ++i) {
-        if (i < group) assert(order.submit(blocked) < 0);
-        if (i == group) assert(order.submit(resumed) == 0);
+        if (i < group) {
+            assert(!order.canSubmit());
+            assert(order.submit(blocked) < 0);
+        }
+        if (i == group) {
+            assert(order.canSubmit());
+            assert(order.submit(resumed) == 0);
+        }
         assert(order.outputLane() == i / group);
         const bool sync = i % group == 0;
         if (sync) assert(!order.matches(20'000 * i, false, avcP, false));
@@ -94,6 +100,20 @@ void congestedLanesCannotOverwriteUnfinishedGroups() {
     assert(order.matches(resumed, true, avcIdr, false));
     order.complete();
     assert(order.empty());
+}
+
+void renderHintDoesNotReserveAnInputOrOverrideALateBoundary() {
+    GopOrder order;
+    for (int i = 0; i < 2 * group - 1; ++i) {
+        assert(order.canSubmit());
+        assert(order.submit(i) == i / group);
+    }
+    // Render sees capacity just before Encode consumes the last position.
+    assert(order.canSubmit());
+    assert(order.submit(2 * group - 1) == 1);
+    assert(order.submit(2 * group) == -1);
+    assert(!order.canSubmit());
+    assert(order.matches(0, true, avcIdr, false));
 }
 
 void backlogAllowsBothCodecsToWorkBeforeAnyOutput() {
@@ -134,6 +154,7 @@ int main() {
     periodicIdrsAlignWithEveryLaneReuse();
     onlyIndependentSyncSamplesCanOpenAGroup();
     congestedLanesCannotOverwriteUnfinishedGroups();
+    renderHintDoesNotReserveAnInputOrOverrideALateBoundary();
     backlogAllowsBothCodecsToWorkBeforeAnyOutput();
     concurrentReuseKeepsIrregularCaptureTimes();
 }

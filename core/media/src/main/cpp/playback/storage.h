@@ -1,15 +1,13 @@
 #pragma once
 
 #include <cstdint>
-#include <mutex>
 #include <string>
 
 namespace evcam {
 
-// The writer registers the final path while holding stagingMutex across exclusive
-// creation. Recovery never holds this lock during extraction or remuxing.
-std::mutex& stagingMutex();
-void activateStaging(const std::string& path);
+// Reserve before exclusive creation, retire after close or publication. No
+// filesystem operation runs inside the registry lock.
+bool activateStaging(const std::string& path);
 void retireStaging(const std::string& path);
 
 struct CleanupResult {

@@ -1,6 +1,8 @@
 #include "compositor.h"
 
 #include "log.h"
+#include "recording/segment_budget.h"
+#include "recording/segment_space.h"
 
 #include "watermark.h"
 
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <system_error>
 
@@ -199,8 +202,49 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_startRecording(JNIEnv* env, jobj
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_stopRecording(JNIEnv*, jobject, jlong handle, jlong timeoutMs) {
-    return owner(handle).stopRecording(timeoutMs);
+Java_io_github_hyird_evcam_media_jni_GlesNative_prepareStorage(JNIEnv* env, jobject, jstring directory,
+        jint bitrate, jlong duration, jlong reserved, jlong measured, jlong remaining, jstring latest) {
+    const char* path = env->GetStringUTFChars(directory, nullptr);
+    if (!path) return false;
+    const std::string root(path);
+    env->ReleaseStringUTFChars(directory, path);
+    std::string protectedPath;
+    if (latest) {
+        const char* text = env->GetStringUTFChars(latest, nullptr);
+        if (!text) return false;
+        protectedPath = text;
+        env->ReleaseStringUTFChars(latest, text);
+    }
+    const auto target = writer::spaceTarget(bitrate, duration, reserved, measured, remaining);
+    if (writer::checkSpace(root, target, reserved > 0, protectedPath)) return true;
+    setError("Storage preparation failed for %s: %s", root.c_str(), strerror(errno));
+    return false;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_detachRecording(JNIEnv*, jobject, jlong handle) {
+    return reinterpret_cast<jlong>(owner(handle).detachRecording().release());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_joinEncoder(JNIEnv*, jobject, jlong retired) {
+    reinterpret_cast<RetiringRecording*>(retired)->joinEncoder();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_releaseEncoder(JNIEnv*, jobject, jlong handle, jlong retired) {
+    owner(handle).releaseEncoder(*reinterpret_cast<RetiringRecording*>(retired));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_finishRecording(JNIEnv*, jobject, jlong retired, jlong timeoutMs) {
+    std::unique_ptr<RetiringRecording> recording(reinterpret_cast<RetiringRecording*>(retired));
+    return static_cast<jint>(recording->finish(timeoutMs));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_recordingError(JNIEnv* env, jobject, jlong handle) {
+    return env->NewStringUTF(owner(handle).recordingError().c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -230,10 +274,13 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_usingDirectory(JNIEnv* env, jobj
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_readMetrics(JNIEnv* env, jobject, jlong handle, jlongArray destination) {
     const auto stats = owner(handle).snapshot();
-    constexpr int header = 12;
+    const auto& writer = stats.writer;
+    constexpr int header = 23;
     std::array<jlong, header + 2 * kCameraCount> fields{
-        stats.composite, stats.fpsMilli, stats.requested, stats.rendered, stats.encoded, stats.dropped, stats.segment,
-        stats.bytes, stats.bitrate, stats.recording, stats.storageFailed, stats.online};
+        stats.composite, stats.fpsMilli, stats.requested, stats.rendered, writer.written, stats.dropped, writer.segment,
+        writer.bytes, writer.bitrate, stats.recording, static_cast<jlong>(stats.fault), stats.online,
+        writer.dequeued, static_cast<jlong>(writer.stage), stats.gopRejected, stats.lateRejected, stats.backlogRejected,
+        writer.ioUs, writer.syncUs, writer.rotationUs, writer.remainingMs, writer.observedBytesPerSecond, stats.gopWaitUs};
     for (int i = 0; i < kCameraCount; ++i) {
         fields[header + 2 * i] = stats.latched[i];
         fields[header + 2 * i + 1] = stats.previews[i];

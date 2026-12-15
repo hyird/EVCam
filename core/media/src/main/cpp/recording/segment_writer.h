@@ -1,5 +1,7 @@
 #pragma once
 
+#include "recording_health.h"
+
 #include <android/native_window.h>
 #include <cstdint>
 #include <functional>
@@ -26,18 +28,16 @@ class SegmentWriter {
 public:
     using Finalized = std::function<void(const std::string&)>;
     static std::unique_ptr<SegmentWriter> start(const RecordingConfig& config, Finalized finalized,
-                                                bool& storageFailed);
+                                                const std::shared_ptr<RecordingFault>& fault);
     ~SegmentWriter();
     ANativeWindow* window(int lane) const;
     // Encoder thread only. A negative lane means both groups are still in use.
     int submitInput(int64_t ptsNs);
     int64_t dequeuedSamples() const;
-    int64_t writtenSamples() const;
-    int segmentIndex() const;
+    bool canSubmit() const;
     bool failed() const;
-    bool storageFailed() const;
-    int64_t bytesWritten() const;
-    int bitrate() const;
+    RecordingFault& fault() const;
+    WriterProgress progress() const;
     // Serial control thread, never EGL.
     void requestBitrate(int bitrate);
     void configureNext(SegmentOptions options);

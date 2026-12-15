@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -24,9 +26,46 @@ constexpr View kStagingExtension = ".recording";
 
 std::mutex stagingGuard;
 std::vector<std::string> activeStaging;
-// Marker creation/removal and the final check + unlink form one transaction.
-// This mutex is independent of staging ownership and never covers a scan.
 std::mutex mutationGuard;
+std::condition_variable mutationEnded;
+
+// Serialize lock/delete/recovery only for the same destination. A slow marker
+// fsync on a removed drive must not prevent cleanup on internal storage.
+class FileMutation {
+public:
+    FileMutation(int directory, View name) : name_(name) {
+        struct stat info;
+        if (fstat(directory, &info) != 0) return;
+        device_ = info.st_dev;
+        directory_ = info.st_ino;
+        std::unique_lock lock(mutationGuard);
+        mutationEnded.wait(lock, [this] {
+            return std::none_of(active_.begin(), active_.end(), [this](const FileMutation* other) {
+                return other->device_ == device_ && other->directory_ == directory_ && other->name_ == name_;
+            });
+        });
+        active_.push_back(this);
+        acquired_ = true;
+    }
+    FileMutation(const FileMutation&) = delete;
+    FileMutation& operator=(const FileMutation&) = delete;
+    explicit operator bool() const { return acquired_; }
+    ~FileMutation() {
+        if (!acquired_) return;
+        {
+            std::lock_guard lock(mutationGuard);
+            std::erase(active_, this);
+        }
+        mutationEnded.notify_all();
+    }
+
+private:
+    static inline std::vector<const FileMutation*> active_;
+    const View name_;
+    dev_t device_{};
+    ino_t directory_{};
+    bool acquired_ = false;
+};
 constexpr size_t kMaxPendingRemovals = 1024;
 std::vector<std::string> pendingRemovals;
 bool removalsOverflowed = false;
@@ -189,11 +228,17 @@ bool unchanged(const struct stat& original, const struct stat& current) {
 
 }  // namespace
 
-std::mutex& stagingMutex() { return stagingGuard; }
+bool activateStaging(const std::string& path) {
+    std::lock_guard lock(stagingGuard);
+    if (std::find(activeStaging.begin(), activeStaging.end(), path) != activeStaging.end()) return false;
+    activeStaging.push_back(path);
+    return true;
+}
 
-void activateStaging(const std::string& path) { activeStaging.push_back(path); }
-
-void retireStaging(const std::string& path) { std::erase(activeStaging, path); }
+void retireStaging(const std::string& path) {
+    std::lock_guard lock(stagingGuard);
+    std::erase(activeStaging, path);
+}
 
 void visitStaging(const std::vector<std::string>& directories, void (*visit)(const StagedVideo&)) {
     for (const auto& root : directories) {
@@ -235,8 +280,8 @@ bool StagedVideo::publish(int output, const char* replacement) const {
     struct stat ready, current;
     if (TEMP_FAILURE_RETRY(fsync(output)) != 0 || fstat(output, &ready) != 0 || ready.st_size <= 0)
         return false;
-    std::lock_guard guard(mutationGuard);
-    if (!regular(directory, staging.c_str(), current) || !unchanged(original, current)) return false;
+    FileMutation mutation(directory, name);
+    if (!mutation || !regular(directory, staging.c_str(), current) || !unchanged(original, current)) return false;
     if (replacement && (!regular(directory, replacement, current) || !unchanged(ready, current)))
         return false;
     if (!writer::install(directory, replacement ? replacement : staging.c_str(), name.c_str()))
@@ -274,9 +319,9 @@ bool deletePlaybackVideo(const std::vector<std::string>& directories, const std:
         auto dir = openDirectory(root);
         if (!dir) return false;
         const int fd = dirfd(dir.get());
-        std::lock_guard guard(mutationGuard);
+        FileMutation mutation(fd, name);
         struct stat info;
-        return readable(fd, name, info) && removeVideo(fd, name, info) > 0;
+        return mutation && readable(fd, name, info) && removeVideo(fd, name, info) > 0;
     }
     return false;
 }
@@ -289,9 +334,9 @@ bool lockPlaybackVideo(const std::vector<std::string>& directories, const std::s
         auto dir = openDirectory(root);
         if (!dir) return false;
         const int fd = dirfd(dir.get());
-        std::lock_guard guard(mutationGuard);
+        FileMutation mutation(fd, name);
         struct stat info;
-        return readable(fd, name, info) && absent(fd, (std::string(name) + ".recording").c_str()) &&
+        return mutation && readable(fd, name, info) && absent(fd, (std::string(name) + ".recording").c_str()) &&
                changeMarker(fd, name, locked);
     }
     return false;
@@ -353,12 +398,13 @@ CleanupResult cleanupStorage(const std::string& directory, int64_t reservedBytes
     for (const auto& name : names) {
         result.available = availableBytes(fd);
         if (result.available < 0 || result.available >= reservedBytes) break;
-        std::lock_guard guard(mutationGuard);
-        if (!regular(fd, name.c_str(), info) || info.st_size <= 0) continue;
+        FileMutation mutation(fd, name);
+        if (!mutation || !regular(fd, name.c_str(), info) || info.st_size <= 0) continue;
         const auto removed = removeVideo(fd, name.c_str(), info, protectedName);
         if (removed > 0) {
             ++result.count;
             result.bytes += removed;
+            std::lock_guard lock(mutationGuard);
             if (pendingRemovals.size() < kMaxPendingRemovals)
                 pendingRemovals.push_back(directory + '/' + name);
             else

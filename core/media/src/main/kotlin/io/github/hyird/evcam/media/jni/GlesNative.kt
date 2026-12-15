@@ -4,7 +4,11 @@ import android.graphics.SurfaceTexture
 import android.os.Looper
 import android.view.Surface
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.recording.RecordingStage
 import io.github.hyird.evcam.platform.log.AppLog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 internal object GlesNative {
     val isLoaded = try {
@@ -34,7 +38,37 @@ internal object GlesNative {
         listener: PlaybackCacheMaintainer.SegmentListener,
         dual: Boolean = false,
     ): Boolean
-    external fun stopRecording(handle: Long, timeoutMs: Long): Boolean
+    external fun prepareStorage(
+        directory: String, bitrate: Int, durationMs: Long, reserved: Long, measuredBytesPerSecond: Long,
+        remainingMs: Long, latest: String?,
+    ): Boolean
+
+    private external fun detachRecording(handle: Long): Long
+    private external fun joinEncoder(retired: Long)
+    private external fun releaseEncoder(handle: Long, retired: Long)
+    private external fun finishRecording(retired: Long, timeoutMs: Long): Int
+    external fun recordingError(handle: Long): String
+
+    // Detach and GL cleanup use the serial owner. Only the detached generation
+    // crosses to IO. EOS has a deadline; file publication is never abandoned.
+    suspend fun stopRecording(handle: Long, timeoutMs: Long, released: () -> Unit): RecordingStage =
+        withContext(NonCancellable) {
+            val retired = detachRecording(handle)
+            if (retired == 0L) {
+                released()
+                return@withContext RecordingStage.NONE
+            }
+            withContext(Dispatchers.IO) { joinEncoder(retired) }
+            releaseEncoder(handle, retired)
+            val result: Int
+            try {
+                released()
+            } finally {
+                result = withContext(Dispatchers.IO) { finishRecording(retired, timeoutMs) }
+            }
+            RecordingStage.entries[result]
+        }
+
     external fun requestBitrate(handle: Long, bitrate: Int)
     external fun configureNext(handle: Long, directory: String, segmentDurationMs: Long, reserveBytes: Long)
     external fun usingDirectory(handle: Long, directory: String): Boolean

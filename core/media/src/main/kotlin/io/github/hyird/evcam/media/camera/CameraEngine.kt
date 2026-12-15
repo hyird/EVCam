@@ -9,8 +9,6 @@ import android.util.Size
 import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
 import io.github.hyird.evcam.domain.camera.CameraSpec
-import io.github.hyird.evcam.domain.camera.CameraStatus
-import io.github.hyird.evcam.domain.camera.RecordingPhase
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.jni.NativeCompositor
@@ -34,7 +32,7 @@ import kotlinx.coroutines.withContext
 class CameraEngine(
     context: Context,
     private val scope: CoroutineScope,
-    private val onStatus: (CameraStatus) -> Unit,
+    private val onStatus: (CameraSnapshot) -> Unit,
 ) : AutoCloseable {
     private val app = context.applicationContext
     private val mailbox = CameraMailbox()
@@ -45,9 +43,9 @@ class CameraEngine(
     private var pipeline: Pipeline? = null
     private var allowed = false
     private var requested = false
-    private var lastStatus: CameraStatus? = null
+    private var lastStatus: CameraSnapshot? = null
     private var nextPoll = Long.MAX_VALUE
-    private enum class Change { LENSES, CAMERAS, RECORDING, STORAGE, VISIBILITY }
+    private enum class Change { LENSES, CAMERAS, RECORDING, STORAGE, VISIBILITY, RECORDING_READY }
 
     // Service recreation may race a previous generation's asynchronous drain. Don't open a
     // second HAL session or initialize a new EGL display before that generation has retired.
@@ -106,7 +104,7 @@ class CameraEngine(
             val next = SettingsRepository.recordingConfig(app)
             if (current.config.size != next.size) {
                 releasePipeline()
-                openPipeline(next)
+                openPipeline(current.control, next)
             } else {
                 if (current.config.codec != next.codec) current.recorder.stop()
                 current.config = next
@@ -150,20 +148,20 @@ class CameraEngine(
     fun compositePreviewRenderedFrames(): Long = preview?.composite ?: 0L
     fun compositePreviewFpsMilli(): Long = preview?.fpsMilli ?: 0L
 
-    private fun publish(status: CameraStatus) {
+    private fun publish(status: CameraSnapshot) {
         if (lastStatus == status) return
         lastStatus = status
         scope.launch { if (worker.isActive) onStatus(status) }
     }
 
-    private suspend fun openPipeline(config: RecordingConfig? = null) = coroutineScope {
+    private suspend fun openPipeline(control: CoroutineScope, config: RecordingConfig? = null) = coroutineScope {
         // Hardware capabilities, mapping and EGL setup are independent cold-start work.
         val settings = if (config == null) async(Dispatchers.IO) { SettingsRepository.recordingConfig(app) } else null
         val specs = async(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
         val native = NativeCompositor()
         try {
             if (native.isAvailable) {
-                pipeline = Pipeline(config ?: requireNotNull(settings).await(), native, specs.await())
+                pipeline = Pipeline(control, config ?: requireNotNull(settings).await(), native, specs.await())
             } else AppLog.e(TAG, "Cannot initialize compositor: ${native.lastError()}")
         } finally {
             if (pipeline == null) native.close()
@@ -173,19 +171,19 @@ class CameraEngine(
     private suspend fun reconcile(control: CoroutineScope) {
         if (!allowed) {
             nextPoll = Long.MAX_VALUE
-            publish(CameraStatus("屏幕已关闭，摄像头已释放"))
+            publish(CameraSnapshot.offline(CameraUnavailable.DISPLAY_OFF, requested))
             return
         }
         val granted = app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!granted) releasePipeline()
-        else if (pipeline == null) openPipeline()
+        else if (pipeline == null) openPipeline(control)
         val current = pipeline
         val interval = if (current == null) {
-            val reason = if (granted) "画面合成初始化失败，正在重试" else "请授予相机权限"
-            publish(CameraStatus(reason, if (requested) RecordingPhase.FAILED else RecordingPhase.IDLE, notice = reason))
+            val reason = if (granted) CameraUnavailable.INIT_FAILED else CameraUnavailable.NO_PERMISSION
+            publish(CameraSnapshot.offline(reason, requested))
             3_000L
         } else {
-            current.poll(control)
+            current.poll()
             if (requested) 250L else 500L
         }
         nextPoll = SystemClock.elapsedRealtime() + interval
@@ -199,20 +197,28 @@ class CameraEngine(
         withContext(NonCancellable) {
             current.recorder.stop()
             coroutineScope { for (slot in current.slots) launch { slot.close() } }
+            current.recorder.awaitInputsReleased()
             current.native.close()
         }
     }
 
     override fun close() = worker.cancel()
 
-    private inner class Pipeline(var config: RecordingConfig, val native: NativeCompositor, specs: List<CameraSpec>) {
-        val recorder = CameraRecordingController(app, native)
+    private inner class Pipeline(
+        val control: CoroutineScope,
+        var config: RecordingConfig,
+        val native: NativeCompositor,
+        specs: List<CameraSpec>,
+    ) {
+        val recorder = CameraRecordingController(app, native, control) {
+            enqueue(Change.RECORDING_READY) { nextPoll = 0 }
+        }
         val slots = specs.mapIndexedTo(ArrayList()) { i, spec -> CameraSlot(i, spec, native) }
         private val sizeLabel = "${config.size.width}×${config.size.height}"
         private var descriptions = descriptions()
         private var nextReport = 0L
         private var liveMask = 0
-        private var lastNotice = ""
+        private var lastNotice: RecordingNotice? = null
 
         init {
             configureLenses(SettingsRepository.fisheyeConfig(app))
@@ -238,13 +244,16 @@ class CameraEngine(
             nextReport = 0
         }
 
-        suspend fun poll(control: CoroutineScope) {
+        suspend fun poll() {
             val metrics = native.metrics()
             val now = SystemClock.elapsedRealtime()
             for (slot in slots) slot.poll(control, manager, config.size, metrics, now)
             preview = PreviewSnapshot(sizeLabel, descriptions, config.size, LongArray(slots.size) { metrics.previewFrames(it) },
                 metrics.compositeFrames, metrics.compositeFpsMilli)
             if (requested) recorder.poll(config, slots, metrics, now)
+            // Keep the existing stopping indication until publication, without
+            // holding up surface commands, camera health or the preview counters.
+            else if (recorder.finalizing) return
             if (now >= nextReport || metrics.onlineMask != liveMask || lastStatus?.phase != recorder.phase ||
                 lastNotice != recorder.notice) {
                 liveMask = metrics.onlineMask

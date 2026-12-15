@@ -11,6 +11,8 @@ import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.recording.RecordingStage
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -53,8 +55,8 @@ class RecordingRecoveryTest {
                 GlesNative.signalFrame(handle, 0)
                 SystemClock.sleep(32)
                 metrics.read(handle)
-                check(SystemClock.elapsedRealtime() < deadline && metrics.active) { GlesNative.getLastError() }
-            } while (metrics.recording().encodedSamples < 4)
+                check(SystemClock.elapsedRealtime() < deadline && metrics.active) { GlesNative.recordingError(handle) }
+            } while (metrics.recording().writtenSamples < 4)
             val live = directory.listFiles()!!.single { it.name.endsWith(".mp4.recording") }
             val final = File(live.path.removeSuffix(".recording"))
             NativePlayback.recover(roots)
@@ -63,7 +65,7 @@ class RecordingRecoveryTest {
             // Keep the journal descriptor open across unlink so the fixture has
             // the writer's exact final sample hashes, including any drained EOS.
             val journal = RandomAccessFile(live.path + ".idx", "r").use { stream ->
-                check(GlesNative.stopRecording(handle, 2_000)) { GlesNative.getLastError() }
+                assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
                 ByteArray(stream.length().toInt()).also { stream.readFully(it) }
             }
             val samples = timestamps(final)

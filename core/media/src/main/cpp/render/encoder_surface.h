@@ -36,9 +36,12 @@ public:
     bool failed() const { return failed_.load(); }
     int64_t presented() const { return presented_.load(); }
     int64_t skipped() const { return skipped_.load(); }
+    int64_t gopRejected() const { return gopRejected_.load(); }
+    int64_t backlogRejected() const { return backlogRejected_.load(); }
+    int64_t gopWaitUs() const { return gopWaitUs_.load(); }
 
     // Producer only. No GPU/codec waits, no recording draw, no allocation on the CPU.
-    bool offer(Renderer& renderer, std::optional<int64_t> ptsNs, int64_t dequeued, int64_t& dropped);
+    bool offer(Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer, int64_t& dropped);
     void releaseInputs(); // Preview context, after stop() has joined.
 
 private:
@@ -59,6 +62,8 @@ private:
     CodecBacklog backlog_;
     int extraFrames_ = 0;
     std::atomic<int64_t> presented_{0}, skipped_{0};
+    std::atomic<int64_t> gopRejected_{0}, backlogRejected_{0}, gopWaitUs_{0};
+    int64_t blockedSinceNs_ = -1;
     std::atomic<bool> failed_{false};
     std::mutex initMutex_;
     std::condition_variable initialized_;

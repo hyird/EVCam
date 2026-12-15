@@ -5,13 +5,13 @@
 #include <array>
 #include <cstdarg>
 #include <cstdio>
-#include <mutex>
 
 namespace evcam {
 namespace {
 constexpr auto kTag = "EVCamMedia";
-std::mutex errorLock;
-std::array<char, 512> diagnostic{};
+// Errors are returned to the immediate caller. Cross-thread owners explicitly
+// relay their own result instead of racing an unrelated camera or UI operation.
+thread_local std::string diagnostic;
 }  // namespace
 
 void setError(const char* format, ...) {
@@ -20,10 +20,7 @@ void setError(const char* format, ...) {
     va_start(args, format);
     std::vsnprintf(message.data(), message.size(), format, args);
     va_end(args);
-    {
-        std::scoped_lock lock(errorLock);
-        diagnostic = message;
-    }
+    diagnostic = message.data();
     __android_log_write(ANDROID_LOG_ERROR, kTag, message.data());
 }
 
@@ -34,8 +31,6 @@ void logInfo(const char* format, ...) {
     va_end(args);
 }
 
-std::string lastError() {
-    std::scoped_lock lock(errorLock);
-    return diagnostic.data();
-}
+std::string lastError() { return diagnostic; }
+void relayError(const std::string& message) { diagnostic = message; }
 }  // namespace evcam

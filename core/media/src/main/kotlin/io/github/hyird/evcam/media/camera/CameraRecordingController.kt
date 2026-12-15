@@ -6,36 +6,48 @@ import io.github.hyird.evcam.domain.camera.RecordingPhase
 import io.github.hyird.evcam.media.jni.NativeCompositor
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.recording.EncoderHistory
 import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.EncodingProfiles
+import io.github.hyird.evcam.media.recording.RecordingMetrics
 import io.github.hyird.evcam.media.recording.RecordingProgress
+import io.github.hyird.evcam.media.recording.RecordingStage
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.RecordingConfig
 import io.github.hyird.evcam.platform.settings.StorageCleanupSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import io.github.hyird.evcam.platform.storage.StoragePathHelper.RecordingTarget
 import io.github.hyird.evcam.platform.storage.StoragePathHelper.StorageLocation
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 
-/** One recording request can outlive several writers. Only the control coroutine changes ownership. */
+/** One request may outlive several writers. Only the control dispatcher changes ownership. */
 internal class CameraRecordingController(
     private val context: Context,
     private val native: NativeCompositor,
+    private val control: CoroutineScope,
+    private val wake: () -> Unit,
 ) {
     private val segments = PlaybackCacheMaintainer.SegmentListener(context)
     private var encoders = ArrayDeque<EncodingProfile>()
     private var session: Session? = null
+    private var released: Deferred<Unit>? = null
+    private var probe: Deferred<StoragePreparation?>? = null
     private var retryAt = 0L
     private var changePending = false
+    private var encoderFailures = 0
     private val route = RecordingRoute(StoragePathHelper.preferredLocation(context))
     private var reserve = StorageCleanupSettings.reservedSpaceBytes(context)
     private var nextProbe = 0L
 
+    var finalizing = false
+        private set
     var phase = RecordingPhase.IDLE
         private set
-    var notice = ""
+    var notice: RecordingNotice? = null
         private set
     val progress get() = session?.progress
     val profile get() = session?.profile
@@ -45,174 +57,283 @@ internal class CameraRecordingController(
     val fallingBack get() = route.preferred == StorageLocation.USB && location == StorageLocation.INTERNAL
 
     fun settingsChanged() {
+        cancelProbe()
+        session?.preparedSegment = -1
         changePending = true
+        nextProbe = 0
         retryAt = 0
     }
 
     fun storageChanged(ejectedRoot: String?) {
+        settingsChanged()
         if (ejectedRoot == null) {
             route.refresh(StoragePathHelper.preferredLocation(context))
             reserve = StorageCleanupSettings.reservedSpaceBytes(context)
-        } else {
-            val active = session ?: return
-            active.confirmDestination()
-            if (route.eject(ejectedRoot, active.current, active.destination, SystemClock.elapsedRealtime())) {
-                finish()
-                retry("U 盘已移除，正在切换存储位置", 0)
-            }
+            return
         }
-        nextProbe = 0
-        settingsChanged()
+        val active = session ?: return
+        active.confirmDestination()
+        if (route.eject(ejectedRoot, active.current, active.destination, SystemClock.elapsedRealtime())) {
+            finish()
+            retry(RecordingNotice.UsbRemoved, 0)
+        } else if (route.affected(ejectedRoot, active.destination)) {
+            // Withdraw a previously queued switch immediately, before the next sync sample.
+            active.destination = active.current
+            active.configureNext()
+        }
     }
 
     suspend fun poll(config: RecordingConfig, slots: List<CameraSlot>, metrics: NativeMetricsSnapshot, now: Long) {
         if (slots.none { it.live }) {
             finish()
             phase = RecordingPhase.RECOVERING
-            notice = "等待摄像头恢复，暂无有效画面"
+            notice = RecordingNotice.WaitingForCamera
             return
         }
         val current = session
         if (current == null) {
-            if (now >= retryAt) start(config, slots.maxOf { it.rateHint }, now)
+            if (now >= retryAt && lifetime.available) start(config, slots, now)
             return
         }
         current.confirmDestination()
-        if (!metrics.active) {
-            val storageFailed = metrics.storageFailed
-            AppLog.e(TAG, "Writer interrupted: ${native.lastError()}")
+        val stats = metrics.recording()
+        val fault = if (metrics.active) current.progress.update(now, stats) else metrics.fault
+        val overloaded = current.profile.dual && current.progress.overloaded
+        if (!metrics.active || fault != RecordingStage.NONE || overloaded) {
+            val error = if (!metrics.active) native.recordingError() else ""
+            AppLog.w(TAG, "Interrupt $fault dualOverload=$overloaded ${current.current.directory}: $stats $error")
             finish()
-            if (storageFailed || native.metrics().storageFailed) storageFailure(current.current)
-            else encoderFailure("编码中断")
+            when {
+                fault.storage -> storageFailure(current.current)
+                fault == RecordingStage.CAPTURE || fault == RecordingStage.PRESENT ->
+                    retry(RecordingNotice.WriteStalled, 0)
+                else -> encoderFailure(if (!metrics.active || overloaded) EncoderFailureCause.INTERRUPTED else EncoderFailureCause.STALLED)
+            }
             return
         }
-        if (now >= nextProbe) {
-            if (current.current.location == StorageLocation.USB && !current.current.directory.canWrite()) {
+        if (!updateStorage(current, config, stats, now)) return
+        phase = current.progress.phase
+        if (phase == RecordingPhase.RECORDING && now - current.progress.startedAt >= RETRY_MS) encoderFailures = 0
+        notice = when (phase) {
+            RecordingPhase.STARTING -> RecordingNotice.WaitingForFrame
+            RecordingPhase.RECOVERING -> RecordingNotice.WriteStalled
+            else -> null
+        }
+        current.update(config, stats, now)
+    }
+
+    private fun cancelProbe() {
+        probe?.cancel()
+        probe = null
+    }
+
+    // A probe never waits in the mailbox. Its result is accepted at the next poll only if
+    // the request, storage generation and configuration are still current.
+    private fun prepare(config: RecordingConfig, now: Long, fps: Int, current: Session?, plan: RecordingMetrics?) {
+        val location = route.target(now)
+        val checked = current?.current
+        val reserved = reserve
+        probe = control.async {
+            if (encoders.isEmpty()) {
+                val profiles = withContext(Dispatchers.IO) {
+                    EncodingProfiles(config.size.width, config.size.height, fps, config.codec).discover()
+                }
+                encoders = history.filter(profiles)
+            }
+            val profile = encoders.firstOrNull() ?: return@async null
+            StoragePreparation.prepare(context, location, checked, plan?.bitrate ?: profile.bitrate,
+                config.segmentDurationMs, reserved, plan, segments.latest)
+        }.also { job -> job.invokeOnCompletion { if (it == null) wake() } }
+    }
+
+    private fun scheduleProbe(now: Long, target: RecordingTarget) {
+        nextProbe = if (route.preferred == StorageLocation.USB || target.location == StorageLocation.USB)
+            now + PROBE_MS else Long.MAX_VALUE
+    }
+
+    private suspend fun updateStorage(current: Session, config: RecordingConfig, stats: RecordingMetrics, now: Long): Boolean {
+        val pending = probe
+        if (pending != null) {
+            if (!pending.isCompleted) return true
+            probe = null
+            val result = requireNotNull(pending.await())
+            if (result.checked != current.current) {
+                current.preparedSegment = -1
+                nextProbe = 0
+            } else if (!result.writable) {
                 finish()
                 storageFailure(current.current)
-                return
+                return false
+            } else {
+                // A failed prediction must not truncate a valid segment. An unavailable
+                // alternative USB volume can be deferred without leaving internal storage.
+                current.destination = if (!result.ready && result.target.location == StorageLocation.USB &&
+                    current.current.location != StorageLocation.USB) {
+                    route.usbFailed(now)
+                    current.current
+                } else result.target
+                scheduleProbe(now, current.destination)
             }
-            current.destination = destination(now)
         }
-        val stats = metrics.recording()
-        current.segment = stats.segmentIndex + 1
-        current.bitrate = stats.bitrate
-        if (current.progress.update(now, stats) == RecordingProgress.Action.RESTART) {
-            val saved = finish()
-            if (!saved && native.metrics().storageFailed) storageFailure(current.current)
-            else encoderFailure("编码器长时间未写入")
-            return
+        val reserveNext = reserve > 0 && stats.remainingMs in 0..PROBE_MS && current.preparedSegment != stats.segmentIndex
+        if (now >= nextProbe || reserveNext) {
+            if (reserveNext) current.preparedSegment = stats.segmentIndex
+            prepare(config, now, current.profile.rateHint, current, if (reserveNext) stats else null)
         }
-        phase = current.progress.phase
-        notice = when (phase) {
-            RecordingPhase.STARTING -> "等待首个有效录像帧"
-            RecordingPhase.RECOVERING -> "录像写入停滞，正在检查编码器和存储"
-            else -> ""
-        }
-        current.update(config)
+        return true
     }
 
-    private fun destination(now: Long): RecordingTarget {
-        nextProbe = if (route.preferred == StorageLocation.USB || location == StorageLocation.USB) now + 5_000L else Long.MAX_VALUE
-        return StoragePathHelper.recordingTarget(context, route.target(now))
-    }
-
-    private suspend fun start(config: RecordingConfig, fps: Int, now: Long) {
-        val target = if (encoders.isEmpty()) coroutineScope {
-            val profiles = async(Dispatchers.IO) {
-                EncodingProfiles(config.size.width, config.size.height, fps, config.codec).discover()
+    private suspend fun start(config: RecordingConfig, slots: List<CameraSlot>, now: Long) {
+        val pending = probe
+        if (pending == null) {
+            if (phase == RecordingPhase.IDLE) {
+                phase = RecordingPhase.STARTING
+                notice = RecordingNotice.WaitingForFrame
             }
-            val target = destination(now)
-            encoders = profiles.await()
-            target
-        } else destination(now)
-        val profile = encoders.firstOrNull()
-        if (profile == null) {
-            retry("所选编码格式没有支持 ${config.size} 和最低目标码率的编码器", RETRY_MS)
+            prepare(config, now, slots.maxOf { it.rateHint }, null, null)
             return
         }
-        if (!native.startRecording(target.directory, profile, config.segmentDurationMs, System.currentTimeMillis(), reserve, segments)) {
-            val storageFailed = native.metrics().storageFailed
-            AppLog.e(TAG, "Start failed: ${profile.codecName} ${profile.width}×${profile.height}: ${native.lastError()}")
-            if (storageFailed) storageFailure(target) else encoderFailure("编码器启动失败")
+        if (!pending.isCompleted) return
+        probe = null
+        val prepared = pending.await()
+        if (prepared == null) {
+            retry(RecordingNotice.UnsupportedEncoder(config.size.width, config.size.height), RETRY_MS)
+            return
+        }
+        val target = prepared.target
+        if (!prepared.ready) {
+            storageFailure(target)
+            return
+        }
+        val profile = encoders.first()
+        if (!lifetime.begin()) return
+        var started = false
+        try {
+            started = native.startRecording(target.directory, profile, config.segmentDurationMs, System.currentTimeMillis(), reserve, segments)
+        } finally {
+            if (!started) lifetime.end()
+        }
+        if (!started) {
+            val fault = native.metrics().fault
+            AppLog.e(TAG, "Start failed $fault: ${profile.codecName} ${profile.width}×${profile.height}: ${native.recordingError()}")
+            when {
+                fault.storage -> storageFailure(target)
+                fault == RecordingStage.CAPTURE -> retry(RecordingNotice.WriteStalled, RETRY_MS)
+                else -> encoderFailure(EncoderFailureCause.START_FAILED)
+            }
             return
         }
         AppLog.i(TAG, "Started ${profile.codecName} dual=${profile.dual} ${profile.width}×${profile.height} hint=${profile.rateHint} target=${target.location}")
+        scheduleProbe(now, target)
         changePending = false
-        session = Session(profile, target)
+        session = Session(profile, target, config.segmentDurationMs)
         phase = RecordingPhase.STARTING
-        notice = "等待首个有效录像帧"
+        notice = RecordingNotice.WaitingForFrame
     }
 
     private fun storageFailure(target: RecordingTarget) {
         if (target.location == StorageLocation.USB) {
             StoragePathHelper.clearCache()
             route.usbFailed(SystemClock.elapsedRealtime())
-            retry("U 盘不可写，正在切换存储位置", 0)
-        } else {
-            retry("存储不可写或空间不足，请检查目录、权限和预留空间", RETRY_MS)
-        }
+            retry(RecordingNotice.UsbUnwritable, 0)
+        } else retry(RecordingNotice.StorageUnavailable, RETRY_MS)
     }
 
-    private fun encoderFailure(reason: String) {
+    private fun encoderFailure(reason: EncoderFailureCause) {
         val failed = encoders.removeFirst()
-        if (failed.dual) retry("$reason，正在回退单编码器", 0)
-        else if (encoders.isNotEmpty()) retry("$reason，正在切换同分辨率编码器", 0)
-        else retry("$reason，暂无可用的同分辨率编码器", RETRY_MS)
+        ++encoderFailures
+        AppLog.w(TAG, "Encoder failure #$encoderFailures ${failed.codecName} hevc=${failed.hevc} dual=${failed.dual} ${failed.width}×${failed.height}")
+        history.rejectDual(failed)
+        val recovery = when {
+            failed.dual -> EncoderRecovery.SINGLE
+            encoders.isNotEmpty() -> EncoderRecovery.SWITCH
+            else -> EncoderRecovery.EXHAUSTED
+        }
+        retry(RecordingNotice.EncoderFailure(reason, recovery), if (recovery == EncoderRecovery.EXHAUSTED) RETRY_MS else 0)
     }
 
-    private fun retry(reason: String, delay: Long) {
+    private fun retry(reason: RecordingNotice, delay: Long) {
         phase = if (delay == 0L) RecordingPhase.RECOVERING else RecordingPhase.FAILED
         retryAt = SystemClock.elapsedRealtime() + delay
-        notice = if (delay == 0L) reason else "$reason，稍后自动重试"
-        AppLog.w(TAG, notice)
+        notice = reason
+        AppLog.w(TAG, "Recording recovery: $reason, delay=$delay")
     }
 
     fun stop() {
-        if (phase == RecordingPhase.IDLE) return
-        notice = if (finish()) "" else "上一段未能正常保存，请检查存储设备"
+        finish()
+        notice = null
         phase = RecordingPhase.IDLE
         encoders.clear()
+        encoderFailures = 0
         retryAt = 0
     }
 
-    private fun finish(): Boolean {
-        if (session == null) return true
+    private fun finish() {
+        cancelProbe()
+        if (session == null) return
         session = null
-        return native.stopRecording().also { if (!it) AppLog.e(TAG, "Recording drain failed: ${native.lastError()}") }
+        finalizing = true
+        released = lifetime.retire(control, native::stopRecording) { fault ->
+            finalizing = false
+            if (fault != RecordingStage.NONE) {
+                AppLog.e(TAG, "Recording drain failed at $fault")
+                if (phase == RecordingPhase.IDLE) notice = RecordingNotice.SaveFailed
+            }
+            wake()
+        }
     }
+
+    suspend fun awaitInputsReleased() { released?.await() }
 
     private inner class Session(
         val profile: EncodingProfile,
         var current: RecordingTarget,
+        private var durationMs: Long,
     ) {
         val progress = RecordingProgress(SystemClock.elapsedRealtime())
         var segment = 0
         var bitrate = profile.bitrate
+        var preparedSegment = -1
         var destination = current
         private var queued = current
         private var requestedBitrate = profile.bitrate
+        private var nextRequest = 0L
+        private var nextReport = progress.startedAt + 10_000L
 
-        // A requested change is not the active path until the writer rotates on a sync sample.
         fun confirmDestination() {
             if (queued != current && native.usingDirectory(queued.directory)) current = queued
         }
 
-        fun update(config: RecordingConfig) {
-            val next = profile.adjustedBitrate(requestedBitrate, progress.fps)
-            if (next != requestedBitrate) {
-                native.requestBitrate(next)
-                requestedBitrate = next
-            }
-            if (!changePending && queued == destination) return
-            native.configureNext(destination.directory, config.segmentDurationMs, reserve)
+        fun configureNext() {
+            native.configureNext(destination.directory, durationMs, reserve)
             queued = destination
             changePending = false
+        }
+
+        fun update(config: RecordingConfig, stats: RecordingMetrics, now: Long) {
+            segment = stats.segmentIndex + 1
+            bitrate = stats.bitrate
+            val next = profile.adjustedBitrate(bitrate, progress.fps)
+            if (next != bitrate && (next != requestedBitrate || now >= nextRequest)) {
+                native.requestBitrate(next)
+                requestedBitrate = next
+                nextRequest = now + RETRY_MS
+            }
+            if (now >= nextReport) {
+                AppLog.d(TAG, "${profile.codecName} dual=${profile.dual} ${current.location} fps=${progress.fps} $stats")
+                nextReport = now + 10_000L
+            }
+            if (!changePending && queued == destination) return
+            durationMs = config.segmentDurationMs
+            configureNext()
         }
     }
 
     private companion object {
         const val TAG = "CameraRecording"
         const val RETRY_MS = 5_000L
+        const val PROBE_MS = 5_000L
+        val lifetime = RecordingLifetime(PlaybackCacheMaintainer::setRecordingActive)
+        val history = EncoderHistory()
     }
 }
