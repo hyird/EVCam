@@ -61,11 +61,14 @@ internal object GlesNative {
                 released()
                 return@withContext RecordingStage.NONE
             }
-            withContext(Dispatchers.IO) { joinEncoder(retired) }
-            releaseEncoder(handle, retired)
-            val result: Int
+            var result = RecordingStage.CODEC.ordinal
             try {
-                released()
+                try {
+                    withContext(Dispatchers.IO) { joinEncoder(retired) }
+                    releaseEncoder(handle, retired)
+                } finally {
+                    released()
+                }
             } finally {
                 result = withContext(Dispatchers.IO) { finishRecording(retired, timeoutMs) }
             }

@@ -61,6 +61,9 @@ class AdbPermissionHelper(context: Context) {
     suspend fun executeScriptFile(scriptPath: String, onLog: (String) -> Unit): Boolean =
         execute(onLog) { doExecuteScript(scriptPath, it) }
 
+    suspend fun optimizeG2dAffinity(onLog: (String) -> Unit): Boolean =
+        execute(onLog) { doOptimizeG2d(it) }
+
     private suspend fun execute(onLog: (String) -> Unit, work: (Callback) -> Boolean): Boolean = coroutineScope {
         val worker = async(adbIo) {
             resetState()
@@ -131,6 +134,14 @@ class AdbPermissionHelper(context: Context) {
             connectAdb = { connectAdb(callback) },
             log = { message -> log(callback, message) },
         ).executeWithRetry(scriptPath)
+    }
+
+    private fun doOptimizeG2d(callback: Callback): Boolean {
+        return AdbG2dOptimizer(
+            adbClient = adbClient,
+            connectAdb = { connectAdb(callback) },
+            log = { message -> log(callback, message) },
+        ).optimize()
     }
 
     private fun connectAdb(callback: Callback): Boolean {

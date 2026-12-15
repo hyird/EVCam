@@ -45,6 +45,7 @@ internal class PermissionSettingsSection(
             setPadding(0, 0, 0, cards.dp(16))
         })
         content.addView(adbCard())
+        content.addView(g2dOptimizationCard())
         content.addView(sectionTitle("基础权限"))
         content.addView(permissionRow("相机权限", "用于录制视频和预览", PermissionStatusChecker::hasCameraPermission) {
             PermissionSettingsNavigator.requestRuntimePermissions(activity, arrayOf(Manifest.permission.CAMERA))
@@ -120,6 +121,32 @@ internal class PermissionSettingsSection(
             addView(LinearLayout(activity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(cards.cardTexts("ADB 一键获取权限", "通过本机 ADB (localhost:5555) 自动授予所有权限"))
+                addView(button)
+            })
+            addView(log)
+        }
+    }
+
+    private fun g2dOptimizationCard(): View {
+        val log = ActionLog()
+        val button = cards.actionButton("一键优化")
+        button.setOnClickListener {
+            runAction(button, log, "正在优化...") {
+                val success = AdbPermissionHelper(activity).optimizeG2dAffinity(log::append)
+                Toast.makeText(
+                    activity,
+                    if (success) "优化已完成（重启后恢复默认）" else "优化未完成，请查看日志",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        return cards.cardContainer().apply {
+            addView(LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(cards.cardTexts(
+                    "一键优化",
+                    "临时优化录像相关系统调度，减轻高负载掉帧。不修改系统分区，重启车机后恢复默认。",
+                ))
                 addView(button)
             })
             addView(log)

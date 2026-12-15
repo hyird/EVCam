@@ -17,10 +17,14 @@ data class RecordingUiState(
 
     /** Live frame/rate counters throttle; control, phase, readiness and avoidance transitions deliver immediately. */
     internal fun sameTransition(other: RecordingUiState): Boolean =
+        sameNotificationTransition(other) &&
+            previewReady == other.previewReady &&
+            previewPaused == other.previewPaused
+
+    /** Foreground notifications do not render preview readiness or pause state. */
+    internal fun sameNotificationTransition(other: RecordingUiState): Boolean =
         wanted == other.wanted &&
             suspended == other.suspended &&
-            previewReady == other.previewReady &&
-            previewPaused == other.previewPaused &&
             camera.phase == other.camera.phase &&
             camera.notice == other.camera.notice
 

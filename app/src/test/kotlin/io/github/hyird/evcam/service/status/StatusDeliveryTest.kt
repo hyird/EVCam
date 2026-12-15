@@ -97,4 +97,20 @@ class StatusDeliveryTest {
         delivery.offer(active.copy(wanted = false))
         assertTrue(seen.isEmpty())
     }
+
+    @Test
+    fun notificationDeliveryThrottlesPreviewOnlyTransitions() = runTest {
+        val delivery = StatusDelivery(
+            this, active, intervalMs = 30_000L, now = { testScheduler.currentTime },
+            emit = { seen.add(it) }, sameTransition = RecordingUiState::sameNotificationTransition,
+        )
+        val previewReady = active.copy(previewFrames = 1L)
+        val previewPaused = previewReady.copy(previewPaused = true)
+        delivery.offer(previewReady)
+        delivery.offer(previewPaused)
+        assertTrue(seen.isEmpty())
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(listOf(previewPaused), seen)
+    }
 }

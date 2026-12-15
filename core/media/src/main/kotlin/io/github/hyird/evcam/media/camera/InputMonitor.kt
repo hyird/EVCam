@@ -33,7 +33,7 @@ internal class InputMonitor {
 
     /** Native has already expired a previously live image. Allow a new HAL time to warm up. */
     fun stalled(now: Long, online: Boolean, latched: Long): Boolean {
-        if (!online) return live || now - openedAt >= 3_000L
+        if (!online) return live || now - openedAt >= FIRST_FRAME_TIMEOUT_MS
         live = true
         failures = 0
         val elapsed = now - lastSample
@@ -46,4 +46,8 @@ internal class InputMonitor {
     }
 
     fun rateHint(advertised: Int): Int = if (!live) 0 else fps.roundToInt().takeIf { it > 0 } ?: advertised
+
+    companion object {
+        const val FIRST_FRAME_TIMEOUT_MS = 8_000L
+    }
 }

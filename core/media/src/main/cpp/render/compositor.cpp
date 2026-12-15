@@ -43,6 +43,8 @@ Compositor::~Compositor() {
 }
 
 bool Compositor::invoke(const Command& command, bool redraw) {
+    // Serialize concurrent callers (e.g., parallel camera slot open/close) so command_ is never overwritten.
+    std::scoped_lock invokeLock(invokeMutex_);
     std::unique_lock lock(mutex_);
     if (!loop_) {
         relayError(commandError_);
@@ -282,7 +284,7 @@ void Compositor::run() {
             commandError_ = lastError();
             result_ = false;
             command_ = nullptr;
-            wake_.notify_one();
+            wake_.notify_all();
         }
     }
 }

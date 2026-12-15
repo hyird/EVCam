@@ -37,7 +37,10 @@ internal class RecordingLifetime(private val activity: (Boolean) -> Unit) {
             withContext(NonCancellable) {
                 val result = try {
                     stop { inputs.complete(Unit) }
+                } catch (_: Throwable) {
+                    RecordingStage.CODEC
                 } finally {
+                    inputs.complete(Unit)
                     end()
                 }
                 completed(result)

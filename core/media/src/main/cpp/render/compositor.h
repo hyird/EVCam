@@ -96,6 +96,7 @@ private:
     Clock::time_point fpsStart_{};
     Clock::time_point nextSlowTickWarn_{};
 
+    std::mutex invokeMutex_;
     std::mutex mutex_;
     std::condition_variable wake_;
     RenderLoop* loop_ = nullptr;

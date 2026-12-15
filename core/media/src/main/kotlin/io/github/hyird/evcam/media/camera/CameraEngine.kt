@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The service owns the main scope. Only the control coroutine and its slot jobs borrow the JNI owner. */
 class CameraEngine(
@@ -239,13 +240,27 @@ class CameraEngine(
         preview = null
         pipeline = null
         outputs.bind(null)
+        var slotsMs = 0L
+        var inputsMs = 0L
+        var nativeMs = 0L
+        var inputsTimedOut = false
         withContext(NonCancellable) {
             current.recorder.stop()
+            val t0 = SystemClock.elapsedRealtime()
             coroutineScope { for (slot in current.slots) launch { slot.close() } }
-            current.recorder.awaitInputsReleased()
+            val t1 = SystemClock.elapsedRealtime()
+            slotsMs = t1 - t0
+            inputsTimedOut = withTimeoutOrNull(RELEASE_INPUTS_TIMEOUT_MS) {
+                current.recorder.awaitInputsReleased()
+            } == null
+            val t2 = SystemClock.elapsedRealtime()
+            inputsMs = t2 - t1
+            if (inputsTimedOut) AppLog.w(TAG, "Timed out waiting for recording inputs release after ${inputsMs}ms")
             current.native.close()
+            nativeMs = SystemClock.elapsedRealtime() - t2
         }
-        AppLog.perf(TAG, "releasePipeline", SystemClock.elapsedRealtime() - startedMs)
+        val totalMs = SystemClock.elapsedRealtime() - startedMs
+        AppLog.perf(TAG, "releasePipeline", totalMs, "slots=${slotsMs}ms inputs=${inputsMs}ms native=${nativeMs}ms timeout=$inputsTimedOut")
     }
 
     override fun close() = worker.cancel()
@@ -344,6 +359,7 @@ class CameraEngine(
 
     private companion object {
         const val TAG = "CameraEngine"
+        const val RELEASE_INPUTS_TIMEOUT_MS = 5_000L
         val devices = Semaphore(1)
     }
 }

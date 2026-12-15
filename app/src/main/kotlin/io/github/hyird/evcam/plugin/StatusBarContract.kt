@@ -21,7 +21,7 @@ internal object StatusBarContract {
     const val APP_PACKAGE = "io.github.hyird.evcam"
     const val NOTIFICATION_ID = 2001
     const val PLUGIN_ID = 132
-    const val METRICS_INTERVAL_MS = 15_000L
+    const val METRICS_INTERVAL_MS = 30_000L
     private const val ICON_ID = "flag_status_icon_id"
     private const val EXTRA_RECORDING = "io.github.hyird.evcam.recording"
     private const val EXTRA_WANTED = "io.github.hyird.evcam.wanted"

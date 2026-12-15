@@ -105,6 +105,7 @@ private:
     void startThumbnailReadback(SegmentWriter& writer, const CameraImages& images);
     void harvestThumbnail(SegmentWriter& writer, bool wait);
     bool present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame);
+    bool finishFrame(Frames::Frame& frame);
     void clearBanks();
 
     const EGLDisplay display_;
@@ -122,6 +123,7 @@ private:
     std::vector<uint8_t> thumbScratch_;
     bool eglWaitSyncSupported_ = false;
     Frames frames_;
+    Frames::Frame* pendingRelease_ = nullptr;
     CodecBacklog backlog_;
     int extraFrames_ = 0;
     std::atomic<int64_t> presented_{0}, skipped_{0};

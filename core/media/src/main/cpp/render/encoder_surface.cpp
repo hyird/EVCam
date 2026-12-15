@@ -77,6 +77,7 @@ EncoderSurface::~EncoderSurface() {
 }
 
 void EncoderSurface::clearBanks() {
+    pendingRelease_ = nullptr;
     for (auto& bank : frames_.banks()) {
         bank.image.clear(display_);
     }
@@ -256,6 +257,27 @@ void EncoderSurface::startThumbnailReadback(SegmentWriter& writer, const CameraI
     glViewport(0, 0, width_, height_);
 }
 
+bool EncoderSurface::finishFrame(Frames::Frame& frame) {
+    bool ok = true;
+    if (frame.image.readFence) {
+        ScopedTrace fenceTrace("EVCamEncode::fenceWait");
+        const auto waitStart = SwapTiming::Clock::now();
+        auto fence = std::exchange(frame.image.readFence, {});
+        ok = fence.clientWait(display_, 2'000'000'000ULL);
+        const auto waitEnd = SwapTiming::Clock::now();
+        const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            waitEnd - waitStart).count();
+        fenceMaxUs_ = std::max(fenceMaxUs_, waitUs);
+        if (waitUs >= 30'000 && waitEnd >= nextSlowWarn_) {
+            logWarn("Encode readFence wait slow: %" PRId64 " us", waitUs);
+            nextSlowWarn_ = waitEnd + std::chrono::seconds(5);
+        }
+    }
+    frame.image.clear(display_);
+    if (pendingRelease_ == &frame) pendingRelease_ = nullptr;
+    return ok;
+}
+
 bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::Frame& frame) {
     ScopedTrace trace("EVCamEncode::present");
     const auto presentStart = SwapTiming::Clock::now();
@@ -303,6 +325,12 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
     }
     auto read = GpuFence::create(display_, clientVersion_);
     if (!read) return false;
+    glFlush();
+    // Reclaim the previously sampled camera AImages before blocking on encoder BufferQueue backpressure.
+    if (pendingRelease_ && !finishFrame(*pendingRelease_)) {
+        read.destroy(display_);
+        return false;
+    }
     // BufferQueue backpressure belongs exclusively to this thread.
     const auto swapStart = SwapTiming::Clock::now();
     if (!eglSwapBuffers(display_, surface)) {
@@ -314,6 +342,7 @@ bool EncoderSurface::present(SegmentWriter& writer, EGLSurface surface, Frames::
     const int64_t swapUs = std::chrono::duration_cast<std::chrono::microseconds>(presentEnd - swapStart).count();
     swapMaxUs_ = std::max(swapMaxUs_, swapUs);
     capture.readFence = read;
+    pendingRelease_ = &frame;
     ++presented_;
     if (const auto report = presentTiming_.record(presentEnd, presentEnd - presentStart)) {
         const int64_t curSkipped = skipped_.load(std::memory_order_relaxed);
@@ -485,23 +514,7 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
             return present(writer, surfaces[lane], frame);
         };
         const auto finish = [this](Frames::Frame& frame) {
-            bool ok = true;
-            if (frame.image.readFence) {
-                ScopedTrace fenceTrace("EVCamEncode::fenceWait");
-                const auto waitStart = SwapTiming::Clock::now();
-                auto fence = std::exchange(frame.image.readFence, {});
-                ok = fence.clientWait(display_, 2'000'000'000ULL);
-                const auto waitEnd = SwapTiming::Clock::now();
-                const int64_t waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                    waitEnd - waitStart).count();
-                fenceMaxUs_ = std::max(fenceMaxUs_, waitUs);
-                if (waitUs >= 30'000 && waitEnd >= nextSlowWarn_) {
-                    logWarn("Encode readFence wait slow: %" PRId64 " us", waitUs);
-                    nextSlowWarn_ = waitEnd + std::chrono::seconds(5);
-                }
-            }
-            frame.image.clear(display_);
-            return ok;
+            return finishFrame(frame);
         };
         if (!frames_.consume(resume, submit, finish)) {
             writer.fault().record(RecordingStage::Present, lastError());

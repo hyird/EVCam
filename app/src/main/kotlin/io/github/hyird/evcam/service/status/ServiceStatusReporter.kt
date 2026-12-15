@@ -30,7 +30,11 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
     fun startForeground() {
         if (closed || foreground != null) return
         notifications.startForeground(current)
-        foreground = delivery(StatusBarContract.METRICS_INTERVAL_MS, notifications::update)
+        foreground = delivery(
+            StatusBarContract.METRICS_INTERVAL_MS,
+            RecordingUiState::sameNotificationTransition,
+            notifications::update,
+        )
     }
 
     fun showToast(message: String) {
@@ -62,8 +66,12 @@ internal class ServiceStatusReporter(service: CameraForegroundService, private v
         if (candidate != current) update(candidate)
     }
 
-    private fun delivery(intervalMs: Long, emit: (RecordingUiState) -> Unit) = StatusDelivery(
-        scope, current, intervalMs, SystemClock::uptimeMillis, emit,
+    private fun delivery(
+        intervalMs: Long,
+        sameTransition: (RecordingUiState, RecordingUiState) -> Boolean = RecordingUiState::sameTransition,
+        emit: (RecordingUiState) -> Unit,
+    ) = StatusDelivery(
+        scope, current, intervalMs, SystemClock::uptimeMillis, emit, sameTransition,
     )
 
     private fun update(next: RecordingUiState) {
@@ -92,6 +100,7 @@ internal class StatusDelivery(
     private val intervalMs: Long,
     private val now: () -> Long,
     private var emit: ((RecordingUiState) -> Unit)?,
+    private val sameTransition: (RecordingUiState, RecordingUiState) -> Boolean = RecordingUiState::sameTransition,
 ) {
     private var due = now() + intervalMs
     private var pending: RecordingUiState? = null
@@ -104,7 +113,7 @@ internal class StatusDelivery(
             return
         }
         val time = now()
-        if (time >= due || !delivered.sameTransition(next)) {
+        if (time >= due || !sameTransition(delivered, next)) {
             discardPending()
             deliver(next, time)
             return

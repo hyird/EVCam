@@ -69,4 +69,20 @@ class RecordingLifetimeTest {
             assertEquals(listOf(true, false), activity)
         }
     }
+
+    @Test fun failureBeforeReleaseCallbackStillUnblocksInputsAndResetsLifetime() = runTest {
+        val control = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
+        val activity = mutableListOf<Boolean>()
+        val lifetime = RecordingLifetime { activity += it }
+        assertTrue(lifetime.begin())
+        val done = CompletableDeferred<RecordingStage>()
+        val released = lifetime.retire(control, {
+            throw IllegalStateException("stop failed")
+        }) { done.complete(it) }
+        released.await()
+        assertEquals(RecordingStage.CODEC, done.await())
+        assertTrue(lifetime.available)
+        assertEquals(listOf(true, false), activity)
+        control.cancel()
+    }
 }

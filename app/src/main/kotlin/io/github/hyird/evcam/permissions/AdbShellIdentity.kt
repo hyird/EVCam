@@ -45,7 +45,8 @@ internal class AdbShellIdentity(
         }
         val uid = output.toIntOrNull()
         if (uid == null || uid < 0 || uid.toString() != output) {
-            log("[ERROR] 无法确认 ADB shell 的 UID，已停止操作")
+            val preview = output.replace("\r", "\\r").replace("\n", "\\n").take(64).ifEmpty { "<empty>" }
+            log("[ERROR] 无法确认 ADB shell 的 UID（输出: $preview），已停止操作")
             return null
         }
         return uid

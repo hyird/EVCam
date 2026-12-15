@@ -118,8 +118,8 @@ class EncodingProfilesTest {
         val profiles = encoders.ranked()
         assertEquals(listOf(60, 60, 30, 30), profiles.map { it.rateHint })
         for (profile in profiles) {
-            assertEquals(16_000_000..50_000_000, profile.bitrates)
-            assertEquals(50_000_000, profile.bitrate)
+            assertEquals(16_000_000..22_600_000, profile.bitrates)
+            assertEquals(22_600_000, profile.bitrate)
         }
     }
 }
