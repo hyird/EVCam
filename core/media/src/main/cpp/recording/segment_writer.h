@@ -18,7 +18,7 @@ struct RecordingConfig {
     int width, height, bitrate, rateHint;
     int64_t segmentDurationMs, startWallMs, reservedBytes;
     std::string codecName;
-    bool hevc, dual;
+    bool hevc, dual, cbr = false;
 };
 
 struct SegmentOptions {

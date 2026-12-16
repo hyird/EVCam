@@ -44,6 +44,7 @@ internal object GlesNative {
         segmentDurationMs: Long, wallMs: Long, reserveBytes: Long, codecName: String, hevc: Boolean,
         listener: PlaybackCacheMaintainer.SegmentListener,
         dual: Boolean = false,
+        cbr: Boolean = false,
     ): Boolean
     external fun probePublication(directory: String): Boolean
     external fun prepareStorage(

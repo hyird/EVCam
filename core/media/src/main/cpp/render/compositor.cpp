@@ -228,8 +228,8 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
     });
     if (attached) {
         const auto startupMs = (monotonicNs() - start) / 1'000'000;
-        logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d bitrate=%d hint=%d elapsed=%lldms",
-                config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0,
+        logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d cbr=%d bitrate=%d hint=%d elapsed=%lldms",
+                config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0, config.cbr ? 1 : 0,
                 config.bitrate, config.rateHint, static_cast<long long>(startupMs));
     }
     return attached;

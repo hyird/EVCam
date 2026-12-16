@@ -17,6 +17,7 @@ internal data class EncodingProfile(
     val height: Int,
     val rateHint: Int,
     val bitrates: IntRange,
+    val cbr: Boolean = false,
 ) {
     val bitrate get() = bitrates.last
 }
@@ -57,7 +58,10 @@ internal class EncodingProfiles(
                     } catch (_: RuntimeException) {
                         1
                     }
-                    add(codec.name, hevc, codec.isHardwareAccelerated, bitrate.lower..bitrate.upper, instances) { w, h ->
+                    val cbr = caps.encoderCapabilities?.isBitrateModeSupported(
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                    ) == true
+                    add(codec.name, hevc, codec.isHardwareAccelerated, bitrate.lower..bitrate.upper, instances, cbr) { w, h ->
                         if (!video.isSizeSupported(w, h)) return@add null
                         val rates = video.getSupportedFrameRatesFor(w, h)
                         ceil(rates.lower).toInt().coerceAtLeast(1)..rates.upper.toInt()
@@ -72,7 +76,7 @@ internal class EncodingProfiles(
 
     fun add(
         name: String, hevc: Boolean, hardware: Boolean, bitrates: IntRange,
-        instances: Int = 1, ratesFor: (Int, Int) -> IntRange?,
+        instances: Int = 1, cbr: Boolean = false, ratesFor: (Int, Int) -> IntRange?,
     ) {
         if (!selection.accepts(hevc)) return
         val rates = ratesFor(width, height) ?: return
@@ -80,7 +84,7 @@ internal class EncodingProfiles(
         val allowed = budget.supportedRange(bitrates)
         if (allowed.isEmpty()) return
         profiles.add(EncodingProfile(name, hevc, hardware, hardware && instances >= 2,
-            width, height, inputFps.coerceIn(rates), allowed))
+            width, height, inputFps.coerceIn(rates), allowed, cbr))
     }
 
     fun ranked(): ArrayDeque<EncodingProfile> {
@@ -89,6 +93,7 @@ internal class EncodingProfiles(
             .thenByDescending { it.rateHint }
             // Prefer HEVC on hardware and the less CPU-intensive AVC on software.
             .thenByDescending { it.hevc == it.hardware }
+            .thenByDescending { it.cbr }
             .thenByDescending { it.dual })
         // Start on a single instance for continuous VBR rate control and zero
         // surface switches; keep dual 30-frame GOP mode immediately behind for

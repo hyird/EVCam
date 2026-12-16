@@ -101,25 +101,43 @@ class EncodingProfilesTest {
         assertTrue(encoders.ranked().isEmpty())
     }
 
-    @Test fun hardwareBelowTheFixedFloorIsExcludedForBothFormats() {
-        val encoders = EncodingProfiles(1920, 1440, 1)
-        encoders.add("avc", false, true, 1..15_999_999) { _, _ -> 1..60 }
-        encoders.add("hevc", true, true, 1..15_999_999) { _, _ -> 1..60 }
-        encoders.add("usable", true, false, 1..16_000_000) { _, _ -> 1..30 }
-        val profile = encoders.ranked().single()
-        assertEquals("usable", profile.codecName)
-        assertEquals(16_000_000, profile.bitrate)
+    @Test fun hardwareBelowResolutionFloorIsExcludedForBothFormats() {
+        val high = EncodingProfiles(1920, 1440, 1)
+        high.add("avc", false, true, 1..5_199_999) { _, _ -> 1..60 }
+        high.add("hevc", true, true, 1..5_199_999) { _, _ -> 1..60 }
+        high.add("usable", true, false, 1..5_200_000) { _, _ -> 1..30 }
+        val highProfile = high.ranked().single()
+        assertEquals("usable", highProfile.codecName)
+        assertEquals(5_200_000, highProfile.bitrate)
+
+        val low = EncodingProfiles(1280, 720, 30)
+        low.add("tooLow", true, true, 1..2_999_999) { _, _ -> 1..30 }
+        low.add("hd", true, true, 1..10_000_000) { _, _ -> 1..30 }
+        val lowProfile = low.ranked().single()
+        assertEquals("hd", lowProfile.codecName)
+        assertEquals(3_000_000..10_000_000, lowProfile.bitrates)
+        assertEquals(10_000_000, lowProfile.bitrate)
     }
 
     @Test fun bothFormatsAndSingleFallbackShareOneBudgetRegardlessOfRateHint() {
         val encoders = EncodingProfiles(1920, 1536, 60)
-        encoders.add("hevc", true, true, 1..50_000_000, 2) { _, _ -> 12..30 }
-        encoders.add("avc", false, true, 1..50_000_000, 2) { _, _ -> 12..60 }
+        encoders.add("hevc", true, true, 1..50_000_000, 2, cbr = true) { _, _ -> 12..30 }
+        encoders.add("avc", false, true, 1..50_000_000, 2, cbr = false) { _, _ -> 12..60 }
         val profiles = encoders.ranked()
         assertEquals(listOf(60, 60, 30, 30), profiles.map { it.rateHint })
+        assertEquals(listOf(false, false, true, true), profiles.map { it.cbr })
         for (profile in profiles) {
-            assertEquals(16_000_000..22_600_000, profile.bitrates)
-            assertEquals(22_600_000, profile.bitrate)
+            assertEquals(5_350_000..21_400_000, profile.bitrates)
+            assertEquals(21_400_000, profile.bitrate)
         }
+    }
+
+    @Test fun prefersCbrWithinSameHardwareAndFormatTier() {
+        val encoders = EncodingProfiles(1920, 1080, 30)
+        encoders.add("hw.vbr", true, true, 1..30_000_000, 2, cbr = false) { _, _ -> 1..30 }
+        encoders.add("hw.cbr", true, true, 1..30_000_000, 1, cbr = true) { _, _ -> 1..30 }
+        val profiles = encoders.ranked()
+        assertEquals(listOf("hw.cbr", "hw.vbr", "hw.vbr"), profiles.map { it.codecName })
+        assertEquals(listOf(true, false, false), profiles.map { it.cbr })
     }
 }

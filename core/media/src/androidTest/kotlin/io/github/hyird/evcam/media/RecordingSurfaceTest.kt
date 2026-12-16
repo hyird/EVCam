@@ -127,7 +127,7 @@ class RecordingSurfaceTest {
             val started = GlesNative.startRecording(handle, output.absolutePath, 320, 240,
                 profile?.bitrate ?: 2_000_000, profile?.rateHint ?: 60, 60_000, 1_704_067_200_000L, 0,
                 profile?.codecName.orEmpty(), profile?.hevc ?: false, PlaybackCacheMaintainer.SegmentListener(context),
-                dual = profile != null)
+                dual = profile != null, cbr = profile?.cbr ?: false)
             // Reported instance counts do not guarantee sufficient resources at runtime.
             if (profile != null) assumeTrue(GlesNative.getLastError(), started)
             check(started) { GlesNative.getLastError() }

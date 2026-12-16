@@ -12,6 +12,7 @@ namespace evcam::writer {
 namespace {
 constexpr int kColorFormatSurface = 0x7f000789;
 constexpr int kBitrateModeVbr = 1;
+constexpr int kBitrateModeCbr = 2;
 }  // namespace
 
 CodecLane::~CodecLane() {
@@ -21,32 +22,57 @@ CodecLane::~CodecLane() {
 
 bool CodecLane::start(const RecordingConfig& config) {
     const char* mime = config.hevc ? kHevc : kAvc;
-    codec_.reset(config.codecName.empty() ? AMediaCodec_createEncoderByType(mime) :
-                                          AMediaCodec_createCodecByName(config.codecName.c_str()));
-    Format format(AMediaFormat_new());
-    if (!codec_ || !format) {
-        setError("Cannot create %s encoder (%s) or media format", mime, config.codecName.c_str());
+    const char* codecLabel = config.codecName.empty() ? "default" : config.codecName.c_str();
+    auto createCodec = [&] {
+        codec_.reset(config.codecName.empty() ? AMediaCodec_createEncoderByType(mime) :
+                                                AMediaCodec_createCodecByName(config.codecName.c_str()));
+        return static_cast<bool>(codec_);
+    };
+    auto configure = [&](bool cbr) {
+        Format format(AMediaFormat_new());
+        if (!format) {
+            setError("Cannot create %s encoder (%s) media format", mime, config.codecName.c_str());
+            return false;
+        }
+        AMediaFormat_setString(format.get(), AMEDIAFORMAT_KEY_MIME, mime);
+        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_WIDTH, config.width);
+        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_HEIGHT, config.height);
+        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_BIT_RATE, config.bitrate);
+        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_BITRATE_MODE,
+                              cbr ? kBitrateModeCbr : kBitrateModeVbr);
+        // This is a rate-control hint, not a cadence. EGL supplies the actual input timestamps.
+        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_FRAME_RATE, config.rateHint);
+        // Request realtime VPU clock DVFS and scheduling priority (ignored by unsupported codecs).
+        AMediaFormat_setInt32(format.get(), "priority", 0);
+        AMediaFormat_setInt32(format.get(), "operating-rate", config.rateHint);
+        if (!cbr) {
+            // Prevent VBR from dropping to ultra-low QP on sensor noise and spiking IDR size after idle stops.
+            AMediaFormat_setInt32(format.get(), "video-qp-min", 16);
+        }
+        AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatSurface);
+        AMediaFormat_setFloat(format.get(), AMEDIAFORMAT_KEY_I_FRAME_INTERVAL,
+                              GopOrder::intervalSeconds(config.codecName, config.rateHint));
+        AMediaFormat_setInt32(format.get(), "max-bframes", 0);
+        return checkMedia(AMediaCodec_configure(codec_.get(), format.get(), nullptr, nullptr,
+                                                AMEDIACODEC_CONFIGURE_FLAG_ENCODE),
+                          "AMediaCodec_configure");
+    };
+
+    if (!createCodec()) {
+        setError("Cannot create %s encoder (%s)", mime, config.codecName.c_str());
         return false;
     }
-    AMediaFormat_setString(format.get(), AMEDIAFORMAT_KEY_MIME, mime);
-    AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_WIDTH, config.width);
-    AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_HEIGHT, config.height);
-    AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_BIT_RATE, config.bitrate);
-    AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_BITRATE_MODE, kBitrateModeVbr);
-    // This is a rate-control hint, not a cadence. EGL supplies the actual input timestamps.
-    AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_FRAME_RATE, config.rateHint);
-    // Request realtime VPU clock DVFS and scheduling priority (ignored by unsupported codecs).
-    AMediaFormat_setInt32(format.get(), "priority", 0);
-    AMediaFormat_setInt32(format.get(), "operating-rate", config.rateHint);
-    // Prevent VBR from dropping to ultra-low QP on sensor noise and spiking IDR size after idle stops.
-    AMediaFormat_setInt32(format.get(), "video-qp-min", 16);
-    AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatSurface);
-    AMediaFormat_setFloat(format.get(), AMEDIAFORMAT_KEY_I_FRAME_INTERVAL,
-                          GopOrder::intervalSeconds(config.codecName, config.rateHint));
-    AMediaFormat_setInt32(format.get(), "max-bframes", 0);
-    if (!checkMedia(AMediaCodec_configure(codec_.get(), format.get(), nullptr, nullptr,
-                                     AMEDIACODEC_CONFIGURE_FLAG_ENCODE),
-               "AMediaCodec_configure")) return false;
+    bool effectiveCbr = config.cbr;
+    if (!configure(effectiveCbr)) {
+        if (!effectiveCbr) return false;
+        logWarn("CBR configure failed for %s (%s); falling back to VBR", codecLabel, mime);
+        if (!createCodec()) {
+            setError("Cannot recreate %s encoder (%s) for VBR fallback", mime, config.codecName.c_str());
+            return false;
+        }
+        effectiveCbr = false;
+        if (!configure(false)) return false;
+    }
 
     ANativeWindow* window = nullptr;
     const auto status = AMediaCodec_createInputSurface(codec_.get(), &window);
@@ -60,9 +86,8 @@ bool CodecLane::start(const RecordingConfig& config) {
     Format inputFormat(AMediaCodec_getInputFormat(codec_.get()));
     const int32_t winFmt = ANativeWindow_getFormat(surface_.get());
     const char* inStr = inputFormat ? AMediaFormat_toString(inputFormat.get()) : nullptr;
-    logInfo("Encoder started: codec=%s mime=%s surfaceFormat=0x%x inputFormat=%s",
-            config.codecName.empty() ? "default" : config.codecName.c_str(),
-            mime, winFmt, inStr ? inStr : "(null)");
+    logInfo("Encoder started: codec=%s mime=%s cbr=%d surfaceFormat=0x%x inputFormat=%s",
+            codecLabel, mime, effectiveCbr ? 1 : 0, winFmt, inStr ? inStr : "(null)");
     return true;
 }
 
