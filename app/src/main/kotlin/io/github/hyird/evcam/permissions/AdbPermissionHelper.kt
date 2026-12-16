@@ -6,6 +6,8 @@ import android.os.Process
 import android.util.Log
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.service.keepalive.KeepAliveAccessibilityService
+import io.github.hyird.evcam.update.AppRelease
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -14,6 +16,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.SocketTimeoutException
 
 class AdbPermissionHelper(context: Context) {
@@ -21,6 +24,7 @@ class AdbPermissionHelper(context: Context) {
 
     private val context = context.applicationContext
     private val packageName = context.packageName
+    private val appUser = Process.myUid() / ANDROID_PER_USER_UID_RANGE
     private val keyStore by lazy { AdbKeyStore(this.context) }
     private val adbClient by lazy { AdbTcpClient(keyStore) { cancelled } }
 
@@ -76,8 +80,27 @@ class AdbPermissionHelper(context: Context) {
             log = logSink,
         )
 
-    suspend fun installApk(apkPath: String, onLog: (String) -> Unit): Boolean =
-        execute(onLog) { doInstallApk(apkPath, it) }
+    internal suspend fun installApk(apk: File, release: AppRelease, onLog: (String) -> Unit): Boolean =
+        runAdb(onLog) { callback ->
+            fun report(message: String) = log(callback, message)
+            report("=== ADB 安装更新 ===")
+            try {
+                if (!runInterruptible { connectAdb(callback) }) return@runAdb false
+                adbClient.setReadTimeout(AdbTcpClient.INSTALL_TIMEOUT_MS)
+                AdbApkInstaller(adbClient::executeShellCommand, ::report).install(apk, release, appUser)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: SocketTimeoutException) {
+                report("✗ ADB 超时，请检查应用版本后再重试")
+                false
+            } catch (error: Exception) {
+                report("✗ ADB 安装失败，${error.message}")
+                Log.e(TAG, "ADB install failed", error)
+                false
+            } finally {
+                adbClient.close()
+            }
+        }
 
     suspend fun executeScriptFile(scriptPath: String, onLog: (String) -> Unit): Boolean =
         execute(onLog) { doExecuteScript(scriptPath, it) }
@@ -85,11 +108,14 @@ class AdbPermissionHelper(context: Context) {
     suspend fun optimizeG2dAffinity(onLog: (String) -> Unit): Boolean =
         execute(onLog) { doOptimizeG2d(it) }
 
-    private suspend fun execute(onLog: (String) -> Unit, work: (Callback) -> Boolean): Boolean = coroutineScope {
+    private suspend fun execute(onLog: (String) -> Unit, work: (Callback) -> Boolean): Boolean =
+        runAdb(onLog) { callback -> runInterruptible { work(callback) } }
+
+    private suspend fun runAdb(onLog: (String) -> Unit, work: suspend (Callback) -> Boolean): Boolean = coroutineScope {
         val worker = async(adbIo) {
             resetState()
             val callback = Callback(this, onLog)
-            runInterruptible { work(callback) }
+            work(callback)
         }
         try {
             worker.await()
@@ -107,7 +133,6 @@ class AdbPermissionHelper(context: Context) {
         return try {
             if (!connectAdb(callback)) return false
 
-            val appUser = Process.myUid() / ANDROID_PER_USER_UID_RANGE
             log(callback, "✓ ADB 连接成功 (Android 用户 $appUser)")
             log(callback, "")
             for (command in AdbPermissionGrantPlan.build(
@@ -143,18 +168,6 @@ class AdbPermissionHelper(context: Context) {
             log(callback, "✗ 错误: ${e.message}")
             Log.e(TAG, "ADB grant all failed", e)
             false
-        } finally {
-            adbClient.close()
-        }
-    }
-
-    private fun doInstallApk(apkPath: String, callback: Callback): Boolean {
-        return try {
-            AdbApkInstaller(
-                adbClient = adbClient,
-                connectAdb = { connectAdb(callback) },
-                log = { message -> log(callback, message) },
-            ).install(apkPath)
         } finally {
             adbClient.close()
         }

@@ -89,6 +89,8 @@ Windows 使用 `gradlew.bat`。Release 产物为 `app/build/outputs/apk/release/
 
 应用从 [更新站](https://evcam.a-z.xin/update/latest.json) 检查更新，仅在 `versionCode` 高于已安装版本时提示。下载 `evcam-X.Y.Z.apk` 时显示进度，中断后再次下载会续传。安装前核对文件大小、SHA-256、包名、版本名、版本编码和签名。旧版客户端仍使用原更新源，首次切换需手动安装新版 APK。
 
+选择“ADB 安装”时，车机需要已授权的本机 ADB 和可用的 `curl`。应用通过一次性本机连接把已下载的 APK 交给 ADB，在 `/data/local/tmp/` 复核大小和 SHA-256 后为当前用户覆盖安装，无需 root。车机缺少这些工具时，可选择“手动安装”。
+
 正式发布不需要手改版本号。提交改动后，使用 Python 3.10+ 和 OpenSSH 运行 `python3 deploy/release.py --server 用户@evcam.a-z.xin --notes "更新说明"`（Windows 可用 `release.bat`），加 `--dry-run` 可只试构建。脚本比较本地与服务器版本，自动递增修订号和 `versionCode`，例如 `1.0.0 (1)` → `1.0.1 (2)`。确认后先上传并校验 APK，再原子替换 `latest.json`。成功后将回写的 `app/build.gradle.kts` 版本变更提交到仓库。普通构建、试构建和取消发布均不改版本。详细步骤见 [服务器发布](AGENTS.md#服务器发布)。
 
 ## 代码结构

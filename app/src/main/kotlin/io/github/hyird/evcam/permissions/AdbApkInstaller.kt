@@ -1,67 +1,101 @@
 package io.github.hyird.evcam.permissions
 
-import android.util.Log
+import io.github.hyird.evcam.update.AppRelease
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.Closeable
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 internal class AdbApkInstaller(
-    private val adbClient: AdbTcpClient,
-    private val connectAdb: () -> Boolean,
+    private val shell: (String) -> String,
     private val log: (String) -> Unit,
 ) {
-    fun install(apkPath: String): Boolean {
-        log("=== ADB 安装更新 ===")
-        try {
-            if (!connectAdb()) return false
-
-            log("✓ ADB 连接成功")
-            log("")
-            val installPath = apkPath.toInstallPath()
-            log("正在安装...")
-            log("  $ pm install -r $installPath")
-            log("  (安装过程可能需要 30-60 秒，请耐心等待)")
-
-            adbClient.setReadTimeout(AdbTcpClient.INSTALL_TIMEOUT_MS)
-            return try {
-                val result = adbClient.executeShellCommand("pm install -r $installPath").trim()
-                if (result.lowercase().contains("success")) {
-                    log("")
-                    log("✓ 安装成功！")
-                    log("  应用即将自动重启...")
-                    true
-                } else {
-                    log("")
-                    log("✗ 安装失败: $result")
-                    log("  请尝试手动安装")
-                    false
+    suspend fun install(apk: File, release: AppRelease, userId: Int): Boolean {
+        require(userId >= 0)
+        if (!apk.isFile || apk.length() != release.size) {
+            log("✗ 安装包已变更，请重新下载")
+            return false
+        }
+        log("正在通过本机 ADB 传输并校验安装包…")
+        val ticket = UUID.randomUUID().toString()
+        return ServerSocket(0, 1, InetAddress.getByName(ADB_HOST)).use { server ->
+            val url = "http://$ADB_HOST:${server.localPort}/$ticket"
+            coroutineScope {
+                val transfer = async(Dispatchers.IO) { sendApk(server, ticket, apk, release.size) }
+                try {
+                    val reply = runInterruptible { shell(installCommand(url, release, userId)) }.trim()
+                    if (reply == "Success" && transfer.await()) {
+                        log("✓ 安装成功")
+                        true
+                    } else {
+                        log("✗ 安装失败，${reply.ifEmpty { "安装器未返回结果" }}")
+                        false
+                    }
+                } finally {
+                    transfer.cancel()
                 }
-            } finally {
-                adbClient.setReadTimeout(ADB_READ_TIMEOUT_MS)
             }
-        } catch (error: SocketTimeoutException) {
-            log("")
-            log("✗ 安装超时 (超过 120 秒)")
-            log("  请尝试手动安装")
-            Log.e(TAG, "ADB install timeout", error)
-            return false
-        } catch (error: Exception) {
-            log("")
-            log("✗ 错误: ${error.message}")
-            Log.e(TAG, "ADB install failed", error)
-            return false
         }
     }
 
-    private fun String.toInstallPath(): String {
-        return if (startsWith(EMULATED_STORAGE_PREFIX)) {
-            DATA_MEDIA_PREFIX + substring(EMULATED_STORAGE_PREFIX.length)
-        } else {
-            this
+    private suspend fun sendApk(server: ServerSocket, ticket: String, apk: File, size: Long): Boolean =
+        withTimeoutOrNull(35_000L) {
+            suspendCancellableCoroutine { transfer ->
+                // Cancellation can race accept(). Close the socket doing the blocking I/O,
+                // and check again after handing ownership from the listener to the peer.
+                val active = AtomicReference<Closeable>(server)
+                transfer.invokeOnCancellation { runCatching { active.get().close() } }
+                transfer.resumeWith(runCatching {
+                    server.accept().use { client ->
+                        active.set(client)
+                        server.close()
+                        transfer.isActive && serveOnce(client, ticket, apk, size)
+                    }
+                })
+            }
+        } ?: throw SocketTimeoutException("APK 传输超时")
+
+    // Only accept one local GET for this update. The download path stays inside the app.
+    private fun serveOnce(client: Socket, ticket: String, apk: File, size: Long): Boolean {
+        val input = client.getInputStream().buffered()
+        val headers = StringBuilder()
+        while (!headers.endsWith("\r\n\r\n")) {
+            val byte = input.read()
+            if (byte < 0 || headers.length >= 4096) return false
+            headers.append(byte.toChar())
         }
+        if (!headers.startsWith("GET /$ticket HTTP/1.1\r\n")) return false
+        val output = client.getOutputStream()
+        output.write("HTTP/1.1 200 OK\r\nContent-Length: $size\r\nConnection: close\r\n\r\n".toByteArray())
+        return apk.inputStream().use { it.copyTo(output) == size }
     }
 
-    private companion object {
-        private const val TAG = "AdbPermissionHelper"
-        private const val EMULATED_STORAGE_PREFIX = "/storage/emulated/"
-        private const val DATA_MEDIA_PREFIX = "/data/media/"
-    }
+    // Open the verified file as stdin, then unlink it before pm can replace this process.
+    // Keep the initiating user even if the foreground user changes during the transfer.
+    private fun installCommand(url: String, release: AppRelease, userId: Int): String = $$"""
+        set -e
+        command -v curl >/dev/null || { echo '车机缺少 curl，请选择手动安装'; exit 1; }
+        apk=$(mktemp /data/local/tmp/evcam-update.XXXXXXXX)
+        trap 'rm -f "$apk"' EXIT
+        trap 'exit 1' HUP INT TERM
+        curl -q -fsS --noproxy '*' --http1.1 --connect-timeout 5 --max-time 30 -o "$apk" '$$url'
+        [ "$(stat -c %s "$apk")" = "$${release.size}" ] || { echo '安装包大小不匹配'; exit 1; }
+        digest=$(sha256sum "$apk")
+        [ "${digest%% *}" = "$${release.sha256}" ] || { echo '安装包 SHA-256 不匹配'; exit 1; }
+        {
+            rm -f "$apk"
+            trap - EXIT
+            pm install -r --user $$userId -S $${release.size} -
+        } < "$apk"
+    """.trimIndent()
 }

@@ -35,7 +35,7 @@ internal class VersionUpdateManager(
 
     fun downloadApk(release: AppRelease, onProgress: (Int) -> Unit, onReady: (File) -> Unit) {
         submit(onReady) { releases ->
-            // The existing ADB installer needs a shell-readable path outside internal storage.
+            // Keep the download available to FileProvider for manual installation.
             val root = app.getExternalFilesDir(null) ?: throw IOException()
             val dir = File(root, "updates")
             if (!dir.isDirectory && !dir.mkdirs()) throw IOException()

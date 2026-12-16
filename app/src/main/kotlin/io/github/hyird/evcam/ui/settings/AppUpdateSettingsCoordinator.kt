@@ -102,7 +102,7 @@ internal class AppUpdateSettingsCoordinator(
             .setTitle("下载完成")
             .setMessage("EVCam v${release.versionName} 已下载完成。\n\n文件位置：${apk.absolutePath}\n\n请选择安装方式：")
             .setPositiveButton("ADB 安装") { _, _ ->
-                updateManager.installIfValid(apk, release, ::installByAdb)
+                updateManager.installIfValid(apk, release) { installByAdb(it, release) }
             }
             .setNeutralButton("手动安装") { _, _ ->
                 updateManager.installIfValid(apk, release, ::installManually)
@@ -111,7 +111,7 @@ internal class AppUpdateSettingsCoordinator(
             .show()
     }
 
-    private fun installByAdb(apkFile: File) {
+    private fun installByAdb(apkFile: File, release: AppRelease) {
         if (activity.isFinishing) return
         val builder = MaterialAlertDialogBuilder(activity)
         val scrollView = ScrollView(builder.context)
@@ -132,7 +132,7 @@ internal class AppUpdateSettingsCoordinator(
         installDialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
 
         activity.lifecycleScope.launch {
-            val success = AdbPermissionHelper(activity).installApk(apkFile.absolutePath) { message ->
+            val success = AdbPermissionHelper(activity).installApk(apkFile, release) { message ->
                 if (!installDialog.isShowing) return@installApk
                 logView.append(message + "\n")
                 scrollView.post { if (installDialog.isShowing) scrollView.fullScroll(View.FOCUS_DOWN) }
