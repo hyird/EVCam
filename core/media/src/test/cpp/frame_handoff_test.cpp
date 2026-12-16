@@ -532,40 +532,54 @@ void arrivalCoalescerAlignsWideStaggeredPeersToMosaicLeader() {
     evcam::ArrivalCoalescer coalescer;
     constexpr int64_t period = 33'333'333;
     constexpr int64_t win = evcam::ArrivalCoalescer::kCompositeWindowNs;
-    // Four 30 fps cameras spread across the whole period: 0 ms (leader=0), +2 ms, +12 ms, +22 ms.
-    const std::array<int64_t, evcam::kCameraCount> c0{100'000'000, 102'000'000, 112'000'000, 122'000'000};
+    // Real automotive stagger: 0 ms (leader=0), +2 ms (Cam 1), +8 ms (Cam 2, first half), +20 ms (Cam 3, second half).
+    const std::array<int64_t, evcam::kCameraCount> c0{100'000'000, 102'000'000, 108'000'000, 120'000'000};
     const std::array<int64_t, evcam::kCameraCount> c1{c0[0] + period, c0[1] + period, c0[2] + period, c0[3] + period};
     coalescer.consumed(0b1111, c0);
     coalescer.consumed(0b1111, c1);
 
-    // Mid-cycle arrivals (+12 ms and +22 ms of cycle 1, waiting for cycle 2 leader at c0[0] + 2*period):
     const int64_t nextLeader = c0[0] + 2 * period;
-    std::array<int64_t, evcam::kCameraCount> pending{0, 0, c1[2] + period, 0};
-    // Turn-signal single preview (leader = -1) still wakes without leader deferral.
-    assert(!coalescer.deadlineNs(0b0100, 0b1111, pending, pending[2], evcam::ArrivalCoalescer::kWindowNs, -1));
-    // Composite/background mode (leader = 0) defers Cam 2 and Cam 3 until leader's expected arrival + grace.
     coalescer.consumed(0b0011, {nextLeader, c0[1] + 2 * period, 0, 0});
     const int64_t cycle3Leader = c0[0] + 3 * period;
-    pending = {0, 0, c0[2] + 2 * period, 0};
-    const auto waitLeader = coalescer.deadlineNs(0b0100, 0b1111, pending, pending[2], win, 0);
+
+    // First-half peer (+8 ms, > 16 ms before cycle3Leader) must drain AImageReader promptly
+    // rather than holding an un-acquired buffer across the entire 33.3 ms period.
+    const int64_t cam2FirstHalf = c0[2] + 2 * period;
+    assert(!coalescer.deadlineNs(0b0100, 0b1111, {0, 0, cam2FirstHalf, 0}, cam2FirstHalf, win, 0));
+    coalescer.consumed(0b0100, {0, 0, cam2FirstHalf, 0});
+
+    // Second-half peer (+20 ms, 13.33 ms + 1.5 ms grace <= 16 ms hold cap):
+    // turn-signal single preview (leader = -1) wakes immediately, whereas composite mode defers to leader.
+    std::array<int64_t, evcam::kCameraCount> pending{0, 0, 0, c0[3] + 2 * period};
+    assert(!coalescer.deadlineNs(0b1000, 0b1111, pending, pending[3], evcam::ArrivalCoalescer::kWindowNs, -1));
+    const auto waitLeader = coalescer.deadlineNs(0b1000, 0b1111, pending, pending[3], win, 0);
     assert(waitLeader && *waitLeader == cycle3Leader + evcam::ArrivalCoalescer::kWindowNs);
-    pending[3] = c0[3] + 2 * period;
-    assert(coalescer.deadlineNs(0b1100, 0b1111, pending, pending[3], win, 0) == waitLeader);
 
-    // Leader arrives at cycle3Leader; Cam 1 (+2 ms behind leader) is within leader's composite window,
-    // so all four cameras merge into one single wake as soon as Cam 1 arrives!
+    // Leader arrives at cycle3Leader; Cam 1 (+2 ms behind leader) falls within both leader's composite
+    // window and Cam 3's 16 ms hold cap, merging Cam 3 + Leader 0 + Cam 1 into one single wake!
     pending[0] = cycle3Leader;
-    const auto waitPeer1 = coalescer.deadlineNs(0b1101, 0b1111, pending, cycle3Leader, win, 0);
-    assert(waitPeer1 && *waitPeer1 == cycle3Leader + win);
+    const auto waitPeer1 = coalescer.deadlineNs(0b1001, 0b1111, pending, cycle3Leader, win, 0);
+    assert(waitPeer1 && *waitPeer1 == pending[3] + evcam::ArrivalCoalescer::kMaxLeaderHoldNs);
     pending[1] = c0[1] + 3 * period;
-    assert(!coalescer.deadlineNs(0b1111, 0b1111, pending, pending[1], win, 0));
+    assert(pending[1] < *waitPeer1);
+    assert(!coalescer.deadlineNs(0b1011, 0b1111, pending, pending[1], win, 0));
 
-    // If the leader stalls past expected + grace in the next cycle, healthy peers are not deferred.
-    coalescer.consumed(0b1111, pending);
+    // Wait: why did `0b1011 != 0b1111` return nullopt at `pending[1]`? Because Cam 2 (`0b0100`) is expected
+    // at `cycle3Leader + 8 ms > *waitPeer1`, so once Cam 1 arrives, no remaining peer is due within limit!
+    coalescer.consumed(0b1011, pending);
+
+    // If the leader stalls past expected + grace in the next cycle, second-half peers are not deferred.
     coalescer.consumed(0b1100, {0, 0, c0[2] + 3 * period, c0[3] + 3 * period});
-    const int64_t cam2AfterLeaderStall = c0[2] + 4 * period;
-    std::array<int64_t, evcam::kCameraCount> afterStall{0, 0, cam2AfterLeaderStall, 0};
-    assert(!coalescer.deadlineNs(0b0100, 0b1111, afterStall, cam2AfterLeaderStall, win, 0));
+    const int64_t cam3AfterLeaderStall = c0[3] + 4 * period;
+    assert(!coalescer.deadlineNs(0b1000, 0b1111, {0, 0, 0, cam3AfterLeaderStall}, cam3AfterLeaderStall, win, 0));
+
+    // Even when HAL contention stretches observed period to 50 ms (20 fps), retention stays capped at 16 ms.
+    evcam::ArrivalCoalescer contended;
+    constexpr int64_t slow50 = 50'000'000;
+    contended.consumed(0b0011, {100'000'000, 128'000'000, 0, 0});
+    contended.consumed(0b0011, {100'000'000 + slow50, 128'000'000 + slow50, 0, 0});
+    const int64_t slowPeer22msBeforeLeader = 128'000'000 + 2 * slow50;
+    assert(!contended.deadlineNs(0b0010, 0b0011, {0, slowPeer22msBeforeLeader, 0, 0}, slowPeer22msBeforeLeader, win, 0));
 
     // A faster 60 fps peer (16.67 ms period vs 33.33 ms leader) is never held back for the 30 fps leader.
     evcam::ArrivalCoalescer mixedRate;

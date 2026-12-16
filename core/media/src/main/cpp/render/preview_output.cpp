@@ -9,6 +9,16 @@
 namespace evcam {
 namespace {
 using Clock = TimingWindow::Clock;
+
+bool previewSurfaceFailure(const char* operation) {
+    const EGLint error = eglGetError();
+    if (error == EGL_BAD_ALLOC || error == EGL_BAD_NATIVE_WINDOW || error == EGL_BAD_SURFACE) {
+        logWarn("%s transient surface loss (EGL 0x%x); dropping surface", operation, error);
+    } else {
+        setError("%s failed (EGL 0x%x)", operation, error);
+    }
+    return false;
+}
 }  // namespace
 
 PreviewContext::~PreviewContext() {
@@ -53,9 +63,10 @@ bool PreviewContext::ensureCurrent() {
     return current_ != EGL_NO_SURFACE || (pbuffer_ != EGL_NO_SURFACE && makeCurrent(pbuffer_));
 }
 
-bool PreviewContext::makeCurrent(EGLSurface surface) {
+bool PreviewContext::makeCurrent(EGLSurface surface, bool windowSurface) {
     if (current_ == surface) return true;
-    if (!eglMakeCurrent(display_, surface, surface, context_)) return eglFailure("eglMakeCurrent");
+    if (!eglMakeCurrent(display_, surface, surface, context_))
+        return windowSurface ? previewSurfaceFailure("eglMakeCurrent") : eglFailure("eglMakeCurrent");
     current_ = surface;
     return true;
 }
@@ -148,15 +159,15 @@ bool PreviewOutput::begin() {
         }
         surface_ = eglCreateWindowSurface(display, context_->config(), window_.get(), nullptr);
         if (surface_ == EGL_NO_SURFACE) {
-            eglFailure("eglCreateWindowSurface");
+            previewSurfaceFailure("eglCreateWindowSurface");
             return failed();
         }
     }
-    if (!context_->makeCurrent(surface_)) return failed();
+    if (!context_->makeCurrent(surface_, true)) return failed();
     if (!started_) {
         // Camera arrivals drive rendering; do not wait an extra vsync per target.
         if (!eglSwapInterval(display, 0)) {
-            eglFailure("eglSwapInterval");
+            previewSurfaceFailure("eglSwapInterval");
             return failed();
         }
         started_ = true;
@@ -168,7 +179,7 @@ bool PreviewOutput::begin() {
     if (width <= 0 || height <= 0) {
         if (!eglQuerySurface(display, surface_, EGL_WIDTH, &width) ||
             !eglQuerySurface(display, surface_, EGL_HEIGHT, &height)) {
-            eglFailure("eglQuerySurface");
+            previewSurfaceFailure("eglQuerySurface");
             return failed();
         }
     }
@@ -193,7 +204,7 @@ bool PreviewOutput::swap(int slot, bool secondary, bool online) {
             target, slot, report->count, report->skips, report->p95Us, report->p99Us, report->maxUs);
     }
     if (!presented) {
-        eglFailure("eglSwapBuffers");
+        previewSurfaceFailure("eglSwapBuffers");
         return failed();
     }
     retry_.presented();

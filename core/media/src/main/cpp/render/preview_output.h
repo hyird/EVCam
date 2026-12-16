@@ -25,7 +25,7 @@ public:
 
 private:
     friend class PreviewOutput;
-    bool makeCurrent(EGLSurface surface);
+    bool makeCurrent(EGLSurface surface, bool windowSurface = false);
     void unbind();
     void invalidateViewport() { viewportW_ = viewportH_ = -1; }
     void destroySurface(EGLSurface surface);
