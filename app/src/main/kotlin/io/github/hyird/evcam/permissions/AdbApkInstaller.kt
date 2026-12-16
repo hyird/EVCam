@@ -95,7 +95,7 @@ internal class AdbApkInstaller(
         {
             rm -f "$apk"
             trap - EXIT
-            pm install -r --user $$userId -S $${release.size} -
+            pm install -r --user $$userId -S $${release.size}
         } < "$apk"
     """.trimIndent()
 }
