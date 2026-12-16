@@ -9,6 +9,7 @@
 #include "recording/sample_queue.h"
 #include "recording/segment_budget.h"
 #include "recording/segment_finalizer.h"
+#include "recording/segment_preparation.h"
 #include "recording/segment_timeline.h"
 #include "storage/file_publication.h"
 #include "storage/mp4.h"
@@ -54,6 +55,7 @@ extern "C" int linkat(int dir, const char* source, int, const char*, int) noexce
 namespace {
 
 using evcam::writer::SegmentFile;
+using evcam::writer::SegmentPreparation;
 using evcam::writer::SegmentTimeline;
 using Action = SegmentTimeline::Action;
 
@@ -217,6 +219,110 @@ struct RecordingDirectory {
 };
 
 constexpr int64_t kWallMs = 1742300000000;
+
+void preparedPairFollowsTheOpeningIdr() {
+    RecordingDirectory storage;
+    SegmentFile current;
+    assert(current.create(storage.directory, kWallMs - 5000));
+    SegmentPreparation next;
+    assert(!next.due(60000) && next.due(2500) && !next.due(0));
+    next.start(storage.directory, kWallMs, 1 << 20);
+    assert(write(current.fd(), "C", 1) == 1);
+    next.join();
+    assert(!next.due(1000));
+
+    // An independent opener cannot claim either reserved file.
+    SegmentFile concurrent;
+    assert(concurrent.create(storage.directory, kWallMs));
+    const auto suffix = concurrent.path().find("_001.mp4");
+    assert(suffix != std::string::npos);
+    const auto path = concurrent.path().substr(0, suffix) + ".mp4";
+    const auto media = path + ".recording";
+    struct stat video{}, index{};
+    assert(stat(media.c_str(), &video) == 0 && video.st_size == 0);
+    assert(stat((media + ".idx").c_str(), &index) == 0 && index.st_size == 0);
+    auto opened = next.take(storage.directory, kWallMs + 999);
+    assert(opened.path() == path);
+    struct stat adopted{};
+    assert(fstat(opened.fd(), &adopted) == 0 && adopted.st_ino == video.st_ino);
+    assert(fstat(opened.indexFd(), &adopted) == 0 && adopted.st_ino == index.st_ino);
+    assert(write(opened.fd(), "N", 1) == 1 && opened.publish());
+    assert(current.publish());
+    checkMarkerAndRemove(path, 'N');
+    checkMarkerAndRemove(current.path(), 'C');
+    concurrent.discard();
+
+    // An IDR in another second must not inherit the forecast timestamp.
+    assert(next.due(2000));
+    next.start(storage.directory, kWallMs, 1 << 20);
+    next.join();
+    assert(next.take(storage.directory, kWallMs + 1000).fd() < 0);
+    assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
+    assert(access((media + ".idx").c_str(), F_OK) != 0 && errno == ENOENT);
+}
+
+void preparationNeverTransfersAStalePair() {
+    RecordingDirectory storage, changed;
+    SegmentFile probe;
+    assert(probe.create(storage.directory, kWallMs));
+    const auto media = probe.path() + ".recording";
+    const auto index = media + ".idx";
+    probe.discard();
+    SegmentPreparation next;
+    next.start(storage.directory, kWallMs, 1 << 20);
+    next.join();
+    assert(next.take(changed.directory, kWallMs).fd() < 0);
+    assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
+
+    next.start(storage.directory, kWallMs, 1 << 20);
+    next.join();
+    assert(unlink(index.c_str()) == 0);
+    createMarker(index, 'X');
+    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    checkMarkerAndRemove(index, 'X');
+    assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
+
+    next.start(storage.directory, kWallMs, 1 << 20);
+    next.join();
+    const int fd = open(media.c_str(), O_WRONLY);
+    assert(fd >= 0 && write(fd, "U", 1) == 1 && close(fd) == 0);
+    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    checkMarkerAndRemove(media, 'U');
+
+    // Simulate the mount path being rebound. Release our empty pair through
+    // its original directory descriptor without touching either replacement.
+    next.start(storage.directory, kWallMs, 1 << 20);
+    next.join();
+    const auto old = storage.directory + ".old";
+    assert(rename(storage.directory.c_str(), old.c_str()) == 0);
+    assert(mkdir(storage.directory.c_str(), 0700) == 0);
+    createMarker(media, 'V');
+    createMarker(index, 'I');
+    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    checkMarkerAndRemove(media, 'V');
+    checkMarkerAndRemove(index, 'I');
+    assert(rmdir(old.c_str()) == 0);
+}
+
+void speculativeFailureAndStopLeaveNoReservation() {
+    RecordingDirectory storage;
+    SegmentPreparation next;
+    next.start(storage.directory, kWallMs, INT64_MAX);
+    next.join();
+    assert(!next.due(2000));
+    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    assert(next.due(2000));
+    next.start(storage.directory, kWallMs, 1 << 20);
+    next.join();
+    next.stop();
+    {
+        SegmentPreparation cancelled;
+        cancelled.start(storage.directory, kWallMs, 1 << 20);
+    }
+    SegmentFile retry;
+    assert(retry.create(storage.directory, kWallMs));
+    assert(retry.path().find("_001.mp4") == std::string::npos);
+}
 
 // The host has no NDK track. Feed sealed files through the same finalization
 // and callback handoff, including real exclusive installation and failures.
@@ -727,6 +833,9 @@ int main() {
     budgetsActualRateWithoutExtrapolatingOneKeyframe();
     firstFailureBelongsToOneRecording();
     preservesPriorAndConcurrentRecordings();
+    preparedPairFollowsTheOpeningIdr();
+    preparationNeverTransfersAStalePair();
+    speculativeFailureAndStopLeaveNoReservation();
     slowNotificationAllowsWritesButPreservesPublicationOrder();
     reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(false);
     reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(true);

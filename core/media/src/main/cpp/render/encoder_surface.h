@@ -59,6 +59,7 @@ private:
     CameraImages images_{};
     uint64_t appliedLensRevision_ = 0;
     bool eglWaitSyncSupported_ = false;
+    bool nativeRelease_ = false;
     Frames frames_;
     CodecBacklog backlog_;
     int extraFrames_ = 0;
@@ -68,8 +69,10 @@ private:
     TimingWindow presentTiming_;
     GpuTiming gpuTiming_;
     int64_t swapMaxUs_ = 0, fenceMaxUs_ = 0, cpuSyncWaits_ = 0;
+    int64_t exportMaxUs_ = 0;
+    unsigned asyncReads_ = 0, syncReads_ = 0, exportFailures_ = 0;
     int64_t lastReportedSkipped_ = 0, lastReportedGopRej_ = 0, lastReportedBacklogRej_ = 0;
-    WarningGate slowWaitWarnings_, ispWarnings_;
+    WarningGate slowWaitWarnings_, ispWarnings_, exportWarnings_;
     std::atomic<bool> failed_{false};
     std::mutex initMutex_;
     std::condition_variable initialized_;

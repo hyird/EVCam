@@ -1,5 +1,6 @@
 #include "playback_files.h"
 
+#include "parallel_batch.h"
 #include "recovery_file.h"
 #include "staging.h"
 #include "storage/media_files.h"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <iterator>
 #include <string_view>
 #include <unistd.h>
 #include <utility>
@@ -67,19 +69,51 @@ bool mutateVideo(const std::vector<std::string>& directories, const std::string&
 
 std::vector<PlaybackFile> scanPlayback(const std::vector<std::string>& directories, bool photos,
                                        const std::vector<std::string>* selection) {
-    std::vector<PlaybackFile> files;
+    struct Scan {
+        const std::string& root;
+        std::vector<const char*> names;
+        std::vector<PlaybackFile> files;
+    };
+    std::vector<Scan> scans;
     for (auto it = directories.begin(); it != directories.end(); ++it) {
         if (!photos && !it->ends_with(kRecordingDirectory)) continue;
         if (std::find(directories.begin(), it, *it) != it) continue;
-        auto dir = openDirectory(*it);
-        if (!dir) continue;
-        const int fd = dirfd(dir.get());
+        Scan scan{*it, {}, {}};
         if (selection) {
             for (const auto& path : *selection) {
-                if (const auto* name = childName(*it, path)) appendFile(files, *it, fd, name, photos);
+                if (const auto* name = childName(*it, path)) scan.names.push_back(name);
             }
+            // A segment event on internal storage must not open a slow USB directory.
+            if (scan.names.empty()) continue;
+        }
+        scans.push_back(std::move(scan));
+    }
+    if (scans.empty()) return {};
+    parallelBatch(scans.size(), [&](size_t i) {
+        auto& scan = scans[i];
+        auto dir = openDirectory(scan.root);
+        if (!dir) return;
+        const int fd = dirfd(dir.get());
+        if (selection) {
+            scan.files.reserve(scan.names.size());
+            for (const auto* name : scan.names) appendFile(scan.files, scan.root, fd, name, photos);
         } else {
-            while (const auto* item = readdir(dir.get())) appendFile(files, *it, fd, item->d_name, photos);
+            while (const auto* item = readdir(dir.get()))
+                appendFile(scan.files, scan.root, fd, item->d_name, photos);
+        }
+    });
+    // Keep the original directory order irrespective of worker completion order.
+    size_t total = 0;
+    for (const auto& scan : scans) total += scan.files.size();
+    std::vector<PlaybackFile> files;
+    for (auto& scan : scans) {
+        if (scan.files.empty()) continue;
+        if (files.empty()) {
+            files = std::move(scan.files);
+            files.reserve(total);
+        } else {
+            files.insert(files.end(), std::make_move_iterator(scan.files.begin()),
+                         std::make_move_iterator(scan.files.end()));
         }
     }
     return files;

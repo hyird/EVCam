@@ -67,6 +67,8 @@ bool EncoderSurface::initialize(const WatermarkAtlas& atlas) {
         !watermark_.initialize(atlas, clientVersion_, width_, height_)) return false;
     const char* extensions = eglQueryString(display_, EGL_EXTENSIONS);
     eglWaitSyncSupported_ = hasExtension(extensions, "EGL_KHR_wait_sync");
+    nativeRelease_ = EglExt::get().canExportFence(hasExtension(extensions, "EGL_ANDROID_native_fence_sync"));
+    logInfo("Encoder read fence: nativeRelease=%d", nativeRelease_);
     for (int i = 0; i < kCameraCount; ++i) {
         images_[i].texture = newTexture(GL_TEXTURE_EXTERNAL_OES);
         if (!images_[i].texture) return false;
@@ -83,6 +85,12 @@ bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsN
     const auto selection = frames_.select(ptsNs);
     if (selection.dropped) ++dropped;
     if (!selection.write) return true;
+    // Reject before taking a camera reference or reserving a GOP timestamp.
+    // Storage drops are not evidence against the chosen hardware encoder.
+    if (writer.storageBackedUp()) {
+        ++dropped;
+        return true;
+    }
     if (extraFrames_) {
         // Measure lost capture time, not time spent sleeping on Render (it never waits).
         if (!writer.canSubmit()) {
@@ -107,7 +115,25 @@ bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsN
 }
 
 bool EncoderSurface::finishRead(CapturedInputs& capture) {
+    if (nativeRelease_) {
+        ScopedTrace exportTrace("EVCamEncode::fenceExport");
+        const auto start = Clock::now();
+        ReadTargets targets{};
+        for (int i = 0; i < kCameraCount; ++i) {
+            if (capture.frames[i]) targets[i] = &capture.frames[i]->encoderRead;
+        }
+        const bool exported = exportReadFence(display_, targets, exportWarnings_);
+        const auto end = Clock::now();
+        exportMaxUs_ = std::max(exportMaxUs_, elapsedUs(end - start));
+        if (exported) {
+            ++asyncReads_;
+            capture.clear(std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count());
+            return true;
+        }
+        ++exportFailures_;
+    }
     ScopedTrace fenceTrace("EVCamEncode::fenceWait");
+    ++syncReads_;
     auto read = GpuFence::create(display_, clientVersion_);
     if (!read) return false;
     const auto waitStart = Clock::now();
@@ -142,8 +168,8 @@ bool EncoderSurface::present(EncoderEglContext& egl, ThumbnailReadback& thumbnai
     auto& capture = frame.image;
     const auto& ext = EglExt::get();
     if (capture.lensRevision != appliedLensRevision_ && capture.lenses) {
-        scene_.updateLenses(*capture.lenses);
-        for (int i = 0; i < kCameraCount; ++i) images_[i].profile = (*capture.lenses)[i];
+        scene_.updateLenses(*capture.lenses, kCameraCount);
+        for (int i = 0; i < kCameraCount; ++i) images_[i].profile = capture.lenses->profiles[i];
         appliedLensRevision_ = capture.lensRevision;
     }
     for (int i = 0; i < kCameraCount; ++i) {
@@ -185,15 +211,17 @@ void EncoderSurface::reportTiming(const TimingWindow::Report& report) {
     const auto skipped = delta(skipped_, lastReportedSkipped_);
     const auto gop = delta(gopRejected_, lastReportedGopRej_);
     const auto backlog = delta(backlogRejected_, lastReportedBacklogRej_);
-    const bool degraded = skipped > 0 || gop > 0 || backlog > 0 ||
+    const bool degraded = skipped > 0 || gop > 0 || backlog > 0 || exportFailures_ ||
                           report.p99Us >= 25'000 || fenceMaxUs_ >= 30'000;
     const auto log = degraded ? logWarn : logInfo;
     log("Encode perf: count=%u skipped=%" PRId64 " gopRej=%" PRId64 " backlogRej=%" PRId64
         " presentP95Us=%" PRId64 " presentP99Us=%" PRId64 " presentMaxUs=%" PRId64
-        " swapMaxUs=%" PRId64 " fenceMaxUs=%" PRId64 " cpuSync=%" PRId64,
+        " swapMaxUs=%" PRId64 " fenceMaxUs=%" PRId64 " cpuSync=%" PRId64
+        " readAsync=%u readSync=%u exportFail=%u exportMaxUs=%" PRId64,
         report.count, skipped, gop, backlog, report.p95Us, report.p99Us, report.maxUs,
-        swapMaxUs_, fenceMaxUs_, cpuSyncWaits_);
-    swapMaxUs_ = fenceMaxUs_ = cpuSyncWaits_ = 0;
+        swapMaxUs_, fenceMaxUs_, cpuSyncWaits_, asyncReads_, syncReads_, exportFailures_, exportMaxUs_);
+    swapMaxUs_ = fenceMaxUs_ = cpuSyncWaits_ = exportMaxUs_ = 0;
+    asyncReads_ = syncReads_ = exportFailures_ = 0;
 }
 
 void EncoderSurface::consume(SegmentWriter& writer, EncoderEglContext& egl, const std::function<void()>& resume) {

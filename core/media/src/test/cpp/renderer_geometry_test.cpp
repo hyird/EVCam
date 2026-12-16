@@ -1,4 +1,5 @@
 #include "diagnostics/timing.h"
+#include "parallel_batch.h"
 #include "render/fisheye_lut.h"
 #include "render/hardware_buffer_cache.h"
 #include "render/renderer_geometry.h"
@@ -255,7 +256,37 @@ static void encoderConfigRanking() {
     assert(configs[5].index == 0);  // Shared RGBA8888 fallback with depth
 }
 
+static void lensSnapshotsRemainValidAcrossEdits() {
+    Scene scene;
+    for (int i = 0; i < kCameraCount; ++i) {
+        scene.main[i] = {.enabled = true, .k1 = .12f * (i + 1), .zoom = 1.4f};
+        scene.blindSpot[i] = scene.main[i];
+    }
+    const auto first = prepareLenses(scene, nullptr, true);
+    assert(prepareLenses(scene, first, true) == first);
+    FisheyeLutLayer expected;
+    for (int i = 0; i < kCameraCount; ++i) {
+        buildFisheyeLutLayer(LensUniforms::from(scene.main[i]), expected);
+        assert(*first->layers[i] == expected);
+        assert(first->layers[i] == first->layers[kCameraCount + i]);
+    }
+    scene.blindSpot[0].enabled = false;
+    scene.main[1].zoom = 1.9f;
+    const auto changed = prepareLenses(scene, first, true);
+    assert(!changed->layers[kCameraCount] && first->layers[kCameraCount]);
+    assert(changed->layers[1] != first->layers[1]);
+    assert(changed->layers[1 + kCameraCount] == first->layers[1]);
+    buildFisheyeLutLayer(LensUniforms::from(scene.main[1]), expected);
+    assert(*changed->layers[1] == expected && *first->layers[1] != expected);
+    const auto es2 = prepareLenses(scene, nullptr, false);
+    assert(es2->profiles == changed->profiles);
+    for (const auto& layer : es2->layers) assert(!layer);
+}
+
 int main() {
+    static_assert(batchWidth(8, 0) == 1 && batchWidth(8, 2) == 1);
+    static_assert(batchWidth(8, 4) == 2 && batchWidth(8, 32) == 4 && batchWidth(1, 8) == 1);
+    lensSnapshotsRemainValidAcrossEdits();
     previewIsolation();
     boundedSurfaceRecovery();
     swapPercentiles();

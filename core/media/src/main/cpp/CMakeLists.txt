@@ -28,12 +28,14 @@ if(ANDROID)
         render/encoder_surface.cpp
         render/thumbnail_readback.cpp
         render/image_acquirer.cpp
+        render/lens_plan.cpp
         render/preview_output.cpp
         render/renderer.cpp
         render/scene.cpp
         render/watermark.cpp
         recording/codec_lane.cpp
         recording/codec_drain.cpp
+        recording/mux_input.cpp
         recording/recovery_journal.cpp
         recording/segment_muxer.cpp
         recording/segment_writer.cpp
@@ -45,7 +47,7 @@ if(ANDROID)
     target_link_libraries(evcam_media PRIVATE android camera2ndk EGL GLESv3 jnigraphics log mediandk)
 else()
     enable_testing()
-    foreach(test IN ITEMS frame_handoff renderer_geometry gop_order segment_writer storage log_channel metrics)
+    foreach(test IN ITEMS frame_handoff renderer_geometry gop_order mux_queue segment_writer storage log_channel metrics)
         add_executable(${test}_test ../../test/cpp/${test}_test.cpp)
         target_include_directories(${test}_test PRIVATE .)
         target_compile_options(${test}_test PRIVATE -UNDEBUG)
@@ -56,9 +58,14 @@ else()
     target_link_libraries(storage_test PRIVATE storage_objects)
     target_link_libraries(segment_writer_test PRIVATE storage_objects)
     find_package(Threads REQUIRED)
+    target_sources(renderer_geometry_test PRIVATE render/lens_plan.cpp)
+    target_link_libraries(renderer_geometry_test PRIVATE Threads::Threads)
+    target_link_libraries(storage_test PRIVATE Threads::Threads)
+    target_link_libraries(segment_writer_test PRIVATE Threads::Threads)
     target_link_libraries(frame_handoff_test PRIVATE Threads::Threads)
     target_link_libraries(gop_order_test PRIVATE Threads::Threads)
-    target_link_libraries(segment_writer_test PRIVATE Threads::Threads)
     target_link_libraries(log_channel_test PRIVATE Threads::Threads)
-    set_tests_properties(frame_handoff gop_order segment_writer log_channel PROPERTIES TIMEOUT 5)
+    target_sources(mux_queue_test PRIVATE recording/recovery_journal.cpp)
+    target_link_libraries(mux_queue_test PRIVATE Threads::Threads)
+    set_tests_properties(frame_handoff gop_order mux_queue segment_writer log_channel PROPERTIES TIMEOUT 5)
 endif()

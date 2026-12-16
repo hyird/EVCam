@@ -203,10 +203,7 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_configure(JNIEnv* env, jobject, 
                                                           jboolean main, jboolean blindSpot, jfloatArray values) {
     Scene scene;
     if (!readProfiles(env, values, main, blindSpot, scene)) return false;
-    return owner(handle).invoke([&scene](Renderer& renderer) {
-        renderer.configure(scene);
-        return true;
-    }, true);
+    return owner(handle).configure(scene);
 }
 
 extern "C" JNIEXPORT jlong JNICALL

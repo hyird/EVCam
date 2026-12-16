@@ -3,6 +3,7 @@
 #include "acquire_fence.h"
 #include "diagnostics/log.h"
 #include "diagnostics/timing.h"
+#include "release_fence.h"
 #include "renderer_geometry.h"
 
 #include <EGL/egl.h>
@@ -52,6 +53,7 @@ struct EglExt {
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC imageTargetTexture2DOES = nullptr;
     PFNEGLCREATESYNCKHRPROC createSyncKHR = nullptr;
     PFNEGLDESTROYSYNCKHRPROC destroySyncKHR = nullptr;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC dupNativeFenceFDANDROID = nullptr;
     PFNEGLWAITSYNCKHRPROC waitSyncKHR = nullptr;
     PFNEGLCLIENTWAITSYNCKHRPROC clientWaitSyncKHR = nullptr;
     PFNEGLPRESENTATIONTIMEANDROIDPROC presentationTimeANDROID = nullptr;
@@ -71,6 +73,8 @@ struct EglExt {
                 eglGetProcAddress("eglCreateSyncKHR"));
             ext.destroySyncKHR = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(
                 eglGetProcAddress("eglDestroySyncKHR"));
+            ext.dupNativeFenceFDANDROID = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
+                eglGetProcAddress("eglDupNativeFenceFDANDROID"));
             ext.waitSyncKHR = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(
                 eglGetProcAddress("eglWaitSyncKHR"));
             ext.clientWaitSyncKHR = reinterpret_cast<PFNEGLCLIENTWAITSYNCKHRPROC>(
@@ -84,6 +88,10 @@ struct EglExt {
 
     bool hasHardwareBufferImport() const {
         return getNativeClientBufferANDROID && createImageKHR && destroyImageKHR && imageTargetTexture2DOES;
+    }
+
+    bool canExportFence(bool nativeFenceSupported) const {
+        return nativeFenceSupported && createSyncKHR && destroySyncKHR && dupNativeFenceFDANDROID;
     }
 };
 
@@ -120,8 +128,8 @@ inline void packQuad(const geometry::Quad& quad, InterleavedVertex (&out)[4]) {
     }
 }
 
-// EGL syncs belong to their display. GL syncs must instead be retired on the
-// encoding context, before it is unbound. Neither handle can be copied.
+// EGL syncs belong to their display. GL syncs must instead be retired on
+// the originating context, before it is unbound. Neither handle can be copied.
 class EglSync {
 public:
     EGLSyncKHR get() const { return handle_.get(); }
@@ -139,6 +147,25 @@ private:
     };
     std::unique_ptr<std::remove_pointer_t<EGLSyncKHR>, Release> handle_{nullptr, Release{}};
 };
+
+using ReadTargets = std::array<ReleaseFence*, kCameraCount>;
+
+inline bool exportReadFence(EGLDisplay display, const ReadTargets& targets, WarningGate& warnings) {
+    const auto& ext = EglExt::get();
+    EglSync sync;
+    sync.reset(display, ext.createSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr));
+    if (sync.get() != EGL_NO_SYNC_KHR) {
+        // A native fd exists only after the command stream containing the fence is flushed.
+        glFlush();
+        if (publishReadFences(targets, [&] { return ext.dupNativeFenceFDANDROID(display, sync.get()); })) return true;
+    }
+    const auto error = eglGetError();
+    if (warnings.admit(TimingWindow::Clock::now())) {
+        logWarn("Encode native read fence %s failed (EGL 0x%x); using local GPU fence",
+                sync.get() == EGL_NO_SYNC_KHR ? "creation" : "export", error);
+    }
+    return false;
+}
 
 class GpuFence {
 public:
@@ -162,6 +189,25 @@ public:
     void reset() {
         gl_.reset();
         egl_.reset();
+    }
+
+    // Preview polls only; an unavailable result must keep the image alive.
+    bool ready() const {
+        if (gl_) {
+            const GLenum res = glClientWaitSync(gl_.get(), GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (res == GL_TIMEOUT_EXPIRED) return false;
+            if (res == GL_ALREADY_SIGNALED || res == GL_CONDITION_SATISFIED) return true;
+            glOk("preview glClientWaitSync");
+        } else {
+            const EGLint res = EglExt::get().clientWaitSyncKHR(
+                egl_.display(), egl_.get(), EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0);
+            if (res == EGL_TIMEOUT_EXPIRED_KHR) return false;
+            if (res == EGL_CONDITION_SATISFIED_KHR) return true;
+            eglFailure("preview eglClientWaitSyncKHR");
+        }
+        // A broken sync object is not completion. Drain the originating context.
+        glFinish();
+        return true;
     }
 
     bool clientWait(uint64_t timeoutNs) {

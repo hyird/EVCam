@@ -35,6 +35,7 @@ struct Correction {
 
 class EncoderSurface;
 struct CapturedInputs;
+struct LensPlan;
 struct ImageReaderHandle;
 
 // All mutating methods run on the EGL render thread.
@@ -43,7 +44,8 @@ public:
     Renderer();
     ~Renderer();
     bool initialize();
-    void configure(const Scene& scene);
+    bool supportsLut() const;
+    void configure(const std::shared_ptr<const LensPlan>& lenses);
     bool bindInput(int slot, std::shared_ptr<ImageReaderHandle> input);
     bool destroyInput(int slot, const ImageReaderHandle* expected = nullptr);
     std::optional<int64_t> latch(int slot, int64_t arrivalNs);

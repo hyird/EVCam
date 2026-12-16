@@ -10,9 +10,9 @@ bool RecoveryJournal::begin(int fd, bool hevc, int width, int height,
     return writeRecoveryHeader(fd_, hevc, width, height, csd0.data(), csd0.size(), csd1.data(), csd1.size());
 }
 
-bool RecoveryJournal::append(int64_t ptsUs, bool sync, std::span<const uint8_t> payload) {
+bool RecoveryJournal::append(int64_t ptsUs, bool sync, RecoveryDigest digest) {
     if (count_ == kRecords && !flush()) return false;
-    if (!encodeRecoverySample(records_[count_], ptsUs, sync, payload.data(), payload.size())) return false;
+    if (!encodeRecoverySample(records_[count_], ptsUs, sync, digest)) return false;
     ++count_;
     return true;
 }

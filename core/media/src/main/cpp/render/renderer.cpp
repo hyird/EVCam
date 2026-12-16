@@ -29,6 +29,36 @@ struct Camera {
     ImageAcquirer input;
     LensUniforms blindSpot;
     std::array<Preview, 2> previews;
+
+    // Keep preview reads local so the last owner never blocks merging native fds.
+    // Bound retention per reader, not per window. Repeated draws of the same
+    // image on this context need only their newest fence.
+    struct PendingRead {
+        std::shared_ptr<HardwareFrame> frame;
+        GpuFence fence;
+    };
+    std::array<PendingRead, 2> reads;
+
+    PendingRead* previewSlot() {
+        PendingRead* free = nullptr;
+        for (auto& read : reads) {
+            if (read.frame == input.frame()) return &read;
+            if (!read.frame) free = &read;
+        }
+        return free;
+    }
+
+    void collect(PreviewContext& egl, bool drain = false) {
+        for (auto& read : reads) {
+            if (!read.frame || (!drain && read.frame == input.frame())) continue;
+            if (!egl.ensureCurrent()) return;
+            if (!read.fence.ready()) {
+                if (!drain) continue;
+                glFinish();
+            }
+            read = {};
+        }
+    }
 };
 
 bool validSlot(int slot) {
@@ -48,14 +78,16 @@ struct Renderer::Impl {
     ImageImportContext imports;
     SceneProgram scene;
     GpuTiming gpuTiming;
-    std::shared_ptr<const LensTable> sharedLenses = std::make_shared<LensTable>();
-    uint64_t lensRevision = 1;
+    std::shared_ptr<const LensPlan> sharedLenses;
+    uint64_t lensRevision = 0;
     CameraImages images{};
     std::array<Camera, kCameraCount> cameras;
     PreviewOutput composite;
+    WarningGate previewBusyWarnings;
 
     ~Impl() {
         if (!egl.ensureCurrent()) return;
+        for (auto& camera : cameras) camera.collect(egl, true);
         for (auto& image : images) {
             if (image.texture) glDeleteTextures(1, &image.texture);
         }
@@ -68,6 +100,7 @@ struct Renderer::Impl {
         imports.display = egl.display();
         const char* eglExts = eglQueryString(egl.display(), EGL_EXTENSIONS);
         imports.nativeFenceSupported = hasExtension(eglExts, "EGL_ANDROID_native_fence_sync");
+        const bool nativeRelease = EglExt::get().canExportFence(imports.nativeFenceSupported);
         imports.eglWaitSyncSupported = hasExtension(eglExts, "EGL_KHR_wait_sync");
         if (!EglExt::get().hasHardwareBufferImport()) {
             setError("Missing EGL_ANDROID_get_native_client_buffer / GL_OES_EGL_image");
@@ -82,11 +115,39 @@ struct Renderer::Impl {
         const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
         const bool yuvSurfaceExt = hasExtension(eglExts, "EGL_EXT_yuv_surface");
         const bool yuvImageExt = hasExtension(eglExts, "EGL_EXT_image_dma_buf_import");
-        logInfo("Renderer EGL initialized: gles=%d nativeFence=%d eglWaitSync=%d yuvSurface=%d dmaBuf=%d gpu=\"%s / %s\" ver=\"%s\"",
-                egl.clientVersion(), imports.nativeFenceSupported ? 1 : 0, imports.eglWaitSyncSupported ? 1 : 0,
+        logInfo("Renderer EGL initialized: gles=%d nativeFence=%d nativeRelease=%d eglWaitSync=%d yuvSurface=%d dmaBuf=%d gpu=\"%s / %s\" ver=\"%s\"",
+                egl.clientVersion(), imports.nativeFenceSupported ? 1 : 0, nativeRelease, imports.eglWaitSyncSupported ? 1 : 0,
                 yuvSurfaceExt ? 1 : 0, yuvImageExt ? 1 : 0,
                 vendor ? vendor : "?", glRenderer ? glRenderer : "?", version ? version : "?");
         return true;
+    }
+
+    bool previewReady(unsigned mask) {
+        for (int i = 0; i < kCameraCount; ++i) {
+            if (!(mask & (1u << i)) || cameras[i].previewSlot()) continue;
+            if (previewBusyWarnings.admit(Clock::now()))
+                logWarn("Preview GPU reads busy: slot=%d; skipping preview only", i);
+            return false;
+        }
+        return true;
+    }
+
+    // A window swap is not a release fence for the camera textures. Protect
+    // the draw before even attempting swap, including its surface-loss path.
+    void finishPreview(unsigned mask) {
+        if (!mask) return;
+        for (int i = 0; i < kCameraCount; ++i) {
+            if (!(mask & (1u << i))) continue;
+            auto fence = GpuFence::create(egl.display(), egl.clientVersion());
+            if (!fence) {
+                glFinish();  // A failed fence allocation cannot justify early reuse.
+                return;
+            }
+            auto& camera = cameras[i];
+            auto& read = *camera.previewSlot();
+            if (!read.frame) read.frame = camera.input.frame();
+            read.fence = std::move(fence);
+        }
     }
 };
 
@@ -98,21 +159,19 @@ bool Renderer::initialize() {
     return impl_->initialize();
 }
 
-void Renderer::configure(const Scene& scene) {
+bool Renderer::supportsLut() const { return impl_->egl.clientVersion() >= 3; }
+
+void Renderer::configure(const std::shared_ptr<const LensPlan>& lenses) {
     auto& r = *impl_;
-    auto nextTable = std::make_shared<LensTable>();
+    bool mainChanged = false;
     for (int i = 0; i < kCameraCount; ++i) {
-        Camera& camera = r.cameras[i];
-        r.images[i].profile = LensUniforms::from(scene.main[i]);
-        r.images[i].lensSlot = i;
-        camera.blindSpot = LensUniforms::from(scene.blindSpot[i]);
-        (*nextTable)[i] = r.images[i].profile;
-        (*nextTable)[kCameraCount + i] = camera.blindSpot;
+        mainChanged |= r.images[i].profile != lenses->profiles[i];
+        r.images[i].profile = lenses->profiles[i];
+        r.cameras[i].blindSpot = lenses->profiles[kCameraCount + i];
     }
-    (*nextTable)[kIdentityLensSlot] = {};
-    r.scene.updateLenses(*nextTable);
-    r.sharedLenses = std::move(nextTable);
-    ++r.lensRevision;
+    r.scene.updateLenses(*lenses, kActiveLensSlots);
+    r.sharedLenses = lenses;
+    if (mainChanged) ++r.lensRevision;
 }
 
 bool Renderer::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
@@ -127,6 +186,7 @@ bool Renderer::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
         image.texture = newTexture(GL_TEXTURE_EXTERNAL_OES);
         if (!image.texture) return false;
     }
+    r.cameras[slot].collect(r.egl, true);
     r.cameras[slot].input.bind(std::move(input));
     image.online = false;
     return true;
@@ -136,6 +196,7 @@ bool Renderer::destroyInput(int slot, const ImageReaderHandle* expected) {
     if (!validSlot(slot)) return false;
     auto& r = *impl_;
     if (!r.cameras[slot].input.detach(expected)) return false;
+    r.cameras[slot].collect(r.egl, true);
     auto& image = r.images[slot];
     if (image.texture) {
         if (r.egl.ensureCurrent()) glDeleteTextures(1, &image.texture);
@@ -212,7 +273,10 @@ void Renderer::capture(CapturedInputs& bank) const {
 }
 
 bool Renderer::expireInput(int slot, InputHealth::Time now) {
-    if (!impl_->cameras[slot].input.expire(now)) return false;
+    auto& camera = impl_->cameras[slot];
+    const bool expired = camera.input.expire(now);
+    camera.collect(impl_->egl);
+    if (!expired) return false;
     impl_->images[slot].online = false;
     return true;
 }
@@ -234,6 +298,7 @@ bool Renderer::renderPreview(int slot, bool redraw) {
     auto& r = *impl_;
     auto& camera = r.cameras[slot];
     const bool online = r.images[slot].online;
+    if (online && !r.previewReady(1u << slot)) return false;
     const auto now = Clock::now();
     bool drawn = false;
     for (std::size_t i = 0; i < camera.previews.size(); ++i) {
@@ -247,6 +312,7 @@ bool Renderer::renderPreview(int slot, bool redraw) {
             const auto& profile = blind ? camera.blindSpot : image.profile;
             const int lensSlot = blind ? kCameraCount + slot : slot;
             r.gpuTiming.measure([&] { r.scene.previewCamera(image.texture, preview.quad, lensSlot, profile); });
+            r.finishPreview(1u << slot);
         } else {
             r.scene.offlineBlit();
         }
@@ -258,8 +324,13 @@ bool Renderer::renderPreview(int slot, bool redraw) {
 bool Renderer::renderComposite() {
     ScopedTrace trace("EVCamRender::renderComposite");
     auto& r = *impl_;
-    if (!r.composite.begin()) return false;
+    unsigned mask = 0;
+    for (int i = 0; i < kCameraCount; ++i) {
+        if (r.images[i].online) mask |= 1u << i;
+    }
+    if (!r.previewReady(mask) || !r.composite.begin()) return false;
     r.gpuTiming.measure([&] { r.scene.render(r.images); });
+    r.finishPreview(mask);
     return r.composite.swap();
 }
 

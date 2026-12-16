@@ -71,7 +71,10 @@ class RecordingRotationTest {
             feedUntil { metrics.recording().writtenSamples > 0 }
             assertEquals(RecordingStage.NONE, metrics.fault)
             assertTrue(metrics.recording().dequeuedSamples >= metrics.recording().writtenSamples)
-            val live = first.listFiles()!!.single { it.name.endsWith(".mp4.recording") }
+            // The following segment may already have an empty staging pair.
+            val live = first.listFiles()!!.single {
+                it.name.endsWith(".mp4.recording") && File(it.path + ".idx").length() > 0
+            }
             assertFalse(NativePlayback.setLocked(arrayOf(first.path), live.path.removeSuffix(".recording"), true))
             GlesNative.requestBitrate(handle, 2_000_000)
             feedUntil { metrics.recording().bitrate == 2_000_000 }
@@ -86,6 +89,7 @@ class RecordingRotationTest {
             assertEquals(2_000_000, metrics.recording().bitrate)
             assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
             for (directory in listOf(first, second)) {
+                assertFalse(directory.listFiles()!!.any { it.name.endsWith(".recording") || it.name.endsWith(".recording.idx") })
                 val segment = NativePlayback.scan(arrayOf(directory.path), photos = false).single()
                 assertFalse(segment.locked)
                 val extractor = MediaExtractor()

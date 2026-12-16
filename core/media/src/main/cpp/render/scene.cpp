@@ -348,9 +348,7 @@ bool SceneProgram::initialize(GLenum target, int clientVersion) {
     glDeleteShader(plainVertex);
     if (!offline_) return false;
 
-    if (useLut_) {
-        updateLenses({});
-    } else if (useUbo_) {
+    if (useUbo_) {
         const GLuint block = glGetUniformBlockIndex(camera_, "LensBlock");
         lensSlotLoc_ = glGetUniformLocation(camera_, "lensSlot");
         if (block == GL_INVALID_INDEX || lensSlotLoc_ < 0) {
@@ -367,8 +365,8 @@ bool SceneProgram::initialize(GLenum target, int clientVersion) {
         glBufferData(GL_UNIFORM_BUFFER, kLensSlotCount * 3 * 4 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
         glBindBuffer(GL_UNIFORM_BUFFER, 0);
         glBindBufferBase(GL_UNIFORM_BUFFER, kLensBindingPoint, lensUbo_);
-        updateLenses({});
-    } else {
+        updateLenses({}, kActiveLensSlots);
+    } else if (!useLut_) {
         inverseZoom_ = glGetUniformLocation(camera_, "inverseZoom");
         distortion_ = glGetUniformLocation(camera_, "distortion");
         lens_ = glGetUniformLocation(camera_, "lens");
@@ -430,12 +428,12 @@ void SceneProgram::release() {
     uploadedLutLayers_ = {};
 }
 
-void SceneProgram::updateLenses(const LensTable& table) {
+void SceneProgram::updateLenses(const LensPlan& plan, int slots) {
+    const auto& table = plan.profiles;
     activeLensSlot_ = -2;
     if (useLut_ && lensLut_) {
-        FisheyeLutLayer scratchLayer{};
         bool bound = false;
-        for (int slot = 0; slot < kActiveLensSlots; ++slot) {
+        for (int slot = 0; slot < slots; ++slot) {
             const auto& next = table[slot];
             if (next.inverseZoom <= 0.f) {
                 appliedLenses_[slot] = next;
@@ -448,10 +446,9 @@ void SceneProgram::updateLenses(const LensTable& table) {
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 bound = true;
             }
-            buildFisheyeLutLayer(next, scratchLayer);
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, slot,
                             kFisheyeLutSize, kFisheyeLutSize, 1,
-                            GL_RG, GL_HALF_FLOAT, scratchLayer.data());
+                            GL_RG, GL_HALF_FLOAT, plan.layers[slot]->data());
             appliedLenses_[slot] = next;
             uploadedLutLayers_[slot] = true;
         }

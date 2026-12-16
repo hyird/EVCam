@@ -52,6 +52,24 @@ bool Compositor::invoke(const Command& command, bool redraw) {
     return result_;
 }
 
+bool Compositor::configure(const Scene& scene) {
+    // The serial control caller owns preparation. Do not occupy the render
+    // command slot or hold its mutex while calculating displacement maps.
+    try {
+        auto next = prepareLenses(scene, lenses_, supportsLut_);
+        if (next == lenses_) return true;
+        if (!invoke([&next](Renderer& renderer) {
+                renderer.configure(next);
+                return true;
+            }, true)) return false;
+        lenses_ = std::move(next);
+        return true;
+    } catch (const std::exception& error) {
+        setError("Cannot prepare lens correction: %s", error.what());
+        return false;
+    }
+}
+
 void Compositor::signal(const ImageReaderHandle& source) {
     const int64_t arrival = monotonicNs();
     source.timing->reader.record(arrival, arrival);
@@ -261,6 +279,7 @@ void Compositor::run() {
         if (ready) {
             loop_ = &loop;
             renderer_ = &renderer;
+            supportsLut_ = renderer.supportsLut();
         } else {
             commandError_ = lastError();
         }

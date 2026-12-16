@@ -125,30 +125,36 @@ inline RecoveryRead readRecoveryHeader(int fd, RecoveryHeader& result) {
 
 inline constexpr size_t kRecoverySampleRecordBytes = 20;
 
-inline bool encodeRecoverySample(uint8_t (&out)[kRecoverySampleRecordBytes], int64_t ptsUs, bool sync,
-                                 const uint8_t* data, size_t size) {
-    if (!size || size > index::kMaxSample || ptsUs < 0) {
-        errno = EINVAL;
-        return false;
-    }
+struct RecoveryDigest {
+    uint32_t size, fingerprint;
+};
+
+inline RecoveryDigest recoveryDigest(const uint8_t* data, size_t size) {
+    if (!size || size > index::kMaxSample) return {};
     // MPEG4Writer adds a length even for buffers without a leading start code.
     const bool prefix = size >= 4 && std::memcmp(data, index::kStart, 4) == 0;
     const size_t length = prefix ? size : size + 4;
-    if (length > index::kMaxSample || length <= 4) {
+    if (length > index::kMaxSample || length <= 4) return {};
+    const auto hash = prefix ? index::fingerprint(data, size) :
+                      index::fingerprint(data, size, index::fingerprint(index::kStart, 4));
+    return {static_cast<uint32_t>(length), hash};
+}
+
+inline bool encodeRecoverySample(uint8_t (&out)[kRecoverySampleRecordBytes], int64_t ptsUs, bool sync,
+                                 RecoveryDigest digest) {
+    if (!digest.size || ptsUs < 0) {
         errno = EINVAL;
         return false;
     }
-    const auto hash = prefix ? index::fingerprint(data, size) :
-                      index::fingerprint(data, size, index::fingerprint(index::kStart, 4));
     const uint32_t sample[] = {static_cast<uint32_t>(ptsUs), static_cast<uint32_t>(ptsUs >> 32),
-                               sync, static_cast<uint32_t>(length), hash};
+                               sync, digest.size, digest.fingerprint};
     std::memcpy(out, sample, sizeof(sample));
     return true;
 }
 
 inline bool writeRecoverySample(int fd, int64_t ptsUs, bool sync, const uint8_t* data, size_t size) {
     uint8_t encoded[kRecoverySampleRecordBytes];
-    return encodeRecoverySample(encoded, ptsUs, sync, data, size) &&
+    return encodeRecoverySample(encoded, ptsUs, sync, recoveryDigest(data, size)) &&
            index::writeAll(fd, encoded, sizeof(encoded));
 }
 

@@ -3,8 +3,10 @@
 #include "diagnostics/timing.h"
 #include "media_handles.h"
 #include "segment_finalizer.h"
+#include "segment_preparation.h"
 #include "segment_timeline.h"
 #include "segment_writer.h"
+#include "storage/recovery_index.h"
 
 #include <atomic>
 #include <memory>
@@ -15,7 +17,7 @@ namespace evcam::writer {
 
 struct QueuePeaks;
 
-// Only the drain touches the timeline and active track. At a sync boundary
+// Only EVCamMux touches the timeline and active track. At a sync boundary
 // the complete old track, including its index and thumbnail, changes owners.
 class SegmentMuxer {
 public:
@@ -27,7 +29,8 @@ public:
     bool active() const { return current_ != nullptr; }
     bool checkFinalization();
     bool begin(int64_t wallMs, int64_t rawPtsUs, const TrackFormat& format, int bitrate, const QueuePeaks& peaks);
-    bool write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs, bool idr, std::span<const uint8_t> payload);
+    bool write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs, bool idr,
+               std::span<const uint8_t> payload, RecoveryDigest digest);
     bool flush();
     bool finish(const QueuePeaks& peaks);
 
@@ -61,6 +64,7 @@ private:
     WarningGate slowIoWarn_;
     std::unique_ptr<Segment> current_;
     SegmentFinalizer<Segment> finalizer_;
+    SegmentPreparation preparation_;
 };
 
 }  // namespace evcam::writer

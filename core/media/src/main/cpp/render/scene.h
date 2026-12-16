@@ -22,7 +22,7 @@ class SceneProgram {
 public:
     bool initialize(GLenum target, int clientVersion);
     void release();
-    void updateLenses(const LensTable& table);
+    void updateLenses(const LensPlan& plan, int slots);
     void render(const CameraImages& images);
     void offlineBlit();
     void previewCamera(GLuint texture, const geometry::Quad& quad, int lensSlot, const LensUniforms& profile);

@@ -31,7 +31,7 @@ inline bool startsWithIdr(std::span<const uint8_t> bytes, bool hevc) {
 }
 
 // EVCamEncode assigns consecutive captures to alternating hardware instances.
-// EVCamMux drains the expected instance only. The other codec may work ahead,
+// EVCamDrain forwards the expected instance only. The other codec may work ahead,
 // but its compressed samples stay in its own bounded output queue.
 class GopOrder {
 public:

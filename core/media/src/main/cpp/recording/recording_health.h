@@ -14,7 +14,7 @@ enum class RecordingStage : int64_t {
     PreviousDestination = 11,  // Retired file failed after switching directories.
 };
 
-// 只有排空线程改变操作和等待状态。空轮询仍在等 IDR，但真实故障按出错操作归类。
+// 只有封装线程改变操作和等待状态。等样本时仍可处于等 IDR 状态。
 class MuxActivity {
 public:
     void enter(RecordingStage operation) {
@@ -38,7 +38,7 @@ private:
     std::atomic<RecordingStage> reported_{RecordingStage::Codec};
 };
 
-// One generation, shared by Render, Encode and Mux. Publish the message once,
+// One recording generation across all workers. Publish the message once,
 // before the stage: cleanup errors must not overwrite the initiating fault.
 class RecordingFault {
 public:

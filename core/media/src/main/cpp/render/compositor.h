@@ -41,6 +41,7 @@ public:
 
     bool ready() const { return ready_; }
     bool invoke(const Command& command, bool redraw = false);
+    bool configure(const Scene& scene);
     void signal(const ImageReaderHandle& source);
     bool bindInput(int slot, std::shared_ptr<ImageReaderHandle> input);
     void destroyInput(int slot, const ImageReaderHandle* expected = nullptr);
@@ -76,6 +77,8 @@ private:
     std::unique_ptr<SegmentWriter> writer_;
     std::unique_ptr<EncoderSurface> encoder_;
     std::shared_ptr<RecordingFault> fault_;
+    std::shared_ptr<const LensPlan> lenses_;
+    bool supportsLut_ = false;
 
     // Render thread only.
     RenderCounters counters_;

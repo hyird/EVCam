@@ -122,10 +122,18 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_prepareStorage(
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_io_github_hyird_evcam_media_jni_NativePlayback_scan(JNIEnv* env, jobject, jobjectArray directories,
                                                         jboolean photos, jobjectArray selection) {
-    std::vector<std::string> roots, paths;
-    if (!readStrings(env, directories, roots) || (selection && !readStrings(env, selection, paths)))
+    try {
+        std::vector<std::string> roots, paths;
+        if (!readStrings(env, directories, roots) || (selection && !readStrings(env, selection, paths)))
+            return nullptr;
+        return entries(env, evcam::scanPlayback(roots, photos, selection ? &paths : nullptr));
+    } catch (const std::exception& error) {
+        // Never replace a valid index with a partially scanned list.
+        if (!env->ExceptionCheck()) {
+            if (auto type = env->FindClass("java/io/IOException")) env->ThrowNew(type, error.what());
+        }
         return nullptr;
-    return entries(env, evcam::scanPlayback(roots, photos, selection ? &paths : nullptr));
+    }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

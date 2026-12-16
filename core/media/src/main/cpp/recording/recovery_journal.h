@@ -14,7 +14,7 @@ class RecoveryJournal {
 public:
     bool begin(int fd, bool hevc, int width, int height,
                std::span<const uint8_t> csd0, std::span<const uint8_t> csd1);
-    bool append(int64_t ptsUs, bool sync, std::span<const uint8_t> payload);
+    bool append(int64_t ptsUs, bool sync, RecoveryDigest digest);
     bool pending() const { return count_ != 0; }
     bool flush();
 

@@ -203,6 +203,7 @@ bool SegmentMuxer::checkFinalization() {
 bool SegmentMuxer::finish(const QueuePeaks& peaks) {
     activity_.enter(Stage::Publish);
     finalizer_.finish(takeSegment(peaks, false));
+    preparation_.stop();
     return checkFinalization();
 }
 
@@ -246,8 +247,7 @@ bool SegmentMuxer::prepare(int64_t rawPtsUs, int bitrate, const QueuePeaks& peak
 bool SegmentMuxer::begin(int64_t wallMs, int64_t rawPtsUs, const TrackFormat& format, int bitrate,
                          const QueuePeaks& peaks) {
     if (active()) {
-        // Backpressure only if an entire segment elapsed before its predecessor
-        // finished. Do not stage a third file or change directories before then.
+        // A retired track must publish before another track changes owners.
         activity_.enter(Stage::Publish);
         finalizer_.join();
         if (!checkFinalization()) return false;
@@ -256,11 +256,14 @@ bool SegmentMuxer::begin(int64_t wallMs, int64_t rawPtsUs, const TrackFormat& fo
 
     const auto expectedBytes = std::clamp<unsigned __int128>(
         static_cast<unsigned __int128>(bitrate) * options_.segmentDurationMs / 8000, 1U << 20, 512U << 20);
-    SegmentFile staged;
-    if (!staged.create(options_.directory, wallMs, static_cast<int64_t>(expectedBytes))) {
+    auto staged = preparation_.take(options_.directory, wallMs);
+    if (staged.fd() < 0 && !staged.create(options_.directory, wallMs)) {
         setError("Cannot stage MP4 in %s: %s", options_.directory.c_str(), strerror(errno));
         return false;
     }
+    // The storage coroutine budgets the entire upcoming segment. Do not
+    // consume that budget twice by reserving blocks before the final check.
+    staged.preallocate(static_cast<int64_t>(expectedBytes));
     auto next = std::make_unique<Segment>(options_.directory, rawPtsUs);
     if (!next->journal.begin(staged.indexFd(), format.hevc, format.width, format.height, format.csd[0], format.csd[1])) {
         setError("Cannot initialize recovery index: %s", strerror(errno));
@@ -308,7 +311,7 @@ bool SegmentMuxer::checkpoint(int64_t presentationUs) {
 }
 
 bool SegmentMuxer::write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs, bool idr,
-                         std::span<const uint8_t> payload) {
+                         std::span<const uint8_t> payload, RecoveryDigest digest) {
     activity_.enter(Stage::Write);
     AMediaCodecBufferInfo info{};
     info.size = static_cast<int32_t>(payload.size());
@@ -333,7 +336,7 @@ bool SegmentMuxer::write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs
         hintedBytes_ = segment.bytes;
     }
     activity_.enter(Stage::Index);
-    if (!segment.journal.append(sample.presentationUs, idr, payload)) {
+    if (!segment.journal.append(sample.presentationUs, idr, digest)) {
         setError("Cannot append recovery index: %s", strerror(errno));
         return false;
     }
@@ -341,9 +344,23 @@ bool SegmentMuxer::write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs
     // Session PTS, not segment-local MP4 time, drives encoder lag feedback.
     lastWrittenPtsUs_ = rawPtsUs;
     if (sample.presentationUs >= nextEstimateUs_) {
-        observedBytesPerSecond_.store(observedRate(segment.bytes, sample.presentationUs), std::memory_order_relaxed);
-        remainingMs_.store(timeline_.remainingMs(sample.wallMs), std::memory_order_relaxed);
+        const auto rate = observedRate(segment.bytes, sample.presentationUs);
+        const auto remaining = timeline_.remainingMs(sample.wallMs);
+        observedBytesPerSecond_.store(rate, std::memory_order_relaxed);
+        remainingMs_.store(remaining, std::memory_order_relaxed);
         nextEstimateUs_ = sample.presentationUs + 250'000;
+        if (preparation_.due(remaining)) {
+            SegmentOptions plan;
+            {
+                std::scoped_lock guard(optionsMutex_);
+                plan = pending_ ? *pending_ : options_;
+            }
+            if (plan.segmentDurationMs > 0 && plan.reservedBytes >= 0) {
+                const auto target = spaceTarget(initialBitrate_, plan.segmentDurationMs, plan.reservedBytes,
+                                                rate, remaining);
+                preparation_.start(std::move(plan.directory), sample.wallMs + remaining, target);
+            }
+        }
     }
     return true;
 }

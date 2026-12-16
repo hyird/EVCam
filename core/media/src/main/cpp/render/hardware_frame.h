@@ -32,7 +32,11 @@ struct ImageRelease {
 struct HardwareFrame {
     ~HardwareFrame() {
         if (!image) return;
-        image.reset();
+        // Render retains a reference until its own local fence signals. Only
+        // Encode can still have an outstanding GPU read at the last release.
+        const int fd = encoderRead.take();
+        if (fd >= 0) AImage_deleteAsync(image.release(), fd);  // Transfers the fd too.
+        else image.reset();
         owner->timing->buffers.release(acquiredNs, monotonicNs(), replacedNs, lastReadNs);
     }
     HardwareFrame() = default;
@@ -43,6 +47,7 @@ struct HardwareFrame {
     std::shared_ptr<EglImageSlot> eglSlot;
     std::unique_ptr<AImage, ImageRelease> image;
     EglSync acquireSync;
+    ReleaseFence encoderRead;
     uint64_t id = 0;
     // One writer per field. Only the final shared owner reads both timestamps.
     int64_t acquiredNs = 0, replacedNs = 0, lastReadNs = 0;
@@ -55,11 +60,12 @@ struct HardwareFrame {
 
 struct CapturedInputs {
     std::array<std::shared_ptr<HardwareFrame>, kCameraCount> frames{};
-    std::shared_ptr<const LensTable> lenses;
+    std::shared_ptr<const LensPlan> lenses;
     uint64_t lensRevision = 0;
     uint8_t enableMask = 0;
 
-    // A skipped draw has no read timestamp. Never call this on a failed wait.
+    // Read time ends at the encoder's handoff (export or CPU completion),
+    // not the eventual GPU signal. Skipped draws have no read timestamp.
     void clear(int64_t readDoneNs = 0) {
         for (auto& frame : frames) {
             if (frame && readDoneNs) frame->readComplete(readDoneNs);

@@ -44,6 +44,7 @@ public:
     void setThumbnail(std::vector<uint8_t> rgba);
     int64_t dequeuedSamples() const;
     bool canSubmit() const;
+    bool storageBackedUp() const;
     bool failed() const;
     RecordingFault& fault() const;
     WriterProgress progress() const;

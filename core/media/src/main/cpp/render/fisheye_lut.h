@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 namespace evcam {
@@ -51,6 +52,15 @@ struct LensUniforms {
 
 using LensTable = std::array<LensUniforms, kLensSlotCount>;
 using FisheyeLutLayer = std::array<uint16_t, kFisheyeLutLayerHalfCount>;
+
+struct LensPlan {
+    LensTable profiles{};
+    std::array<std::shared_ptr<const FisheyeLutLayer>, kActiveLensSlots> layers;
+};
+
+// The graphics capability stays fixed for the lifetime of one compositor.
+std::shared_ptr<const LensPlan> prepareLenses(const Scene& scene, const std::shared_ptr<const LensPlan>& previous,
+                                              bool useLut);
 
 // Portable IEEE-754 binary32 -> binary16 round-to-nearest-even conversion.
 inline uint16_t floatToHalf(float value) noexcept {

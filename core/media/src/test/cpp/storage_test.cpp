@@ -33,6 +33,29 @@ void put(const fs::path& path, const std::string& contents = "media") {
     assert(out);
 }
 
+void testMultipleRoots(const fs::path& base) {
+    const auto local = base / "internal/EVCam_Video/recordings";
+    const auto usb = base / "usb/EVCam_Video/recordings";
+    fs::create_directories(local);
+    fs::create_directories(usb);
+    const auto first = local / "20250101_000000.mp4";
+    const auto second = usb / first.filename();
+    put(first, "one");
+    put(second, "second");
+    put(second.string() + ".lock");
+    put(usb / "20250101_000001.mp4.recording");
+    const std::vector<std::string> dirs{local, base / "missing/EVCam_Video/recordings", usb, local};
+    const std::vector<std::string> selected{second, first};
+    for (bool partial : {false, true}) {
+        auto files = scanPlayback(dirs, false, partial ? &selected : nullptr);
+        assert(files.size() == 2 && files[0].path == first && files[1].path == second);
+        assert(!files[0].locked && files[0].length == 3 && files[1].locked && files[1].length == 6);
+    }
+    const std::vector<std::string> onlyUsb{second};
+    const auto delta = scanPlayback(dirs, false, &onlyUsb);
+    assert(delta.size() == 1 && delta.front().path == second);
+}
+
 void testPlayback(const fs::path& root, const fs::path& recordings) {
     const auto legacy = root / "20240430_1200.mp4";
     const auto bare = root / "20240430_1201";
@@ -501,6 +524,7 @@ int main() {
     const auto recordings = root / "recordings";
     fs::create_directories(recordings);
     testPlayback(root, recordings);
+    testMultipleRoots(temp);
     testCleanup(root, recordings);
     testContainer(temp);
     testStaging(fs::path(temp) / "recovery");

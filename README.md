@@ -111,7 +111,8 @@ flowchart LR
     C -->|共享 EGLImage 与采集时间戳| E[FrameHandoff / GPU Fence]
     E --> F[EVCamEncode 独立 EGL 合成与原生字形水印]
     F --> G[MediaCodec]
-    G --> H[EVCamMux 排空与分段封装]
+    G --> K[EVCamDrain 排空与排序]
+    K -->|有界压缩样本队列| H[EVCamMux 分段封装和写盘]
     H --> I[已校验的 MP4]
     I --> J[回放索引和缩略图]
 ```
@@ -128,7 +129,11 @@ adb shell dumpsys media.camera
 adb logcat -v time -s CameraEngine CameraSlot CameraRecording EVCamMedia CameraService AndroidRuntime
 ```
 
-排查录制卡顿时，比较同一镜头录制前、录制中和停录后的 `Input perf`。`sensorGapMaxUs` 是最大采集间隔，`held` 和 `peakHeld` 是当前和峰值持有的相机缓冲数。`readMaxUs`、`holdMaxUs` 分别从取得缓冲算到编码读围栏完成、缓冲归还。相机断帧时，预览也会保留上一帧；看 `encoderTailMaxUs` 可区分画面被替换后编码仍占用旧缓冲的最长时间。各项最大值不一定来自同一帧。
+排查录制卡顿时，比较同一镜头录制前、录制中和停录后的 `Input perf`。`sensorGapMaxUs` 是最大采集间隔，`held` 和 `peakHeld` 是当前和峰值持有的相机缓冲数。`readMaxUs`、`holdMaxUs` 分别从取得缓冲算到编码侧交回引用、缓冲交还系统。`encoderTailMaxUs` 是画面被替换后编码仍占用旧缓冲的最长时间。各项最大值不一定来自同一帧。
+
+`Encode perf` 中，`readAsync` 表示通过原生围栏异步归还的帧数，此时交回引用不代表 GPU 已读完。`readSync` 表示同步等待的帧数。不支持原生围栏时按同步路径处理；导出失败时也会回退并计入 `exportFail`。比较 `exportMaxUs`、`fenceMaxUs` 和 `swapMaxUs` 可区分导出围栏、同步等待和编码面交换的耗时。
+
+录制时，`Drain perf` 中的 `pollMaxUs` 包含等编码器输出的时间，`handoffMaxUs` 包含恢复校验值计算和等待队列空位的时间。`Mux perf` 的 `queuePeak` 显示积压条数和压缩数据量，`queueMaxUs` 是样本入队到开始处理的最长时间，`writeMaxUs` 包含切段、封装和索引操作。慢盘造成持续积压时，录制会在编码前跳过新画面，队列回落后恢复，不影响预览调度。停录日志中的 `Recording storage backpressure` 单独统计因此跳过的画面。
 
 预览异常时，先对照相机 ID、输入尺寸、曝光帧率范围和实际到帧计数。录制失败时，检查是否有有效输入、编码器支持的分辨率、输出目录权限、剩余空间和锁定录像占用。补盲未出现时，检查转向灯属性、悬浮窗授权和前台避让策略。
 

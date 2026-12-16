@@ -3,6 +3,7 @@
 #include "render/acquire_fence.h"
 #include "render/frame_clock.h"
 #include "render/frame_handoff.h"
+#include "render/release_fence.h"
 
 #include <array>
 #include <cassert>
@@ -364,6 +365,51 @@ void acquireFenceRequiresReadinessWithoutErrors() {
     assert(evcam::pollAcquireFence(reader, 0) == EBADF);
 }
 
+void repeatedReadSupersedesOnlyItsOwnContext() {
+    int previous[2], current[2];
+    assert(pipe(previous) == 0 && pipe(current) == 0);
+    int returned = -1;
+    {
+        evcam::ReleaseFence read;
+        read.reset(previous[0]);
+        const std::array targets{&read};
+        assert(evcam::publishReadFences(targets, [&] { return current[0]; }));
+        assert(evcam::pollAcquireFence(previous[0], 0) == EBADF);
+        returned = read.take();
+    }
+    assert(evcam::pollAcquireFence(returned, 0) == ETIMEDOUT);
+    assert(write(current[1], "x", 1) == 1 && evcam::pollAcquireFence(returned, 0) == 0);
+    close(returned);
+    close(previous[1]);
+    close(current[1]);
+}
+
+void partialFenceExportCannotReleaseAMosaic() {
+    int source[2], previous[2];
+    assert(pipe(source) == 0 && pipe(previous) == 0);
+    evcam::ReleaseFence left, right;
+    left.reset(previous[0]);
+    std::array<evcam::ReleaseFence*, 4> targets{&left, nullptr, &right, nullptr};
+    int partial = -1;
+    assert(!evcam::publishReadFences(targets, [&] {
+        if (partial >= 0) return -1;
+        return partial = dup(source[0]);
+    }));
+    assert(partial >= 0 && evcam::pollAcquireFence(partial, 0) == EBADF);
+    assert(left.get() == previous[0] && evcam::pollAcquireFence(previous[0], 0) == ETIMEDOUT);
+    assert(right.get() < 0);
+    assert(evcam::publishReadFences(targets, [&] { return dup(source[0]); }));
+    const int one = left.take(), two = right.take();
+    assert(one >= 0 && two >= 0 && one != two);
+    close(one);
+    assert(evcam::pollAcquireFence(two, 0) == ETIMEDOUT);
+    assert(write(source[1], "x", 1) == 1 && evcam::pollAcquireFence(two, 0) == 0);
+    close(two);
+    close(previous[1]);
+    close(source[0]);
+    close(source[1]);
+}
+
 void failedPreSwapWaitKeepsImageUntilGpuDrain() {
     std::weak_ptr<int> first;
     {
@@ -460,6 +506,8 @@ int main() {
     blockedEncoderNeverOwnsThePreviewLoop();
     codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();
     acquireFenceRequiresReadinessWithoutErrors();
+    repeatedReadSupersedesOnlyItsOwnContext();
+    partialFenceExportCannotReleaseAMosaic();
     failedPreSwapWaitKeepsImageUntilGpuDrain();
     closeWithoutAConsumerPickup();
     frameClockConvergesOutFirstFrameDispatchJitterSmoothly();

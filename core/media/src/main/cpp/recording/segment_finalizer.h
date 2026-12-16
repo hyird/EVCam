@@ -19,8 +19,8 @@ struct FinalizationResult {
     std::string message;
 };
 
-// One drain owner, at most one sealed file. Only the first failure crosses
-// threads; the drain can observe it without waiting for the next rotation.
+// One mux owner, at most one sealed file. Only the first failure crosses
+// threads; the muxer can observe it without waiting for the next rotation.
 template <class Segment>
 class SegmentFinalizer {
 public:

@@ -74,6 +74,20 @@ public:
     Entry& front() { return slots_[head_]; }
     const Entry& front() const { return slots_[head_]; }
 
+    // Drain only. The destination owns a recycled, empty payload. Account
+    // for the original size before exchanging its allocation with that slot.
+    void transferFront(Entry& destination) {
+        auto& slot = front();
+        if (slot.kind == Kind::Sample) bytes_ -= slot.payload.size();
+        destination.kind = slot.kind;
+        destination.ptsUs = slot.ptsUs;
+        destination.flags = slot.flags;
+        destination.format = std::move(slot.format);
+        destination.payload.swap(slot.payload);
+        head_ = (head_ + 1) % kCapacity;
+        --count_;
+    }
+
     void pop() {
         if (!count_) return;
         auto& slot = slots_[head_];
