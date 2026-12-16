@@ -33,13 +33,32 @@ class AdbPermissionHelper(context: Context) {
 
     internal suspend fun inspectPermissions(): Boolean {
         val needed = withContext(Dispatchers.IO) { PermissionStatusChecker.missing(context) }
-        if (needed.isEmpty()) return true
-        return execute({}) { patrol(it).check(needed) }
+        if (needed.isEmpty()) {
+            lastInspectMessages = emptyList()
+            return true
+        }
+        return execute({}) {
+            val messages = ArrayList<String>(2)
+            val ok = patrol(it, messages::add).check(needed)
+            emitDeduplicatedPatrolLog(messages, isRootCheck = false)
+            ok
+        }
     }
 
-    internal suspend fun checkAdbRoot(): Boolean = execute({}) { patrol(it).checkRoot() }
+    internal suspend fun checkAdbRoot(autoOptimizeG2d: Boolean = false): Boolean = execute({}) {
+        val messages = ArrayList<String>(2)
+        val ok = patrol(it, messages::add).checkRoot { client ->
+            if (autoOptimizeG2d) {
+                AdbG2dOptimizer.applyOnRootSession(client) { detail ->
+                    AppLog.i(G2D_TAG, detail)
+                }
+            }
+        }
+        emitDeduplicatedPatrolLog(messages, isRootCheck = true)
+        ok
+    }
 
-    private fun patrol(callback: Callback) =
+    private fun patrol(callback: Callback, logSink: (String) -> Unit) =
         AdbPermissionPatrol(
             client = adbClient,
             connect = {
@@ -52,7 +71,7 @@ class AdbPermissionHelper(context: Context) {
             missing = { PermissionStatusChecker.missing(context) },
             grant = { command -> executePermissionCommand(command, callback) },
             special = specialGrantHandler(callback),
-            log = { AppLog.i("PermissionPatrol", it) },
+            log = logSink,
         )
 
     suspend fun installApk(apkPath: String, onLog: (String) -> Unit): Boolean =
@@ -141,6 +160,7 @@ class AdbPermissionHelper(context: Context) {
             adbClient = adbClient,
             connectAdb = { connectAdb(callback) },
             log = { message -> log(callback, message) },
+            diagnosticLog = { detail -> AppLog.i(G2D_TAG, detail) },
         ).optimize()
     }
 
@@ -213,7 +233,20 @@ class AdbPermissionHelper(context: Context) {
 
     private companion object {
         const val TAG = "AdbPermissionHelper"
+        const val PATROL_TAG = "PermissionPatrol"
+        const val G2D_TAG = "G2dOptimizer"
         val adbIo = Dispatchers.IO.limitedParallelism(1)
+        @Volatile var lastInspectMessages: List<String> = emptyList()
+        @Volatile var lastRootMessages: List<String> = emptyList()
+
+        fun emitDeduplicatedPatrolLog(messages: List<String>, isRootCheck: Boolean) {
+            if (messages.isEmpty()) return
+            val previous = if (isRootCheck) lastRootMessages else lastInspectMessages
+            if (messages == previous) return
+            if (isRootCheck) lastRootMessages = messages else lastInspectMessages = messages
+            for (line in messages) AppLog.i(PATROL_TAG, line)
+        }
+
         val ERROR_MARKERS = listOf(
             "exception",
             "error",

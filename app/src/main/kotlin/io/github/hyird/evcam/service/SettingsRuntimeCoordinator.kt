@@ -20,6 +20,7 @@ internal class SettingsRuntimeCoordinator(
     private val signals: VehicleSignals,
     private val avoidance: AvoidanceController,
     private val keepAlive: KeepAliveOrchestrator,
+    private val onAutoOptimizeG2dEnabled: () -> Unit = {},
     private val onAutoRecordingChanged: (Boolean) -> Unit,
 ) {
     private var applied: SettingsSnapshot.All = SettingsRepository.snapshot(context)
@@ -47,6 +48,9 @@ internal class SettingsRuntimeCoordinator(
         if (old.startup != next.startup) {
             onAutoRecordingChanged(next.startup.autoStartRecording)
             keepAlive.refresh()
+            if (!old.startup.autoOptimizeG2d && next.startup.autoOptimizeG2d) {
+                onAutoOptimizeG2dEnabled()
+            }
         }
         if (old.vehicle != next.vehicle) {
             engine.reloadCameras()

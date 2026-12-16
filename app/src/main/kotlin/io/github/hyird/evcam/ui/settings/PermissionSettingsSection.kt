@@ -22,6 +22,7 @@ import io.github.hyird.evcam.R
 import io.github.hyird.evcam.permissions.AdbPermissionHelper
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.permissions.SystemWhitelistHelper
+import io.github.hyird.evcam.platform.settings.StartupSettings
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -140,6 +141,19 @@ internal class PermissionSettingsSection(
                 ).show()
             }
         }
+        val autoSwitch = cards.settingSwitch(StartupSettings.isAutoOptimizeG2d(activity)) { checked ->
+            StartupSettings.setAutoOptimizeG2d(activity, checked)
+        }
+        refreshers.add {
+            autoSwitch.isChecked = StartupSettings.isAutoOptimizeG2d(activity)
+        }
+        val autoRow = cards.switchRow {
+            autoSwitch.performClick()
+        }.apply {
+            setPadding(0, cards.dp(16), 0, 0)
+            addView(cards.cardTexts("启动时自动优化", "服务启动或唤醒时自动应用此调度优化（需本机 ADB 具备权限）"))
+            addView(autoSwitch)
+        }
         return cards.cardContainer().apply {
             addView(LinearLayout(activity).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -149,6 +163,7 @@ internal class PermissionSettingsSection(
                 ))
                 addView(button)
             })
+            addView(autoRow)
             addView(log)
         }
     }

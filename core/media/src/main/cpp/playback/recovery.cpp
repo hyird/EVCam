@@ -163,9 +163,10 @@ writer::Publication repair(const StagedVideo& file, const mp4::Layout& layout, u
     struct stat rebuiltFile{};
     if (fstat(output, &rebuiltFile) != 0) return {"stat-repair", errno};
     const auto rebuilt = mp4::inspect(output, rebuiltFile.st_size, Pause::active);
-    if (!rebuilt.complete || rebuilt.samples != count ||
-        !extract(output, rebuiltFile.st_size, count).value_or(Extracted{}).matches(count))
-        return {"validate-repair", EBADMSG};
+    const bool valid = rebuilt.complete && rebuilt.samples == count &&
+                       mp4::verifyDirectPublish(output, rebuiltFile.st_size, rebuilt, Pause::active);
+    if (Pause::active()) return {"recording-active", ECANCELED};
+    if (!valid) return {"validate-repair", EBADMSG};
     return temporary.publish();
 }
 
@@ -176,12 +177,6 @@ void recoverOne(const StagedVideo& file) {
     if (!layout.payload) {
         logWarn("Recovery skipped %s: no media payload (size=%" PRId64 ")",
                 file.name.c_str(), static_cast<int64_t>(file.original.st_size));
-        return;
-    }
-    const auto prefix = extract(file.source, layout.readable, layout.readableSamples);
-    if (Pause::active()) return;
-    if (!prefix) {
-        logWarn("Recovery deferred %s: cannot extract expected samples", file.name.c_str());
         return;
     }
     const auto sidecar = file.name + ".recording.idx";
@@ -203,15 +198,30 @@ void recoverOne(const StagedVideo& file) {
         return;
     }
     const bool indexed = status == writer::RecoveryRead::Ready;
+
     writer::Publication result{"no-valid-samples", EBADMSG};
     const char* mode = "none";
-    uint32_t samples = prefix->count;
-    if (layout.complete && prefix->matches(layout.samples)) {
+    uint32_t samples = 0;
+    if (layout.complete && mp4::verifyDirectPublish(file.source, file.original.st_size, layout, Pause::active)) {
+        if (Pause::active()) return;
         mode = "direct";
+        samples = layout.samples;
         result = file.publish(file.source);
-    } else if (prefix->count || indexed) {
-        mode = prefix->count ? "extract_remux" : "index_replay";
-        result = repair(file, layout, prefix->count, index, header, samples);
+    } else {
+        const auto prefix = extract(file.source, layout.readable, layout.readableSamples);
+        if (Pause::active()) return;
+        if (!prefix) {
+            logWarn("Recovery deferred %s: cannot extract expected samples", file.name.c_str());
+            return;
+        }
+        samples = prefix->count;
+        if (layout.complete && prefix->matches(layout.samples)) {
+            mode = "direct";
+            result = file.publish(file.source);
+        } else if (prefix->count || indexed) {
+            mode = prefix->count ? "extract_remux" : "index_replay";
+            result = repair(file, layout, prefix->count, index, header, samples);
+        }
     }
     const int64_t elapsedMs = elapsedUsSince(started) / 1000;
     if (result) {
@@ -227,10 +237,10 @@ void recoverOne(const StagedVideo& file) {
                 unlinkat(file.directory, sidecar.c_str(), 0);
         }
     } else if (!Pause::active() && result.error != ECANCELED) {
-        logWarn("Recovery failed %s mode=%s size=%" PRId64 "KB layoutSamples=%u prefix=%u indexed=%d elapsed=%" PRId64
+        logWarn("Recovery failed %s mode=%s size=%" PRId64 "KB layoutSamples=%u samples=%u indexed=%d elapsed=%" PRId64
                 "ms op=%s errno=%d renameat2Errno=%d linkatErrno=%d",
                 file.name.c_str(), mode, static_cast<int64_t>(file.original.st_size >> 10),
-                layout.samples, prefix->count, indexed ? 1 : 0, elapsedMs,
+                layout.samples, samples, indexed ? 1 : 0, elapsedMs,
                 result.operation, result.error, result.renameError, result.linkError);
     }
 }

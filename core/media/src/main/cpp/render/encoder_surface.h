@@ -46,7 +46,9 @@ private:
     void consume(SegmentWriter& writer, EncoderEglContext& egl, const std::function<void()>& resume);
     bool inputsReady(const CapturedInputs& capture);
     bool present(EncoderEglContext& egl, ThumbnailReadback& thumbnail, Frames::Frame& frame);
-    bool finishRead(CapturedInputs& capture);
+    bool prepareReadFence(CapturedInputs& capture, GpuFence& fallbackFence);
+    bool waitReadFence(CapturedInputs& capture, GpuFence& fence);
+    bool drainDeferredRead();
     void reportTiming(const TimingWindow::Report& report);
 
     const EGLDisplay display_;
@@ -61,6 +63,7 @@ private:
     bool eglWaitSyncSupported_ = false;
     bool nativeRelease_ = false;
     Frames frames_;
+    DeferredRead<CapturedInputs, GpuFence> deferredRead_;
     CodecBacklog backlog_;
     int extraFrames_ = 0;
     std::atomic<int64_t> presented_{0}, skipped_{0};

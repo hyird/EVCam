@@ -22,4 +22,9 @@ bool readAt(int fd, void* destination, size_t size, off_t offset);
 // An incomplete layout may locate bytes for journal recovery, never direct publish.
 Layout inspect(int fd, off_t length, bool (*cancelled)() = nullptr);
 
+// In-process full stbl geometry, monotonic microsecond PTS and boundary NALU check
+// so completed .recording segments can publish directly without reading the entire
+// multi-hundred-MB mdat payload over Binder via AMediaExtractor.
+bool verifyDirectPublish(int fd, off_t length, const Layout& layout, bool (*cancelled)() = nullptr);
+
 }  // namespace evcam::mp4

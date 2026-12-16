@@ -29,13 +29,14 @@ struct Camera {
     ImageAcquirer input;
     LensUniforms blindSpot;
     std::array<Preview, 2> previews;
+    uint64_t boundFrameId = 0;
 
     // Keep preview reads local so the last owner never blocks merging native fds.
     // Bound retention per reader, not per window. Repeated draws of the same
     // image on this context need only their newest fence.
     struct PendingRead {
         std::shared_ptr<HardwareFrame> frame;
-        GpuFence fence;
+        std::shared_ptr<GpuFence> fence;
     };
     std::array<PendingRead, 2> reads;
 
@@ -51,10 +52,13 @@ struct Camera {
     void collect(PreviewContext& egl, bool drain = false) {
         for (auto& read : reads) {
             if (!read.frame || (!drain && read.frame == input.frame())) continue;
-            if (!egl.ensureCurrent()) return;
-            if (!read.fence.ready()) {
-                if (!drain) continue;
-                glFinish();
+            if (read.fence && *read.fence) {
+                if (!egl.ensureCurrent()) return;
+                if (!read.fence->ready()) {
+                    if (!drain) continue;
+                    read.fence->reset();
+                    glFinish();
+                }
             }
             read = {};
         }
@@ -132,21 +136,37 @@ struct Renderer::Impl {
         return true;
     }
 
+    bool bindPreviewTexture(int slot) {
+        auto& camera = cameras[slot];
+        const auto& frame = camera.input.frame();
+        if (!images[slot].online || !frame || !frame->eglSlot) return false;
+        if (camera.boundFrameId == frame->id) return true;
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, images[slot].texture);
+        EglExt::get().imageTargetTexture2DOES(
+            GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(frame->eglSlot->image));
+        if (!frame->eglSlot->isVerified(EglImageSlot::kVerifiedPreview)) {
+            if (!glOk("glEGLImageTargetTexture2DOES")) return false;
+            frame->eglSlot->markVerified(EglImageSlot::kVerifiedPreview);
+        }
+        camera.boundFrameId = frame->id;
+        return true;
+    }
+
     // A window swap is not a release fence for the camera textures. Protect
     // the draw before even attempting swap, including its surface-loss path.
     void finishPreview(unsigned mask) {
         if (!mask) return;
+        auto fence = std::make_shared<GpuFence>(GpuFence::create(egl.display(), egl.clientVersion()));
+        if (!*fence) {
+            glFinish();  // A failed fence allocation cannot justify early reuse.
+            return;
+        }
         for (int i = 0; i < kCameraCount; ++i) {
             if (!(mask & (1u << i))) continue;
-            auto fence = GpuFence::create(egl.display(), egl.clientVersion());
-            if (!fence) {
-                glFinish();  // A failed fence allocation cannot justify early reuse.
-                return;
-            }
             auto& camera = cameras[i];
             auto& read = *camera.previewSlot();
             if (!read.frame) read.frame = camera.input.frame();
-            read.fence = std::move(fence);
+            read.fence = fence;
         }
     }
 };
@@ -188,6 +208,7 @@ bool Renderer::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
     }
     r.cameras[slot].collect(r.egl, true);
     r.cameras[slot].input.bind(std::move(input));
+    r.cameras[slot].boundFrameId = 0;
     image.online = false;
     return true;
 }
@@ -197,6 +218,7 @@ bool Renderer::destroyInput(int slot, const ImageReaderHandle* expected) {
     auto& r = *impl_;
     if (!r.cameras[slot].input.detach(expected)) return false;
     r.cameras[slot].collect(r.egl, true);
+    r.cameras[slot].boundFrameId = 0;
     auto& image = r.images[slot];
     if (image.texture) {
         if (r.egl.ensureCurrent()) glDeleteTextures(1, &image.texture);
@@ -211,8 +233,8 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
     if (!validSlot(slot)) return std::nullopt;
     auto& r = *impl_;
     auto& image = r.images[slot];
-    if (!image.texture || !r.egl.ensureCurrent()) return std::nullopt;
-    const auto timestamp = r.cameras[slot].input.latch(r.imports, image.texture, arrivalNs);
+    if (!image.texture || (r.imports.nativeFenceSupported && !r.egl.ensureCurrent())) return std::nullopt;
+    const auto timestamp = r.cameras[slot].input.latch(r.imports, arrivalNs);
     if (timestamp) image.online = true;
     return timestamp;
 }
@@ -290,6 +312,14 @@ bool Renderer::hasPreview(int slot) const {
     return targets[0].output.window() || targets[1].output.window();
 }
 
+unsigned Renderer::previewMask() const {
+    unsigned mask = 0;
+    for (int i = 0; i < kCameraCount; ++i) {
+        if (hasPreview(i)) mask |= 1u << i;
+    }
+    return mask;
+}
+
 bool Renderer::hasComposite() const { return impl_->composite.window() != nullptr; }
 
 bool Renderer::renderPreview(int slot, bool redraw) {
@@ -306,6 +336,7 @@ bool Renderer::renderPreview(int slot, bool redraw) {
         auto& output = preview.output;
         if (!output.beginPreview(now, redraw, online)) continue;
         if (online) {
+            if (!r.bindPreviewTexture(slot)) return false;
             if (!preview.coversScreen) glClear(GL_COLOR_BUFFER_BIT);
             const auto& image = r.images[slot];
             const bool blind = preview.options.useBlindSpotFisheye;
@@ -329,6 +360,9 @@ bool Renderer::renderComposite() {
         if (r.images[i].online) mask |= 1u << i;
     }
     if (!r.previewReady(mask) || !r.composite.begin()) return false;
+    for (int i = 0; i < kCameraCount; ++i) {
+        if ((mask & (1u << i)) && !r.bindPreviewTexture(i)) return false;
+    }
     r.gpuTiming.measure([&] { r.scene.render(r.images); });
     r.finishPreview(mask);
     return r.composite.swap();

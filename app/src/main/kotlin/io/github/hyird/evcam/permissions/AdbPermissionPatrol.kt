@@ -30,16 +30,16 @@ internal class AdbPermissionPatrol(
     fun check(needed: Set<AppPermission> = missing()): Boolean = client.use {
         if (needed.isEmpty()) return true
         val session = openSession() ?: return false
+        if (session == AdbHandshake.DIRECT) {
+            log("本机 ADB 已直连，未验证应用密钥，跳过后台授权 (缺少 $needed)")
+            return false
+        }
         val uid = identity.shellUid() ?: return false
         val user = currentAppUser() ?: return false
         if (uid != 0 && uid != 2000) return false
         val pending = missing()
         if (pending.isEmpty()) return true
         log("Android 用户 $user 缺少权限 $pending")
-        if (session == AdbHandshake.DIRECT) {
-            log("本机 ADB 已直连，未验证应用密钥，跳过后台授权")
-            return false
-        }
         AdbPermissionGrantPlan.build(packageName, sdk, user, pending).forEach(grant)
         if (AppPermission.BATTERY in pending) special.handleBatteryWhitelist()
         if (AppPermission.ACCESSIBILITY in pending) special.handleAccessibilityService(user)
@@ -48,28 +48,32 @@ internal class AdbPermissionPatrol(
         remaining.isEmpty()
     }
 
-    fun checkRoot(): Boolean = client.use {
+    fun checkRoot(onRootVerified: (AdbShellConnection) -> Unit = {}): Boolean = client.use {
         val session = openSession() ?: return false
         val user = currentAppUser() ?: return false
         val uid = identity.shellUid() ?: return false
-        if (session == AdbHandshake.DIRECT) {
+        val isRoot = if (session == AdbHandshake.DIRECT) {
             log("本机 ADB 已直连，无需密钥认证，shell UID=$uid")
-            return uid == 0
-        }
-        when (uid) {
-            0 -> true
-            2000 -> {
-                log("ADB shell UID 为 2000，向固件请求一次 adb root")
-                val next = identity.reconnectAfter(client::requestRoot)
-                next == 0 && currentAppUser() == user
+            uid == 0
+        } else {
+            when (uid) {
+                0 -> true
+                2000 -> {
+                    log("ADB shell UID 为 2000，向固件请求一次 adb root")
+                    val next = identity.reconnectAfter(client::requestRoot)
+                    next == 0 && currentAppUser() == user
+                }
+                else -> false
             }
-            else -> false
         }
+        if (isRoot) onRootVerified(client)
+        isRoot
     }
 
     // 车机可能同时保留多个 Android 用户。只处理与本进程 UID 匹配的前台用户。
     private fun currentAppUser(): Int? {
-        val user = client.executeShellCommand("am get-current-user").trim().toIntOrNull()
+        val fast = client.executeShellCommand("cmd activity get-current-user").trim().toIntOrNull()
+        val user = (fast ?: client.executeShellCommand("am get-current-user").trim().toIntOrNull())
             ?.takeIf { it >= 0 } ?: return null
         val packages = client.executeShellCommand("cmd package list packages -U --user $user $packageName")
         if (packages.lineSequence().none { it.trim() == "package:$packageName uid:$appUid" }) {

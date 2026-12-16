@@ -48,12 +48,16 @@ struct ArrivalBatch {
     }
 };
 
-// Multi-channel automotive deserializers deliver same-exposure frames across
-// Binder within ~0.2-1.5 ms. Coalesce only active phase-locked peers due inside
-// that micro-window; static or asynchronous inputs render with zero delay.
+// Multi-channel automotive deserializers and G2D converters deliver same-exposure
+// frames across Binder within ~0.2-7 ms. Use a tight micro-window for single-camera
+// turn-signal previews, and wider windows (still capped at period / 4) for quad
+// composite or headless background recording; asynchronous peers render with zero delay.
 class ArrivalCoalescer {
 public:
     static constexpr int64_t kWindowNs = 1'500'000;
+    static constexpr int64_t kCompositeWindowNs = 6'000'000;
+    static constexpr int64_t kBackgroundWindowNs = 8'000'000;
+    static constexpr int64_t kMinPeriodNs = 5'000'000;
 
     void forget(int slot) {
         if (slot < 0 || slot >= kCameraCount) return;
@@ -79,26 +83,58 @@ public:
 
     std::optional<int64_t> deadlineNs(unsigned dirtyMask, unsigned onlineMask,
                                       const std::array<int64_t, kCameraCount>& pendingArrivalNs,
-                                      int64_t nowNs) const {
-        if (!dirtyMask || (dirtyMask & onlineMask) == onlineMask) return std::nullopt;
+                                      int64_t nowNs, int64_t windowNs = kWindowNs,
+                                      int mosaicLeader = -1) const {
+        if (!dirtyMask || windowNs <= 0 || (dirtyMask & onlineMask) == onlineMask) return std::nullopt;
         int64_t earliestDirty = nowNs;
         for (int i = 0; i < kCameraCount; ++i) {
             if (dirtyMask & (1u << i)) earliestDirty = std::min(earliestDirty, pendingArrivalNs[i]);
         }
-        const int64_t limit = earliestDirty + kWindowNs;
-        if (nowNs >= limit) return std::nullopt;
+
+        int64_t anchor = earliestDirty;
+        if (mosaicLeader >= 0 && mosaicLeader < kCameraCount) {
+            const unsigned leaderBit = 1u << mosaicLeader;
+            const int64_t leaderPeriod = periodNs_[mosaicLeader];
+            if ((onlineMask & leaderBit) && leaderPeriod > 0 && lastArrivalNs_[mosaicLeader] >= 0) {
+                if (!(dirtyMask & leaderBit)) {
+                    bool compatible = true;
+                    for (int i = 0; i < kCameraCount; ++i) {
+                        if (!(dirtyMask & (1u << i))) continue;
+                        if (periodNs_[i] <= 0 || periodNs_[i] * 5 < leaderPeriod * 4) {
+                            compatible = false;
+                            break;
+                        }
+                    }
+                    if (compatible) {
+                        const int64_t expectedLeader = lastArrivalNs_[mosaicLeader] + leaderPeriod;
+                        const int64_t grace = std::min(kWindowNs, leaderPeriod / 4);
+                        const int64_t limit = std::min(earliestDirty + leaderPeriod, expectedLeader + grace);
+                        if (expectedLeader + grace > nowNs && limit > nowNs) return limit;
+                    }
+                } else {
+                    anchor = pendingArrivalNs[mosaicLeader];
+                }
+            }
+        }
+
+        int64_t matchedLimit = 0;
         for (int i = 0; i < kCameraCount; ++i) {
             const unsigned bit = 1u << i;
             if (!(onlineMask & bit) || (dirtyMask & bit) || periodNs_[i] <= 0 || lastArrivalNs_[i] < 0)
                 continue;
+            const int64_t cap = std::min(windowNs, periodNs_[i] / 4);
+            if (cap <= 0) continue;
+            const int64_t limit = anchor + cap;
+            if (nowNs >= limit) continue;
             const int64_t expected = lastArrivalNs_[i] + periodNs_[i];
-            if (expected >= earliestDirty - kWindowNs && expected <= limit) return limit;
+            if (expected >= anchor - cap && expected <= limit) {
+                matchedLimit = std::max(matchedLimit, limit);
+            }
         }
-        return std::nullopt;
+        return matchedLimit > nowNs ? std::optional<int64_t>(matchedLimit) : std::nullopt;
     }
 
 private:
-    static constexpr int64_t kMinPeriodNs = 5'000'000;
     static constexpr int64_t kMaxPeriodNs = 100'000'000;
     std::array<int64_t, kCameraCount> lastArrivalNs_{-1, -1, -1, -1};
     std::array<int64_t, kCameraCount> periodNs_{};
@@ -128,6 +164,8 @@ private:
 class MosaicClock {
 public:
     using Captures = std::array<std::optional<int64_t>, kCameraCount>;
+
+    int leader() const { return leader_; }
 
     void forget(int slot) {
         last_[slot].reset();

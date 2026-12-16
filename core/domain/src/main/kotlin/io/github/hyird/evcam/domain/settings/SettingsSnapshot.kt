@@ -207,6 +207,7 @@ object SettingsSnapshot {
     data class Startup(
         val autoStartOnBoot: Boolean = true,
         val autoStartRecording: Boolean = false,
+        val autoOptimizeG2d: Boolean = false,
     )
 
     data class RuntimeFence(

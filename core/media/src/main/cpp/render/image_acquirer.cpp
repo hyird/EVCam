@@ -69,7 +69,7 @@ void HardwareImageCache::clear() {
     formatLogged_ = false;
 }
 
-bool HardwareImageCache::bind(EGLDisplay display, HardwareFrame& frame, GLuint texture, WarningGate& errors) {
+bool HardwareImageCache::import(EGLDisplay display, HardwareFrame& frame, WarningGate& errors) {
     const int slot = frame.owner->slot;
     AHardwareBuffer* buffer = nullptr;
     if (const auto result = AImage_getHardwareBuffer(frame.image.get(), &buffer); result != AMEDIA_OK || !buffer) {
@@ -85,7 +85,6 @@ bool HardwareImageCache::bind(EGLDisplay display, HardwareFrame& frame, GLuint t
                 desc.format, pixelFormatName(desc.format), static_cast<uint64_t>(desc.usage));
     }
     const auto& ext = EglExt::get();
-    const auto hits = entries_.hits();
     frame.eglSlot = entries_.findOrCreate(buffer, [&]() -> std::shared_ptr<EglImageSlot> {
         // Include failed imports when reporting churn, unlike successful cache fills.
         if (++importAttempts_ >= 16 && std::has_single_bit(importAttempts_)) {
@@ -110,10 +109,7 @@ bool HardwareImageCache::bind(EGLDisplay display, HardwareFrame& frame, GLuint t
         image.release();
         return entry;
     });
-    if (!frame.eglSlot) return false;
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
-    ext.imageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(frame.eglSlot->image));
-    return entries_.hits() != hits || glOk("glEGLImageTargetTexture2DOES");
+    return frame.eglSlot != nullptr;
 }
 
 ImageAcquirer::~ImageAcquirer() {
@@ -187,7 +183,7 @@ bool ImageAcquirer::synchronize(const ImageImportContext& context, PendingImage&
     return result != AcquireWait::Failed;
 }
 
-std::optional<int64_t> ImageAcquirer::latch(ImageImportContext& context, GLuint texture, int64_t arrivalNs) {
+std::optional<int64_t> ImageAcquirer::latch(ImageImportContext& context, int64_t arrivalNs) {
     if (!input_) return std::nullopt;
     ++perf_.attempts;
     const int64_t start = monotonicNs();
@@ -225,7 +221,7 @@ std::optional<int64_t> ImageAcquirer::latch(ImageImportContext& context, GLuint 
     frame->acquiredNs = pending.acquiredNs;
     frame->image.reset(pending.releaseReadyImage());
     const int64_t importStart = monotonicNs();
-    if (!cache_.bind(context.display, *frame, texture, acquireWarnings_)) return std::nullopt;
+    if (!cache_.import(context.display, *frame, acquireWarnings_)) return std::nullopt;
 
     if (currentFrame_) currentFrame_->replacedNs = monotonicNs();
     currentFrame_ = std::move(frame);

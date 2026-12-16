@@ -24,6 +24,35 @@ private:
     int64_t lastDequeued_ = 0, lastNs_ = 0;
 };
 
+// Bounds fallback CPU fence retention to at most one in-flight draw so TBDR
+// rasterization overlaps eglSwapBuffers without serializing every frame.
+template<class Capture, class Fence>
+class DeferredRead {
+public:
+    bool active() const noexcept { return pending_.has_value(); }
+
+    template<class Wait>
+    bool drain(Wait&& wait) {
+        if (!pending_) return true;
+        if (!wait(pending_->capture, pending_->fence)) return false;
+        pending_.reset();
+        return true;
+    }
+
+    void stage(Capture&& capture, Fence&& fence) {
+        pending_.emplace(Entry{std::move(capture), std::move(fence)});
+    }
+
+    void reset() noexcept { pending_.reset(); }
+
+private:
+    struct Entry {
+        Capture capture;
+        Fence fence;
+    };
+    std::optional<Entry> pending_;
+};
+
 // Only the active draw borrows camera images. While Encode is busy (including
 // swap), Render keeps just the newest capture time, not a queued set of AImages.
 template<class Image>
@@ -60,16 +89,24 @@ public:
     }
 
     // On failure leave the frame inaccessible until the encoder's GPU drain.
-    template<class Resume, class Present>
-    bool consume(const Resume& resume, Present present) {
+    template<class Resume, class Present, class Idle>
+    bool consume(const Resume& resume, Present present, Idle idle) {
         for (;;) {
-            state_.wait(0, std::memory_order_acquire);
-            if (!(state_.load(std::memory_order_acquire) & kBusy)) return true;
+            if (!(state_.load(std::memory_order_acquire) & (kBusy | kClosed))) {
+                if (!idle()) return false;
+                state_.wait(0, std::memory_order_acquire);
+            }
+            if (!(state_.load(std::memory_order_acquire) & kBusy)) return idle();
             if (!present(frame_)) return false;
             const int state = state_.fetch_and(kClosed, std::memory_order_acq_rel);
-            if (state & kClosed) return true;
+            if (state & kClosed) return idle();
             if (state & kDeferred) resume();
         }
+    }
+
+    template<class Resume, class Present>
+    bool consume(const Resume& resume, Present present) {
+        return consume(resume, std::move(present), [] { return true; });
     }
 
     // Only after producer detach. Finish a submitted draw, never a deferred timestamp.

@@ -259,6 +259,109 @@ void testContainer(const fs::path& scratch) {
     const auto tail = inspect(bytes + "partial");
     assert(!tail.complete && tail.readable == static_cast<off_t>(bytes.size()));
     assert(!inspect(ftyp + box("moov", "bad") + box("mdat", "data")).complete);
+    // Minimal synthetic movies without stsd/stts/stsc/stco must fall back rather than direct-publish.
+    {
+        put(path, bytes);
+        const int fd = open(path.c_str(), O_RDONLY);
+        assert(fd >= 0);
+        assert(!evcam::mp4::verifyDirectPublish(fd, bytes.size(), good));
+        close(fd);
+    }
+}
+
+std::string halfWordBytes(uint16_t value) {
+    return {static_cast<char>(value >> 8), static_cast<char>(value)};
+}
+
+std::string visualEntryBox(const std::string& codec, uint16_t width, uint16_t height,
+                           const std::string& configBox) {
+    std::string payload(78, '\0');
+    payload[24] = static_cast<char>(width >> 8);
+    payload[25] = static_cast<char>(width);
+    payload[26] = static_cast<char>(height >> 8);
+    payload[27] = static_cast<char>(height);
+    payload += configBox;
+    return box(codec, payload);
+}
+
+void testDirectPublishVerification(const fs::path& scratch) {
+    const auto path = scratch / "direct.mp4.recording";
+    const auto checkDirect = [&](const std::string& bytes) {
+        put(path, bytes);
+        const int fd = open(path.c_str(), O_RDONLY);
+        assert(fd >= 0);
+        const auto layout = evcam::mp4::inspect(fd, bytes.size());
+        const bool ok = evcam::mp4::verifyDirectPublish(fd, bytes.size(), layout);
+        close(fd);
+        return ok;
+    };
+
+    const auto ftyp = box("ftyp", "mp42" + word(0));
+    // Sample 1: two length-prefixed HEVC NALUs (IDR + slice). Sample 2: one P-slice NALU.
+    const std::string s1 = word(3) + std::string("\x26\x01\xaa", 3) + word(4) + std::string("\x02\x01\xbb\xcc", 4);
+    const std::string s2 = word(5) + std::string("\x02\x01\x11\x22\x33", 5);
+    const std::string s3 = word(4) + std::string("\x02\x01\x44\x55", 4);
+    const auto mdat = box("mdat", s1 + s2 + s3);
+    const off_t mdatPayload = static_cast<off_t>(ftyp.size() + 8);
+
+    const auto mdhd = box("mdhd", word(0) + word(0) + word(0) + word(90'000) + word(9'000) + word(0));
+    const auto hvcC = box("hvcC", std::string(24, '\x01'));
+    const auto stsdHevc = box("stsd", word(0) + word(1) + visualEntryBox("hvc1", 1920, 1536, hvcC));
+    const auto stts = box("stts", word(0) + word(1) + word(3) + word(3'000));
+    const auto stss = box("stss", word(0) + word(1) + word(1));
+    // Chunk 1 holds 2 samples (s1, s2), Chunk 2 holds 1 sample (s3).
+    const auto stsc = box("stsc", word(0) + word(2) +
+                                  word(1) + word(2) + word(1) +
+                                  word(2) + word(1) + word(1));
+    const auto stsz = box("stsz", word(0) + word(0) + word(3) +
+                                  word(s1.size()) + word(s2.size()) + word(s3.size()));
+    const auto stco = box("stco", word(0) + word(2) +
+                                  word(mdatPayload) +
+                                  word(mdatPayload + s1.size() + s2.size()));
+    const auto makeMovie = [&](const std::string& stblChildren, const std::string& customMdat = {}) {
+        const auto& media = customMdat.empty() ? mdat : customMdat;
+        const auto stbl = box("stbl", stblChildren);
+        const auto mdia = box("mdia", mdhd + box("minf", stbl));
+        return ftyp + media + box("moov", box("trak", mdia));
+    };
+
+    // Valid HEVC and 64-bit co64 AVC segments pass direct verification.
+    assert(checkDirect(makeMovie(stsdHevc + stts + stss + stsc + stsz + stco)));
+    const auto avcC = box("avcC", std::string(10, '\x01'));
+    const auto stsdAvc = box("stsd", word(0) + word(1) + visualEntryBox("avc1", 1920, 1080, avcC));
+    const auto co64 = box("co64", word(0) + word(2) +
+                                  word(0) + word(mdatPayload) +
+                                  word(0) + word(mdatPayload + s1.size() + s2.size()));
+    assert(checkDirect(makeMovie(stsdAvc + stts + stss + stsc + stsz + co64)));
+
+    // Strictly increasing ctts passes; backwards or duplicate PTS falls back to remux.
+    const auto orderedCtts = box("ctts", word(0) + word(1) + word(3) + word(1'000));
+    assert(checkDirect(makeMovie(stsdHevc + stts + orderedCtts + stss + stsc + stsz + stco)));
+    const auto reversedCtts = box("ctts", word(0) + word(2) +
+                                          word(1) + word(6'000) +
+                                          word(2) + word(0));
+    assert(!checkDirect(makeMovie(stsdHevc + stts + reversedCtts + stss + stsc + stsz + stco)));
+
+    // Zero-filled unwritten fallocate blocks or corrupted NALU forbidden_zero_bit must be rejected.
+    const std::string zeroTail = box("mdat", s1 + s2 + std::string(s3.size(), '\0'));
+    assert(!checkDirect(makeMovie(stsdHevc + stts + stss + stsc + stsz + stco, zeroTail)));
+    std::string badForbiddenBit = s3;
+    badForbiddenBit[4] = static_cast<char>(0x82);
+    const std::string badNaluTail = box("mdat", s1 + s2 + badForbiddenBit);
+    assert(!checkDirect(makeMovie(stsdHevc + stts + stss + stsc + stsz + stco, badNaluTail)));
+
+    // Overlapping chunks, out-of-bounds chunk offsets, and missing codec CSD must be rejected.
+    const auto overlappingStco = box("stco", word(0) + word(2) +
+                                             word(mdatPayload) +
+                                             word(mdatPayload + s1.size()));
+    assert(!checkDirect(makeMovie(stsdHevc + stts + stss + stsc + stsz + overlappingStco)));
+    const auto outOfBoundsStco = box("stco", word(0) + word(2) +
+                                             word(mdatPayload) +
+                                             word(mdatPayload + s1.size() + s2.size() + 1));
+    assert(!checkDirect(makeMovie(stsdHevc + stts + stss + stsc + stsz + outOfBoundsStco)));
+    const auto missingCsd = box("stsd", word(0) + word(1) + visualEntryBox("hvc1", 1920, 1536, ""));
+    assert(!checkDirect(makeMovie(missingCsd + stts + stss + stsc + stsz + stco)));
+    (void)halfWordBytes;
 }
 
 void testStaging(const fs::path& scratch) {
@@ -527,6 +630,7 @@ int main() {
     testMultipleRoots(temp);
     testCleanup(root, recordings);
     testContainer(temp);
+    testDirectPublishVerification(temp);
     testStaging(fs::path(temp) / "recovery");
     testPreemptedRecovery(fs::path(temp) / "preempted");
     testPublicationProbe(fs::path(temp) / "probe");

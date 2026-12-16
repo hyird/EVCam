@@ -13,7 +13,7 @@ import java.io.OutputStream
 /** Deterministic binary codec for the single versioned settings snapshot. */
 internal object SettingsCodec {
     private const val MAGIC = 0x45565332 // "EVS2"
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val MAX_TARGETS = 64
 
     fun encode(snapshot: SettingsSnapshot.All, output: OutputStream) {
@@ -24,6 +24,7 @@ internal object SettingsCodec {
         // Startup
         out.writeBoolean(snapshot.startup.autoStartOnBoot)
         out.writeBoolean(snapshot.startup.autoStartRecording)
+        out.writeBoolean(snapshot.startup.autoOptimizeG2d)
 
         // Vehicle
         out.writeUTF(snapshot.vehicle.modelId)
@@ -107,12 +108,15 @@ internal object SettingsCodec {
 
     fun decode(input: InputStream): SettingsSnapshot.All = try {
         val src = DataInputStream(input)
-        if (src.readInt() != MAGIC || src.readInt() != VERSION) {
+        val magic = src.readInt()
+        val version = src.readInt()
+        if (magic != MAGIC || version !in 1..VERSION) {
             SettingsSnapshot.All()
         } else {
             val startup = SettingsSnapshot.Startup(
                 autoStartOnBoot = src.readBoolean(),
                 autoStartRecording = src.readBoolean(),
+                autoOptimizeG2d = if (version >= 2) src.readBoolean() else false,
             )
             val rawModelId = src.readUTF()
             val modelId = SettingsSnapshot.vehicleModels.firstOrNull { it.id == rawModelId }?.id

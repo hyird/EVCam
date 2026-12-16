@@ -26,4 +26,14 @@ object StartupSettings {
         }
         AppLog.i("StartupSettings", "autoStartRecording=$enabled")
     }
+
+    fun isAutoOptimizeG2d(context: Context): Boolean =
+        SettingsStore.current(context).startup.autoOptimizeG2d
+
+    fun setAutoOptimizeG2d(context: Context, enabled: Boolean) {
+        SettingsStore.update(context) {
+            it.copy(startup = it.startup.copy(autoOptimizeG2d = enabled))
+        }
+        AppLog.i("StartupSettings", "autoOptimizeG2d=$enabled")
+    }
 }

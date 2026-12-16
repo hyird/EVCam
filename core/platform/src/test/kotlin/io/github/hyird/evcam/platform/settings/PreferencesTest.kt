@@ -23,7 +23,11 @@ class PreferencesTest {
     @Test
     fun binaryCodecRoundTripsEverySectionAndRecoversGracefullyFromCorruption() {
         val custom = SettingsSnapshot.All(
-            startup = SettingsSnapshot.Startup(autoStartOnBoot = false, autoStartRecording = true),
+            startup = SettingsSnapshot.Startup(
+                autoStartOnBoot = false,
+                autoStartRecording = true,
+                autoOptimizeG2d = true,
+            ),
             vehicle = SettingsSnapshot.VehicleSelection(
                 modelId = SettingsSnapshot.MODEL_CUSTOM,
                 customMapping = SettingsSnapshot.CameraMapping("3", "0", "2", "1"),
@@ -67,6 +71,17 @@ class PreferencesTest {
 
         // Truncated or malformed headers fall back cleanly to defaults.
         assertEquals(SettingsSnapshot.All(), SettingsCodec.decode(ByteArrayInputStream(byteArrayOf(1, 2, 3))))
+
+        // Version 1 binary payloads (before autoOptimizeG2d existed) migrate losslessly.
+        val v2Bytes = ByteArrayOutputStream().also { SettingsCodec.encode(custom, it) }.toByteArray()
+        val v1Bytes = ByteArrayOutputStream().apply {
+            write(v2Bytes, 0, 4) // MAGIC
+            write(byteArrayOf(0, 0, 0, 1)) // VERSION = 1
+            write(v2Bytes, 8, 2) // autoStartOnBoot, autoStartRecording
+            write(v2Bytes, 11, v2Bytes.size - 11) // skip autoOptimizeG2d byte at index 10
+        }.toByteArray()
+        val migrated = SettingsCodec.decode(ByteArrayInputStream(v1Bytes))
+        assertEquals(custom.copy(startup = custom.startup.copy(autoOptimizeG2d = false)), migrated)
     }
 
     @Test

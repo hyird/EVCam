@@ -93,7 +93,10 @@ bool MuxInput::run(MuxQueue<Format>& queue, CodecDrain& drain) {
         bool finished = false;
         auto* event = queue.front(load, finished);
         if (finished) return true;
-        if (!event) continue;
+        if (!event) {
+            if (!muxer_.flush()) return false;
+            continue;
+        }
         if (event->entry.kind == CodecLane::Queue::Kind::Format) {
             if (!updateFormat(event->lane, std::move(event->entry.format))) return false;
             if (queue.pop() && !muxer_.flush()) return false;
@@ -102,7 +105,7 @@ bool MuxInput::run(MuxQueue<Format>& queue, CodecDrain& drain) {
         maxQueueUs = std::max(maxQueueUs, (monotonicNs() - event->queuedNs) / 1000);
         const auto start = Clock::now();
         if (!consume(*event, drain)) return false;
-        if (queue.pop() && !muxer_.flush()) return false;
+        queue.pop();
         peaks_.depth = std::max(peaks_.depth, load.depth);
         peaks_.bytes = std::max(peaks_.bytes, load.bytes);
         window.depth = std::max(window.depth, load.depth);

@@ -97,6 +97,9 @@ private:
     const Command* command_ = nullptr;
     bool initialized_ = false, ready_ = false, stopping_ = false, result_ = false;
     bool commandRedraw_ = false, encoderReady_ = false;
+    bool hasComposite_ = false;
+    unsigned previewMask_ = 0;
+    int publishedLeader_ = -1;
     ArrivalBatch pending_;
     ArrivalCoalescer coalescer_;
     Clock::time_point inputDeadline_ = Clock::time_point::max();

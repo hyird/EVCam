@@ -10,13 +10,21 @@ class AdbG2dOptimizerTest {
     fun runsDirectlyWhenAlreadyRootWithoutRemount() {
         val connection = FakeConnection(uids = ArrayDeque(listOf("0")), optimizeOutput = "${AdbG2dOptimizer.STATUS_OK}\n")
         val logs = mutableListOf<String>()
+        val diagnostics = mutableListOf<String>()
 
-        val result = AdbG2dOptimizer(connection, { true }, logs::add, pause = {}).optimize()
+        val result = AdbG2dOptimizer(
+            connection,
+            { true },
+            logs::add,
+            pause = {},
+            diagnosticLog = diagnostics::add,
+        ).optimize()
 
         assertTrue(result)
         assertEquals(listOf("id -u", AdbG2dOptimizer.OPTIMIZE_COMMAND), connection.commands)
         assertTrue(connection.closed)
         assertTrue(logs.none { it.contains("g2d", ignoreCase = true) || it.contains("/dev/cpuset") })
+        assertEquals(listOf("manual optimize result=OPT_OK"), diagnostics)
     }
 
     @Test
@@ -69,9 +77,30 @@ class AdbG2dOptimizerTest {
         assertTrue(logs.any { it.contains("无需此项优化") })
     }
 
+    @Test
+    fun backgroundRootApplyLogsTransitionOnceAndStaysSilentWhenAlreadyOptimized() {
+        val diagnostics = mutableListOf<String>()
+        val migrated = FakeConnection(
+            uids = ArrayDeque(),
+            autoOptimizeOutput = "${AdbG2dOptimizer.STATUS_OK}:/system-background-/foreground\n",
+        )
+        assertTrue(AdbG2dOptimizer.applyOnRootSession(migrated, diagnostics::add))
+        assertEquals(listOf(AdbG2dOptimizer.AUTO_OPTIMIZE_COMMAND), migrated.commands)
+        assertEquals(listOf("auto optimize applied (/system-background-/foreground)"), diagnostics)
+
+        val already = FakeConnection(
+            uids = ArrayDeque(),
+            autoOptimizeOutput = "${AdbG2dOptimizer.STATUS_ALREADY}:/foreground\n",
+        )
+        assertTrue(AdbG2dOptimizer.applyOnRootSession(already, diagnostics::add))
+        // No duplicate diagnostic log spam once already in the target cpuset.
+        assertEquals(1, diagnostics.size)
+    }
+
     private class FakeConnection(
         private val uids: ArrayDeque<String>,
         private val optimizeOutput: String = "",
+        private val autoOptimizeOutput: String = "",
     ) : AdbShellConnection {
         val commands = mutableListOf<String>()
         var closed = false
@@ -81,6 +110,7 @@ class AdbG2dOptimizerTest {
             return when (command) {
                 "id -u" -> uids.removeFirst()
                 AdbG2dOptimizer.OPTIMIZE_COMMAND -> optimizeOutput
+                AdbG2dOptimizer.AUTO_OPTIMIZE_COMMAND -> autoOptimizeOutput
                 else -> ""
             }
         }

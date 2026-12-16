@@ -340,6 +340,7 @@ bool SegmentMuxer::write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs
         setError("Cannot append recovery index: %s", strerror(errno));
         return false;
     }
+    if (idr && !flush()) return false;
     if (sample.presentationUs - checkpointUs_ >= kCheckpointUs && !checkpoint(sample.presentationUs)) return false;
     // Session PTS, not segment-local MP4 time, drives encoder lag feedback.
     lastWrittenPtsUs_ = rawPtsUs;
@@ -358,7 +359,7 @@ bool SegmentMuxer::write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs
             if (plan.segmentDurationMs > 0 && plan.reservedBytes >= 0) {
                 const auto target = spaceTarget(initialBitrate_, plan.segmentDurationMs, plan.reservedBytes,
                                                 rate, remaining);
-                preparation_.start(std::move(plan.directory), sample.wallMs + remaining, target);
+                preparation_.start(std::move(plan.directory), timeline_.forecastStartWallMs(sample.wallMs), target);
             }
         }
     }

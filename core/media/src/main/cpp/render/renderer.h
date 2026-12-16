@@ -60,6 +60,7 @@ public:
     bool expireInput(int slot, std::chrono::steady_clock::time_point now);
     std::chrono::steady_clock::time_point inputDeadline(int slot) const;
     bool hasPreview(int slot) const;
+    unsigned previewMask() const;
     bool hasComposite() const;
     // Explicit redraws also apply when a camera arrival was coalesced with a command.
     bool renderPreview(int slot, bool redraw);

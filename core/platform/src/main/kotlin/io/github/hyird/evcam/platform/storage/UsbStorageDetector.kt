@@ -10,7 +10,8 @@ import java.io.FileReader
 
 internal object UsbStorageDetector {
     private const val TAG = "UsbStorageDetector"
-    private const val CACHE_VALIDITY_MS = 5_000L
+    private const val POSITIVE_CACHE_VALIDITY_MS = 30_000L
+    private const val NEGATIVE_CACHE_VALIDITY_MS = 5_000L
     private val usbRootPattern = Regex("/storage/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}")
     private val cacheLock = Any()
     private var cachedUsbRoot: File? = null
@@ -52,10 +53,14 @@ internal object UsbStorageDetector {
     }
 
     private fun usbRoot(context: Context): File? {
-        val before = synchronized(cacheLock) {
-            if (SystemClock.elapsedRealtime() < validUntil) return cachedUsbRoot
-            generation
+        val (cachedRoot, cacheHit) = synchronized(cacheLock) {
+            if (SystemClock.elapsedRealtime() < validUntil) cachedUsbRoot to true else null to false
         }
+        if (cacheHit) {
+            if (cachedRoot == null || isReadableDirectory(cachedRoot)) return cachedRoot
+            clearCache()
+        }
+        val before = synchronized(cacheLock) { generation }
         // Never block a mount broadcast on a volume query. A result from before
         // an eject must not repopulate the cache after the broadcast.
         val custom = StorageLocationSettings.customUsbPath(context)?.let(::File)?.takeIf(::isReadableDirectory)
@@ -73,7 +78,8 @@ internal object UsbStorageDetector {
                 StorageLocationSettings.setLastDetectedUsbPath(context, detected?.absolutePath)
             }
             cachedUsbRoot = detected
-            validUntil = SystemClock.elapsedRealtime() + CACHE_VALIDITY_MS
+            val ttl = if (detected != null) POSITIVE_CACHE_VALIDITY_MS else NEGATIVE_CACHE_VALIDITY_MS
+            validUntil = SystemClock.elapsedRealtime() + ttl
         }
         return detected
     }

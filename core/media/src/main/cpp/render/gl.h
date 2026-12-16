@@ -192,20 +192,28 @@ public:
     }
 
     // Preview polls only; an unavailable result must keep the image alive.
-    bool ready() const {
+    bool ready() {
+        if (!*this) return true;
         if (gl_) {
             const GLenum res = glClientWaitSync(gl_.get(), GL_SYNC_FLUSH_COMMANDS_BIT, 0);
             if (res == GL_TIMEOUT_EXPIRED) return false;
-            if (res == GL_ALREADY_SIGNALED || res == GL_CONDITION_SATISFIED) return true;
+            if (res == GL_ALREADY_SIGNALED || res == GL_CONDITION_SATISFIED) {
+                reset();
+                return true;
+            }
             glOk("preview glClientWaitSync");
         } else {
             const EGLint res = EglExt::get().clientWaitSyncKHR(
                 egl_.display(), egl_.get(), EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0);
             if (res == EGL_TIMEOUT_EXPIRED_KHR) return false;
-            if (res == EGL_CONDITION_SATISFIED_KHR) return true;
+            if (res == EGL_CONDITION_SATISFIED_KHR) {
+                reset();
+                return true;
+            }
             eglFailure("preview eglClientWaitSyncKHR");
         }
         // A broken sync object is not completion. Drain the originating context.
+        reset();
         glFinish();
         return true;
     }

@@ -25,7 +25,7 @@ struct ImageImportContext {
 // frames retain their own references when the cache evicts or clears a slot.
 class HardwareImageCache {
 public:
-    bool bind(EGLDisplay display, HardwareFrame& frame, GLuint texture, WarningGate& errors);
+    bool import(EGLDisplay display, HardwareFrame& frame, WarningGate& errors);
     void clear();
 
 private:
@@ -39,7 +39,7 @@ public:
     ~ImageAcquirer();
     void bind(std::shared_ptr<ImageReaderHandle> input);
     bool detach(const ImageReaderHandle* expected);
-    std::optional<int64_t> latch(ImageImportContext& context, GLuint texture, int64_t arrivalNs);
+    std::optional<int64_t> latch(ImageImportContext& context, int64_t arrivalNs);
     bool expire(InputHealth::Time now);
     InputHealth::Time deadline() const { return health_.deadline(); }
     const std::shared_ptr<HardwareFrame>& frame() const { return currentFrame_; }

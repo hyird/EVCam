@@ -77,10 +77,20 @@ void Compositor::signal(const ImageReaderHandle& source) {
     if (stopping_ || !loop_ || source.compositor.load(std::memory_order_acquire) != this) return;
     if (!pending_.queue(source.slot, arrival)) {
         source.timing->merged.fetch_add(1, std::memory_order_relaxed);
+        if (coalesceDeadline_ > Clock::time_point::min() &&
+            arrival - pending_.firstNs[source.slot] >= ArrivalCoalescer::kMinPeriodNs) {
+            coalesceDeadline_ = Clock::time_point::min();
+            loop_->wake();
+        }
         return;  // The first callback already scheduled this input.
     }
+    const bool singlePreview = (previewMask_ & pending_.dirty) != 0;
+    const int64_t coalesceWindowNs = singlePreview
+        ? ArrivalCoalescer::kWindowNs
+        : (hasComposite_ ? ArrivalCoalescer::kCompositeWindowNs : ArrivalCoalescer::kBackgroundWindowNs);
+    const int leader = singlePreview ? -1 : publishedLeader_;
     if (const auto waitUntil = coalescer_.deadlineNs(
-            pending_.dirty, published_.online, pending_.firstNs, arrival)) {
+            pending_.dirty, published_.online, pending_.firstNs, arrival, coalesceWindowNs, leader)) {
         coalesceDeadline_ = Clock::time_point(std::chrono::nanoseconds(*waitUntil));
         loop_->arm(std::min(inputDeadline_, coalesceDeadline_), true);
         return;
@@ -97,6 +107,7 @@ bool Compositor::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
             std::scoped_lock lock(mutex_);
             pending_.dirty &= ~(1u << slot);
             coalescer_.forget(slot);
+            if (publishedLeader_ == slot) publishedLeader_ = -1;
             coalesceDeadline_ = Clock::time_point::min();
         }
         mosaic_.forget(slot);
@@ -113,6 +124,7 @@ void Compositor::destroyInput(int slot, const ImageReaderHandle* expected) {
             std::scoped_lock lock(mutex_);
             pending_.dirty &= ~(1u << slot);
             coalescer_.forget(slot);
+            if (publishedLeader_ == slot) publishedLeader_ = -1;
             coalesceDeadline_ = Clock::time_point::min();
         }
         mosaic_.forget(slot);
@@ -309,7 +321,11 @@ bool Compositor::dispatch(Renderer& renderer) {
     if (const auto* command = command_) {
         lock.unlock();
         const bool result = (*command)(renderer);
+        const bool hasComposite = renderer.hasComposite();
+        const unsigned previewMask = renderer.previewMask();
         lock.lock();
+        hasComposite_ = hasComposite;
+        previewMask_ = previewMask;
         command_ = nullptr;
         result_ = result;
         if (!result) commandError_ = lastError();
@@ -335,6 +351,7 @@ bool Compositor::dispatch(Renderer& renderer) {
         if (!counters_.online) coalescer_ = {};
         if (counters_.composite != published_.composite) lastPreview_ = now;
         published_ = counters_;
+        publishedLeader_ = counters_.online ? mosaic_.leader() : -1;
     }
     const bool coalescing = pending_.dirty && coalesceDeadline_ > Clock::time_point::min();
     const auto nextWake = coalescing ? std::min(inputDeadline_, coalesceDeadline_) : inputDeadline_;

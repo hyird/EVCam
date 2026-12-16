@@ -114,7 +114,7 @@ bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsN
     return true;
 }
 
-bool EncoderSurface::finishRead(CapturedInputs& capture) {
+bool EncoderSurface::prepareReadFence(CapturedInputs& capture, GpuFence& fallbackFence) {
     if (nativeRelease_) {
         ScopedTrace exportTrace("EVCamEncode::fenceExport");
         const auto start = Clock::now();
@@ -132,13 +132,20 @@ bool EncoderSurface::finishRead(CapturedInputs& capture) {
         }
         ++exportFailures_;
     }
+    // Retire any previous in-flight read before blocking on swap so at most one
+    // draw holds camera buffers while TBDR rasterization overlaps BufferQueue swap.
+    if (!drainDeferredRead()) return false;
+    fallbackFence = GpuFence::create(display_, clientVersion_);
+    if (!fallbackFence) return false;
+    glFlush();
+    return true;
+}
+
+bool EncoderSurface::waitReadFence(CapturedInputs& capture, GpuFence& fence) {
     ScopedTrace fenceTrace("EVCamEncode::fenceWait");
     ++syncReads_;
-    auto read = GpuFence::create(display_, clientVersion_);
-    if (!read) return false;
     const auto waitStart = Clock::now();
-    // clientWait flushes the commands that sample these external textures.
-    const bool ok = read.clientWait(2'000'000'000ULL);
+    const bool ok = fence.clientWait(2'000'000'000ULL);
     const auto waitEnd = Clock::now();
     const int64_t waitUs = elapsedUs(waitEnd - waitStart);
     fenceMaxUs_ = std::max(fenceMaxUs_, waitUs);
@@ -148,6 +155,12 @@ bool EncoderSurface::finishRead(CapturedInputs& capture) {
     if (!ok) return false;  // Keep the image until GPU drain and producer detach.
     capture.clear(std::chrono::duration_cast<std::chrono::nanoseconds>(waitEnd.time_since_epoch()).count());
     return true;
+}
+
+bool EncoderSurface::drainDeferredRead() {
+    return deferredRead_.drain([this](CapturedInputs& capture, GpuFence& fence) {
+        return waitReadFence(capture, fence);
+    });
 }
 
 bool EncoderSurface::inputsReady(const CapturedInputs& capture) {
@@ -180,7 +193,10 @@ bool EncoderSurface::present(EncoderEglContext& egl, ThumbnailReadback& thumbnai
         if (boundFrameIds_[i] != hw.id) {
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, images_[i].texture);
             ext.imageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(hw.eglSlot->image));
-            if (!glOk("encoder glEGLImageTargetTexture2DOES")) return false;
+            if (!hw.eglSlot->isVerified(EglImageSlot::kVerifiedEncoder)) {
+                if (!glOk("encoder glEGLImageTargetTexture2DOES")) return false;
+                hw.eglSlot->markVerified(EglImageSlot::kVerifiedEncoder);
+            }
             boundFrameIds_[i] = hw.id;
         }
     }
@@ -192,11 +208,21 @@ bool EncoderSurface::present(EncoderEglContext& egl, ThumbnailReadback& thumbnai
     if (!drawn) return false;
     thumbnail.captureIfRequested(scene_, images_, watermark_);
     if (!egl.setPresentationTime(frame.ptsNs)) return false;
-    // Never hold this draw's camera buffers through a blocking BufferQueue swap.
-    if (!finishRead(capture)) return false;
+    GpuFence fallbackFence;
+    if (!prepareReadFence(capture, fallbackFence)) return false;
     const auto swapStart = Clock::now();
     if (!egl.swap()) return false;
     const auto presentEnd = Clock::now();
+    if (fallbackFence) {
+        if (fallbackFence.ready()) {
+            ++syncReads_;
+            fallbackFence.reset();
+            capture.clear(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                presentEnd.time_since_epoch()).count());
+        } else {
+            deferredRead_.stage(std::move(capture), std::move(fallbackFence));
+        }
+    }
     swapMaxUs_ = std::max(swapMaxUs_, elapsedUs(presentEnd - swapStart));
     ++presented_;
     if (const auto report = presentTiming_.record(presentEnd, presentEnd - presentStart)) reportTiming(*report);
@@ -212,7 +238,7 @@ void EncoderSurface::reportTiming(const TimingWindow::Report& report) {
     const auto gop = delta(gopRejected_, lastReportedGopRej_);
     const auto backlog = delta(backlogRejected_, lastReportedBacklogRej_);
     const bool degraded = skipped > 0 || gop > 0 || backlog > 0 || exportFailures_ ||
-                          report.p99Us >= 25'000 || fenceMaxUs_ >= 30'000;
+                          report.p99Us >= 50'000 || fenceMaxUs_ >= 30'000;
     const auto log = degraded ? logWarn : logInfo;
     log("Encode perf: count=%u skipped=%" PRId64 " gopRej=%" PRId64 " backlogRej=%" PRId64
         " presentP95Us=%" PRId64 " presentP99Us=%" PRId64 " presentMaxUs=%" PRId64
@@ -236,7 +262,7 @@ void EncoderSurface::consume(SegmentWriter& writer, EncoderEglContext& egl, cons
         }
         return egl.select(lane) && present(egl, thumbnail, frame);
     };
-    if (!frames_.consume(resume, submit)) {
+    if (!frames_.consume(resume, submit, [this] { return drainDeferredRead(); })) {
         writer.fault().record(RecordingStage::Present, lastError());
         failed_ = true;
         resume();
@@ -260,6 +286,7 @@ void EncoderSurface::run(SegmentWriter& writer, WatermarkAtlas atlas, const std:
         if (started) consume(writer, egl, resume);
         if (egl.current()) {
             glFinish();
+            deferredRead_.reset();
             for (auto& image : images_) {
                 if (image.texture) glDeleteTextures(1, &image.texture);
             }

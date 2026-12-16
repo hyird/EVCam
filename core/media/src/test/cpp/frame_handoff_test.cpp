@@ -488,6 +488,161 @@ void arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow() {
     mixed.consumed(0b0011, {10'000'000 + period, 22'000'000 + period, 0, 0});
     const int64_t t2 = 10'000'000 + 2 * period;
     assert(!mixed.deadlineNs(0b0001, 0b1111, {t2, 0, 0, 0}, t2));
+    assert(!mixed.deadlineNs(0b0001, 0b1111, {t2, 0, 0, 0}, t2, evcam::ArrivalCoalescer::kBackgroundWindowNs));
+}
+
+void arrivalCoalescerBatchesG2dStaggeredPeersAndCapsAtQuarterPeriod() {
+    evcam::ArrivalCoalescer coalescer;
+    constexpr int64_t period = 33'333'333;
+    // Four 30 fps cameras serialized through G2D: 0 ms, 1.8 ms, 3.6 ms, 5.4 ms.
+    const std::array<int64_t, evcam::kCameraCount> c0{100'000'000, 101'800'000, 103'600'000, 105'400'000};
+    const std::array<int64_t, evcam::kCameraCount> c1{c0[0] + period, c0[1] + period, c0[2] + period, c0[3] + period};
+    coalescer.consumed(0b1111, c0);
+    coalescer.consumed(0b1111, c1);
+
+    const int64_t base = c0[0] + 2 * period;
+    std::array<int64_t, evcam::kCameraCount> pending{base, 0, 0, 0};
+    // Tight 1.5 ms turn-signal window wakes immediately when the next peer is 1.8 ms out.
+    assert(!coalescer.deadlineNs(0b0001, 0b1111, pending, base + 50'000, evcam::ArrivalCoalescer::kWindowNs));
+    // Quad composite (6 ms) and headless recording (8 ms) coalesce all four into a single wake.
+    for (const int64_t win : {evcam::ArrivalCoalescer::kCompositeWindowNs, evcam::ArrivalCoalescer::kBackgroundWindowNs}) {
+        auto d1 = coalescer.deadlineNs(0b0001, 0b1111, pending, base + 50'000, win);
+        assert(d1 && *d1 == base + win);
+        pending[1] = base + 1'800'000;
+        assert(coalescer.deadlineNs(0b0011, 0b1111, pending, pending[1], win) == base + win);
+        pending[2] = base + 3'600'000;
+        assert(coalescer.deadlineNs(0b0111, 0b1111, pending, pending[2], win) == base + win);
+        pending[3] = base + 5'400'000;
+        // Once the last online camera arrives, wake immediately without waiting out the cap.
+        assert(!coalescer.deadlineNs(0b1111, 0b1111, pending, pending[3], win));
+        pending = {base, 0, 0, 0};
+    }
+
+    // High-rate 120 fps streams (8.33 ms period) cap the window to period / 4 (~2.08 ms).
+    evcam::ArrivalCoalescer fast;
+    constexpr int64_t fastPeriod = 8'333'333;
+    fast.consumed(0b0011, {10'000'000, 11'500'000, 0, 0});
+    fast.consumed(0b0011, {10'000'000 + fastPeriod, 11'500'000 + fastPeriod, 0, 0});
+    const int64_t f2 = 10'000'000 + 2 * fastPeriod;
+    const auto capped = fast.deadlineNs(0b0001, 0b0011, {f2, 0, 0, 0}, f2, evcam::ArrivalCoalescer::kBackgroundWindowNs);
+    assert(capped && *capped == f2 + fastPeriod / 4);
+}
+
+void arrivalCoalescerAlignsWideStaggeredPeersToMosaicLeader() {
+    evcam::ArrivalCoalescer coalescer;
+    constexpr int64_t period = 33'333'333;
+    constexpr int64_t win = evcam::ArrivalCoalescer::kCompositeWindowNs;
+    // Four 30 fps cameras spread across the whole period: 0 ms (leader=0), +2 ms, +12 ms, +22 ms.
+    const std::array<int64_t, evcam::kCameraCount> c0{100'000'000, 102'000'000, 112'000'000, 122'000'000};
+    const std::array<int64_t, evcam::kCameraCount> c1{c0[0] + period, c0[1] + period, c0[2] + period, c0[3] + period};
+    coalescer.consumed(0b1111, c0);
+    coalescer.consumed(0b1111, c1);
+
+    // Mid-cycle arrivals (+12 ms and +22 ms of cycle 1, waiting for cycle 2 leader at c0[0] + 2*period):
+    const int64_t nextLeader = c0[0] + 2 * period;
+    std::array<int64_t, evcam::kCameraCount> pending{0, 0, c1[2] + period, 0};
+    // Turn-signal single preview (leader = -1) still wakes without leader deferral.
+    assert(!coalescer.deadlineNs(0b0100, 0b1111, pending, pending[2], evcam::ArrivalCoalescer::kWindowNs, -1));
+    // Composite/background mode (leader = 0) defers Cam 2 and Cam 3 until leader's expected arrival + grace.
+    coalescer.consumed(0b0011, {nextLeader, c0[1] + 2 * period, 0, 0});
+    const int64_t cycle3Leader = c0[0] + 3 * period;
+    pending = {0, 0, c0[2] + 2 * period, 0};
+    const auto waitLeader = coalescer.deadlineNs(0b0100, 0b1111, pending, pending[2], win, 0);
+    assert(waitLeader && *waitLeader == cycle3Leader + evcam::ArrivalCoalescer::kWindowNs);
+    pending[3] = c0[3] + 2 * period;
+    assert(coalescer.deadlineNs(0b1100, 0b1111, pending, pending[3], win, 0) == waitLeader);
+
+    // Leader arrives at cycle3Leader; Cam 1 (+2 ms behind leader) is within leader's composite window,
+    // so all four cameras merge into one single wake as soon as Cam 1 arrives!
+    pending[0] = cycle3Leader;
+    const auto waitPeer1 = coalescer.deadlineNs(0b1101, 0b1111, pending, cycle3Leader, win, 0);
+    assert(waitPeer1 && *waitPeer1 == cycle3Leader + win);
+    pending[1] = c0[1] + 3 * period;
+    assert(!coalescer.deadlineNs(0b1111, 0b1111, pending, pending[1], win, 0));
+
+    // If the leader stalls past expected + grace in the next cycle, healthy peers are not deferred.
+    coalescer.consumed(0b1111, pending);
+    coalescer.consumed(0b1100, {0, 0, c0[2] + 3 * period, c0[3] + 3 * period});
+    const int64_t cam2AfterLeaderStall = c0[2] + 4 * period;
+    std::array<int64_t, evcam::kCameraCount> afterStall{0, 0, cam2AfterLeaderStall, 0};
+    assert(!coalescer.deadlineNs(0b0100, 0b1111, afterStall, cam2AfterLeaderStall, win, 0));
+
+    // A faster 60 fps peer (16.67 ms period vs 33.33 ms leader) is never held back for the 30 fps leader.
+    evcam::ArrivalCoalescer mixedRate;
+    constexpr int64_t fast60 = 16'666'667;
+    mixedRate.consumed(0b0011, {100'000'000, 100'000'000, 0, 0});
+    mixedRate.consumed(0b0011, {100'000'000 + period, 100'000'000 + fast60, 0, 0});
+    const int64_t fastArrival = 100'000'000 + 2 * fast60;
+    assert(!mixedRate.deadlineNs(0b0010, 0b0011, {0, fastArrival, 0, 0}, fastArrival, win, 0));
+}
+
+void deferredReadOverlapsSwapAndDrainsBeforeIdleOrRetainsOnFailure() {
+    evcam::DeferredRead<std::shared_ptr<int>, int> deferred;
+    FrameHandoff<std::shared_ptr<int>> frames;
+    std::weak_ptr<int> first, second;
+    std::binary_semaphore firstPresented(0), allowSecond(0), idleDrained(0);
+    int idleCalls = 0;
+
+    std::thread encoder([&] {
+        int count = 0;
+        const auto drain = [&] {
+            ++idleCalls;
+            const bool hadActive = deferred.active();
+            const bool ok = deferred.drain([](std::shared_ptr<int>& img, int& fenceId) {
+                assert(img && fenceId > 0);
+                img.reset();
+                return true;
+            });
+            if (hadActive) idleDrained.release();
+            return ok;
+        };
+        const auto present = [&](auto& frame) {
+            // Retire previous in-flight draw before swap, then stage current if GPU still busy.
+            const bool ok = deferred.drain([](std::shared_ptr<int>& img, int&) {
+                img.reset();
+                return true;
+            });
+            assert(ok && !deferred.active());
+            ++count;
+            deferred.stage(std::move(frame.image), int{count});
+            assert(!frame.image && deferred.active());
+            if (count == 1) firstPresented.release();
+            return true;
+        };
+        assert(frames.consume([&] { allowSecond.release(); }, present, drain));
+    });
+
+    // Frame 1 finishes swap with GPU fence still pending; no Frame 2 yet -> idle callback drains it immediately.
+    auto* f1 = frames.select(1'000).write;
+    assert(f1);
+    f1->image = std::make_shared<int>(10);
+    first = f1->image;
+    frames.submit();
+    firstPresented.acquire();
+    idleDrained.acquire();
+    assert(first.expired() && !deferred.active() && idleCalls >= 1);
+
+    // Frame 2 staged, then close() drains the trailing in-flight read before consume() exits.
+    auto* f2 = frames.select(2'000).write;
+    assert(f2);
+    f2->image = std::make_shared<int>(20);
+    second = f2->image;
+    frames.submit();
+    frames.close();
+    encoder.join();
+    assert(second.expired() && !deferred.active());
+
+    // A failed fence wait must keep the image alive until explicit GPU drain reset().
+    std::weak_ptr<int> stuck;
+    {
+        auto img = std::make_shared<int>(99);
+        stuck = img;
+        deferred.stage(std::move(img), 3);
+    }
+    assert(!deferred.drain([](auto&, int&) { return false; }));
+    assert(!stuck.expired() && deferred.active());
+    deferred.reset();
+    assert(stuck.expired() && !deferred.active());
 }
 }  // namespace
 
@@ -512,4 +667,7 @@ int main() {
     closeWithoutAConsumerPickup();
     frameClockConvergesOutFirstFrameDispatchJitterSmoothly();
     arrivalCoalescerBatchesOnlyPhaseLockedPeersWithinMicroWindow();
+    arrivalCoalescerBatchesG2dStaggeredPeersAndCapsAtQuarterPeriod();
+    arrivalCoalescerAlignsWideStaggeredPeersToMosaicLeader();
+    deferredReadOverlapsSwapAndDrainsBeforeIdleOrRetainsOnFailure();
 }

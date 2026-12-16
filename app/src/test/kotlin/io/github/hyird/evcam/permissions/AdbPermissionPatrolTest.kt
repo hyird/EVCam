@@ -17,15 +17,29 @@ class AdbPermissionPatrolTest {
     }
 
     @Test fun directSessionCanReadIdentityButDoesNotAuthorizeBackgroundChanges() {
-        val device = Device("2000", "2000").apply {
+        val device = Device("2000").apply {
             direct = true
             missing += AppPermission.CAMERA
         }
         assertFalse(device.checkRoot())
+        val commandsAfterRootCheck = device.shellCommandsExecuted
         assertFalse(device.check())
+        // Direct-handshake permission patrol must short-circuit before spawning shell commands.
+        assertEquals(commandsAfterRootCheck, device.shellCommandsExecuted)
         assertTrue(device.changes.isEmpty())
         assertTrue(device.messages.any { "已直连" in it })
         assertFalse(device.connected)
+    }
+
+    @Test fun rootCheckInvokesVerifiedHookOnlyWhenRootIsConfirmed() {
+        var hookRuns = 0
+        val rootDevice = Device("0").apply { direct = true }
+        assertTrue(rootDevice.checkRoot { hookRuns++ })
+        assertEquals(1, hookRuns)
+
+        val nonRootDevice = Device("2000").apply { direct = true }
+        assertFalse(nonRootDevice.checkRoot { hookRuns++ })
+        assertEquals(1, hookRuns)
     }
 
     @Test fun healthyPermissionsDoNotNeedAdb() {
@@ -143,6 +157,16 @@ class AdbPermissionPatrolTest {
         assertEquals(setOf(AppPermission.BATTERY, AppPermission.ACCESSIBILITY), device.missing)
     }
 
+    @Test fun fallsBackToAmWhenCmdActivityDoesNotReportCurrentUser() {
+        val device = Device("2000").apply {
+            cmdActivityUserSupported = false
+            missing += AppPermission.CAMERA
+        }
+        assertTrue(device.check())
+        assertEquals(listOf("pm grant --user 12 test.app android.permission.CAMERA"), device.changes)
+        assertTrue(device.missing.isEmpty())
+    }
+
     private class Device(vararg identities: String) : AdbShellConnection {
         val uids = ArrayDeque(identities.toList())
         val missing = mutableSetOf<AppPermission>()
@@ -154,14 +178,17 @@ class AdbPermissionPatrolTest {
         var direct = false
         val messages = mutableListOf<String>()
         var matchingUser = true
+        var cmdActivityUserSupported = true
         var disconnect = false
         var changeUserOnRestart = false
         var revokeOnRestart = false
         var connected = false
             private set
+        var shellCommandsExecuted = 0
+            private set
 
         fun check() = patrol().check()
-        fun checkRoot() = patrol().checkRoot()
+        fun checkRoot(onRootVerified: (AdbShellConnection) -> Unit = {}) = patrol().checkRoot(onRootVerified)
 
         private fun patrol() = AdbPermissionPatrol(
             client = this,
@@ -189,6 +216,7 @@ class AdbPermissionPatrolTest {
 
         override fun executeShellCommand(command: String): String {
             check(connected)
+            shellCommandsExecuted++
             val put = "settings --user 12 put secure enabled_accessibility_services "
             if (command.startsWith(put)) {
                 changes += command
@@ -211,6 +239,7 @@ class AdbPermissionPatrolTest {
                     ""
                 }
                 "id -u" -> uids.removeFirst()
+                "cmd activity get-current-user" -> if (cmdActivityUserSupported) "12" else "Unknown command: get-current-user"
                 "am get-current-user" -> "12"
                 "cmd package list packages -U --user 12 test.app" ->
                     if (matchingUser) "package:test.app uid:1212345" else "package:test.app uid:12345"

@@ -27,9 +27,11 @@ import io.github.hyird.evcam.service.status.RecordingUiState
 import io.github.hyird.evcam.service.status.ServiceStatusReporter
 import io.github.hyird.evcam.service.status.UiVisibilityOrchestrator
 import io.github.hyird.evcam.vehicle.VehicleSignals
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 /** Construction wires dependencies only. Receivers and producers start after every consumer exists. */
 internal class CameraServiceRuntime(
@@ -110,9 +112,28 @@ internal class CameraServiceRuntime(
     private val permissions = PermissionPatrol(
         scope = scope,
         inspect = { AdbPermissionHelper(service).inspectPermissions() },
-        checkRoot = { AdbPermissionHelper(service).checkAdbRoot() },
+        checkRoot = { AdbPermissionHelper(service).checkAdbRoot(startupPolicy().autoOptimizeG2d) },
     )
-    private val settings = SettingsRuntimeCoordinator(service, engine, blindSpot, signals, avoidance, keepAlive) {
+    private val settings = SettingsRuntimeCoordinator(
+        context = service,
+        engine = engine,
+        blindSpot = blindSpot,
+        signals = signals,
+        avoidance = avoidance,
+        keepAlive = keepAlive,
+        onAutoOptimizeG2dEnabled = {
+            if (!closed && display.isOn()) {
+                scope.launch {
+                    try {
+                        AdbPermissionHelper(service).checkAdbRoot(autoOptimizeG2d = true)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        },
+    ) {
         if (recording.automatic != it) {
             recording.automatic = it
             applyRecordingIntent()

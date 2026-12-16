@@ -7,6 +7,7 @@
 #include <media/NdkImage.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -14,13 +15,25 @@ namespace evcam {
 
 // Cached per BufferQueue slot. An in-flight frame may outlive the render cache.
 struct EglImageSlot {
+    static constexpr uint8_t kVerifiedPreview = 1u << 0;
+    static constexpr uint8_t kVerifiedEncoder = 1u << 1;
+
     const EGLDisplay display;
     const EGLImageKHR image;
+    std::atomic<uint8_t> verifiedContexts{0};
 
     EglImageSlot(EGLDisplay d, EGLImageKHR img) noexcept : display(d), image(img) {}
     EglImageSlot(const EglImageSlot&) = delete;
     EglImageSlot& operator=(const EglImageSlot&) = delete;
     ~EglImageSlot() { EglExt::get().destroyImageKHR(display, image); }
+
+    bool isVerified(uint8_t contextBit) const noexcept {
+        return (verifiedContexts.load(std::memory_order_relaxed) & contextBit) != 0;
+    }
+
+    void markVerified(uint8_t contextBit) noexcept {
+        verifiedContexts.fetch_or(contextBit, std::memory_order_relaxed);
+    }
 };
 
 struct ImageRelease {

@@ -9,18 +9,30 @@ internal class AdbG2dOptimizer(
     private val connectAdb: () -> Boolean,
     private val log: (String) -> Unit,
     private val pause: (Long) -> Unit = Thread::sleep,
+    private val diagnosticLog: (String) -> Unit = {},
 ) {
     private val identity = AdbShellIdentity(adbClient, connectAdb, log, pause)
 
     fun optimize(): Boolean {
         log("=== 一键优化 ===")
         return try {
-            if (!connectAdb()) return false
-            val uid = identity.shellUid() ?: return false
-            if (uid != 0 && !switchToRoot(uid)) return false
+            if (!connectAdb()) {
+                diagnosticLog("manual optimize skipped: adb connect failed")
+                return false
+            }
+            val uid = identity.shellUid()
+            if (uid == null) {
+                diagnosticLog("manual optimize skipped: shell uid unavailable")
+                return false
+            }
+            if (uid != 0 && !switchToRoot(uid)) {
+                diagnosticLog("manual optimize aborted: root unavailable (uid=$uid)")
+                return false
+            }
             log("[INFO] 正在应用临时优化...")
             val output = adbClient.executeShellCommand(OPTIMIZE_COMMAND)
             val result = output.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
+            diagnosticLog("manual optimize result=${result.ifEmpty { "EMPTY" }}")
             when (result) {
                 STATUS_OK -> {
                     log("✓ 优化已完成（重启车机后恢复默认）")
@@ -38,7 +50,8 @@ internal class AdbG2dOptimizer(
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            diagnosticLog("manual optimize failed: ${error.javaClass.simpleName}")
             log("✗ 操作失败，请稍后重试")
             false
         } finally {
@@ -62,6 +75,7 @@ internal class AdbG2dOptimizer(
     companion object {
         private const val SERVICE_PROCESS = "android.hardware.g2d@1.0-service"
         internal const val STATUS_OK = "OPT_OK"
+        internal const val STATUS_ALREADY = "OPT_ALREADY"
         internal const val STATUS_NOT_FOUND = "OPT_NOT_FOUND"
         internal const val STATUS_FAILED = "OPT_FAILED"
 
@@ -73,5 +87,41 @@ internal class AdbG2dOptimizer(
                 "elif [ -w /dev/cpuset/cgroup.procs ]; then target=/dev/cpuset; " +
                 "else echo $STATUS_FAILED; exit 1; fi; " +
                 "if echo \"\$p\" > \"\$target/cgroup.procs\" 2>/dev/null; then echo $STATUS_OK; else echo $STATUS_FAILED; exit 1; fi"
+
+        internal const val AUTO_OPTIMIZE_COMMAND =
+            "p=\$(pidof $SERVICE_PROCESS | awk '{print \$1}'); " +
+                "if [ -z \"\$p\" ]; then echo $STATUS_NOT_FOUND; exit 1; fi; " +
+                "cur=\$(cat \"/proc/\$p/cpuset\" 2>/dev/null); " +
+                "if [ -w /dev/cpuset/foreground/cgroup.procs ]; then target=/dev/cpuset/foreground; expected=/foreground; " +
+                "elif [ -w /dev/cpuset/top-app/cgroup.procs ]; then target=/dev/cpuset/top-app; expected=/top-app; " +
+                "elif [ -w /dev/cpuset/cgroup.procs ]; then target=/dev/cpuset; expected=/; " +
+                "else echo $STATUS_FAILED; exit 1; fi; " +
+                "if [ \"\$cur\" = \"\$expected\" ]; then echo $STATUS_ALREADY:\$cur; exit 0; fi; " +
+                "if echo \"\$p\" > \"\$target/cgroup.procs\" 2>/dev/null; then echo $STATUS_OK:\${cur:-unknown}-\$expected; else echo $STATUS_FAILED; exit 1; fi"
+
+        internal fun applyOnRootSession(
+            client: AdbShellConnection,
+            diagnosticLog: (String) -> Unit,
+        ): Boolean {
+            val output = client.executeShellCommand(AUTO_OPTIMIZE_COMMAND)
+            val result = output.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
+            return when {
+                result.startsWith("$STATUS_ALREADY:") -> true
+                result == STATUS_ALREADY -> true
+                result.startsWith("$STATUS_OK:") -> {
+                    diagnosticLog("auto optimize applied (${result.removePrefix("$STATUS_OK:")})")
+                    true
+                }
+                result == STATUS_OK -> {
+                    diagnosticLog("auto optimize applied")
+                    true
+                }
+                result == STATUS_NOT_FOUND -> false
+                else -> {
+                    diagnosticLog("auto optimize failed (${result.ifEmpty { "EMPTY" }})")
+                    false
+                }
+            }
+        }
     }
 }

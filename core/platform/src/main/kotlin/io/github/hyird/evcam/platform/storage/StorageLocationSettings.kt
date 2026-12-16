@@ -34,5 +34,6 @@ object StorageLocationSettings {
         SettingsStore.update(context) {
             it.copy(storage = it.storage.copy(customUsbPath = clean))
         }
+        UsbStorageDetector.clearCache()
     }
 }

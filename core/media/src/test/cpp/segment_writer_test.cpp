@@ -743,6 +743,49 @@ void flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps() {
     assert(!timeline.next(68'000'000, false).syncOverdue);
 }
 
+void periodicIdrForecastHitsCrossSecondRotationForPreparedPair() {
+    // Request-capable codecs still target the exact wall-clock boundary.
+    SegmentTimeline onDemand(1'742'300'010'000LL, 60'000, 30, 0);
+    assert(onDemand.next(0, true).action == Action::Start);
+    assert(onDemand.forecastStartWallMs(1'742'300'037'500LL) == 1'742'300'040'000LL);
+
+    // Periodic-only Hantro (30-frame hardware GOP) running at ~20.8 fps (48 ms/frame = 1.44 s/GOP):
+    // boundaryMs_ = 1'742'300'040'000 (:40.000), opening at :10.760.
+    // GOP #20 lands at +28.80 s (:39.560 < :40.000), so GOP #21 lands at +30.24 s (:41.000, +1 second!).
+    constexpr int64_t startWallMs = 1'742'300'010'760LL;
+    constexpr int64_t frameUs = 48'000;
+    SegmentTimeline periodic(startWallMs, 60'000, 30, 30);
+    RecordingDirectory storage;
+    SegmentPreparation prep;
+    bool prepared = false;
+    for (int frame = 0; frame <= 21 * 30; ++frame) {
+        const int64_t ptsUs = frame * frameUs;
+        const bool sync = (frame % 30) == 0;
+        const auto sample = periodic.next(ptsUs, sync);
+        if (frame == 0) {
+            assert(sample.action == Action::Start);
+            continue;
+        }
+        const int64_t remaining = periodic.remainingMs(sample.wallMs);
+        if (prep.due(remaining)) {
+            const int64_t forecast = periodic.forecastStartWallMs(sample.wallMs);
+            // Must predict :41 rather than :40 even when triggered ~2.9 s before the boundary.
+            assert(forecast / 1000 == (startWallMs + 21 * 30 * frameUs / 1000) / 1000);
+            prep.start(storage.directory, forecast, 1 << 20);
+            prep.join();
+            prepared = true;
+        }
+        if (frame == 21 * 30) {
+            assert(prepared && sample.action == Action::Start);
+            auto adopted = prep.take(storage.directory, sample.wallMs);
+            assert(adopted.fd() >= 0);
+            adopted.discard();
+        } else {
+            assert(sample.action == Action::Append);
+        }
+    }
+}
+
 void preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers() {
     using SampleQueue = evcam::writer::SampleQueue<std::vector<uint8_t>>;
     SampleQueue queue;
@@ -850,6 +893,7 @@ int main() {
     journalReplayRejectsReadFailuresButSalvagesRealTails();
     truncatedMovieLimitsExtractionToWholeSamples();
     flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps();
+    periodicIdrForecastHitsCrossSecondRotationForPreparedPair();
     preDrainSampleQueuePreservesOrderAndReleasesOversizedBuffers();
     boundedFormatEventsTransferOwnershipExactlyOnce();
 }
