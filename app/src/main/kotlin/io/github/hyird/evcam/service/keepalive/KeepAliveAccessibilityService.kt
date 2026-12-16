@@ -37,9 +37,11 @@ class KeepAliveAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private var connectedAt: Long? = null
+        @Volatile private var connectedAt: Long? = null
         private var listener: (() -> Unit)? = null
         @Volatile private var lastWindow: ForegroundWindow? = null
+
+        val isConnected: Boolean get() = connectedAt != null
 
         internal fun setWindowListener(listener: (() -> Unit)?) {
             this.listener = listener

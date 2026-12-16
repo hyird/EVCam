@@ -13,6 +13,7 @@ internal object AdbPermissionGrantPlan {
         sdk: Int,
         userId: Int? = null,
         missing: Set<AppPermission> = AppPermission.entries.toSet(),
+        includeReadLogs: Boolean = userId == null,
     ): List<AdbPermissionCommand> = buildList {
         val target = if (userId == null) packageName else "--user $userId $packageName"
         fun grant(label: String, permission: String) {
@@ -33,7 +34,7 @@ internal object AdbPermissionGrantPlan {
             }
         }
         // 日志读取仅由用户在权限页手动发起。
-        if (userId == null) grant("日志读取权限", "READ_LOGS")
+        if (includeReadLogs) grant("日志读取权限", "READ_LOGS")
         if (sdk >= 33 && AppPermission.NOTIFICATIONS in missing) grant("通知权限", "POST_NOTIFICATIONS")
         if (AppPermission.OVERLAY in missing) allow("悬浮窗权限", "SYSTEM_ALERT_WINDOW")
         if (AppPermission.ALL_FILES in missing) allow("所有文件访问权限", "MANAGE_EXTERNAL_STORAGE")

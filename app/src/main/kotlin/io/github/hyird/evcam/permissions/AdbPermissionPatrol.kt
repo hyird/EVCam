@@ -1,6 +1,6 @@
 package io.github.hyird.evcam.permissions
 
-/** 直连可读取本机状态。后台更改权限仍要求本轮经过密钥认证。 */
+/** 本机回环 ADB（密钥认证或车机免密直连）在核验前台用户与进程 UID 匹配后可恢复缺失权限。 */
 internal class AdbPermissionPatrol(
     private val client: AdbShellConnection,
     private val connect: () -> AdbHandshake,
@@ -30,22 +30,24 @@ internal class AdbPermissionPatrol(
     fun check(needed: Set<AppPermission> = missing()): Boolean = client.use {
         if (needed.isEmpty()) return true
         val session = openSession() ?: return false
-        if (session == AdbHandshake.DIRECT) {
-            log("本机 ADB 已直连，未验证应用密钥，跳过后台授权 (缺少 $needed)")
-            return false
-        }
         val uid = identity.shellUid() ?: return false
         val user = currentAppUser() ?: return false
         if (uid != 0 && uid != 2000) return false
         val pending = missing()
         if (pending.isEmpty()) return true
-        log("Android 用户 $user 缺少权限 $pending")
+        val mode = if (session == AdbHandshake.DIRECT) "已直连" else "密钥认证"
+        log("Android 用户 $user 缺少权限 $pending (本机 ADB $mode, UID=$uid)")
         AdbPermissionGrantPlan.build(packageName, sdk, user, pending).forEach(grant)
         if (AppPermission.BATTERY in pending) special.handleBatteryWhitelist()
-        if (AppPermission.ACCESSIBILITY in pending) special.handleAccessibilityService(user)
+        if (AppPermission.ACCESSIBILITY in pending) special.handleAccessibilityService(user, forceRebind = true)
         val remaining = missing()
-        log("ADB shell UID=$uid，未授予 $remaining")
-        remaining.isEmpty()
+        if (remaining.isEmpty()) {
+            log("ADB shell UID=$uid，已自动恢复 $pending")
+            true
+        } else {
+            log("ADB shell UID=$uid，未授予 $remaining")
+            false
+        }
     }
 
     fun checkRoot(onRootVerified: (AdbShellConnection) -> Unit = {}): Boolean = client.use {

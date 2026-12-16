@@ -7,12 +7,18 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.service.keepalive.KeepAliveAccessibilityService
 
 internal object PermissionStatusChecker {
-    fun missing(context: Context): Set<AppPermission> = buildSet {
+    private const val ACCESSIBILITY_BIND_GRACE_MS = 15_000L
+    private const val ACCESSIBILITY_REBIND_COOLDOWN_MS = 5 * 60_000L
+    private val processStartedAtMs = SystemClock.elapsedRealtime()
+    @Volatile private var lastRebindAttemptAtMs = 0L
+
+    fun missing(context: Context, includeUnboundAccessibility: Boolean = false): Set<AppPermission> = buildSet {
         if (!hasCameraPermission(context)) add(AppPermission.CAMERA)
         if (!hasNotificationPermission(context)) add(AppPermission.NOTIFICATIONS)
         if (!hasMediaPermissions(context)) add(AppPermission.MEDIA)
@@ -20,7 +26,19 @@ internal object PermissionStatusChecker {
         if (!canDrawOverlays(context)) add(AppPermission.OVERLAY)
         if (!hasUsageStatsPermission(context)) add(AppPermission.USAGE_STATS)
         if (!isIgnoringBatteryOptimizations(context)) add(AppPermission.BATTERY)
-        if (!isAccessibilityEnabled(context)) add(AppPermission.ACCESSIBILITY)
+        if (!isAccessibilityEnabled(context) || (includeUnboundAccessibility && needsAccessibilityRebind(context))) {
+            add(AppPermission.ACCESSIBILITY)
+        }
+    }
+
+    fun markAccessibilityRebindAttempted(nowMs: Long = SystemClock.elapsedRealtime()) {
+        lastRebindAttemptAtMs = nowMs
+    }
+
+    fun needsAccessibilityRebind(context: Context, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        if (!isAccessibilityEnabled(context) || KeepAliveAccessibilityService.isConnected) return false
+        if (nowMs - processStartedAtMs < ACCESSIBILITY_BIND_GRACE_MS) return false
+        return lastRebindAttemptAtMs == 0L || nowMs - lastRebindAttemptAtMs >= ACCESSIBILITY_REBIND_COOLDOWN_MS
     }
 
     fun hasCameraPermission(context: Context): Boolean =

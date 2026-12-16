@@ -16,19 +16,26 @@ class AdbPermissionPatrolTest {
         assertFalse(device.connected)
     }
 
-    @Test fun directSessionCanReadIdentityButDoesNotAuthorizeBackgroundChanges() {
-        val device = Device("2000").apply {
+    @Test fun directSessionRepairsMissingPermissionsOnlyForMatchingForegroundUser() {
+        val device = Device("2000", "2000").apply {
             direct = true
-            missing += AppPermission.CAMERA
+            missing += setOf(AppPermission.CAMERA, AppPermission.ACCESSIBILITY)
         }
         assertFalse(device.checkRoot())
-        val commandsAfterRootCheck = device.shellCommandsExecuted
-        assertFalse(device.check())
-        // Direct-handshake permission patrol must short-circuit before spawning shell commands.
-        assertEquals(commandsAfterRootCheck, device.shellCommandsExecuted)
-        assertTrue(device.changes.isEmpty())
+        assertTrue(device.check())
+        assertTrue(device.missing.isEmpty())
+        assertTrue(device.changes.contains("pm grant --user 12 test.app android.permission.CAMERA"))
+        assertEquals("test.app/test.app.Reader", device.services)
         assertTrue(device.messages.any { "已直连" in it })
         assertFalse(device.connected)
+
+        val mismatchedUser = Device("2000").apply {
+            direct = true
+            matchingUser = false
+            missing += AppPermission.ACCESSIBILITY
+        }
+        assertFalse(mismatchedUser.check())
+        assertTrue(mismatchedUser.changes.isEmpty())
     }
 
     @Test fun rootCheckInvokesVerifiedHookOnlyWhenRootIsConfirmed() {
@@ -157,6 +164,49 @@ class AdbPermissionPatrolTest {
         assertEquals(setOf(AppPermission.BATTERY, AppPermission.ACCESSIBILITY), device.missing)
     }
 
+    @Test fun rebindsUnboundAccessibilityServiceWithOrWithoutPeerComponents() {
+        val withPeers = Device("2000").apply {
+            services = "other.app/.Reader:test.app/.Reader"
+            enabled = "1"
+            missing += AppPermission.ACCESSIBILITY
+        }
+        assertTrue(withPeers.check())
+        assertEquals(
+            listOf(
+                "settings --user 12 put secure enabled_accessibility_services 'other.app/.Reader'",
+                "settings --user 12 put secure enabled_accessibility_services 'other.app/.Reader:test.app/test.app.Reader'",
+            ),
+            withPeers.changes,
+        )
+        assertTrue(withPeers.missing.isEmpty())
+
+        val soleService = Device("2000").apply {
+            services = "test.app/.Reader"
+            enabled = "1"
+            missing += AppPermission.ACCESSIBILITY
+        }
+        assertTrue(soleService.check())
+        assertEquals(
+            listOf(
+                "settings --user 12 put secure accessibility_enabled 0",
+                "settings --user 12 put secure accessibility_enabled 1",
+            ),
+            soleService.changes,
+        )
+        assertTrue(soleService.missing.isEmpty())
+    }
+
+    @Test fun manualGrantPlanTargetsSpecificAndroidUserAndIncludesReadLogs() {
+        val commands = AdbPermissionGrantPlan.build("test.app", 30, userId = 11, includeReadLogs = true)
+            .map { it.shellCommand }
+        assertTrue(commands.all { "--user 11 test.app" in it })
+        assertTrue(commands.contains("pm grant --user 11 test.app android.permission.READ_LOGS"))
+
+        val patrolCommands = AdbPermissionGrantPlan.build("test.app", 30, userId = 11)
+            .map { it.shellCommand }
+        assertFalse(patrolCommands.any { "READ_LOGS" in it })
+    }
+
     @Test fun fallsBackToAmWhenCmdActivityDoesNotReportCurrentUser() {
         val device = Device("2000").apply {
             cmdActivityUserSupported = false
@@ -221,7 +271,9 @@ class AdbPermissionPatrolTest {
             if (command.startsWith(put)) {
                 changes += command
                 services = command.removePrefix(put).removeSurrounding("'")
-                if (enabled == "1") missing.remove(AppPermission.ACCESSIBILITY)
+                if (enabled == "1" && hasAccessibilityService(services, "test.app", "test.app.Reader")) {
+                    missing.remove(AppPermission.ACCESSIBILITY)
+                }
                 return ""
             }
             return when (command) {
@@ -232,10 +284,17 @@ class AdbPermissionPatrolTest {
                 }
                 "settings --user 12 get secure enabled_accessibility_services" -> services
                 "settings --user 12 get secure accessibility_enabled" -> enabled
+                "settings --user 12 put secure accessibility_enabled 0" -> {
+                    changes += command
+                    enabled = "0"
+                    ""
+                }
                 "settings --user 12 put secure accessibility_enabled 1" -> {
                     changes += command
                     enabled = "1"
-                    missing.remove(AppPermission.ACCESSIBILITY)
+                    if (hasAccessibilityService(services, "test.app", "test.app.Reader")) {
+                        missing.remove(AppPermission.ACCESSIBILITY)
+                    }
                     ""
                 }
                 "id -u" -> uids.removeFirst()

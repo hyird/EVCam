@@ -32,7 +32,9 @@ class AdbPermissionHelper(context: Context) {
         execute(onLog, ::doGrantAll)
 
     internal suspend fun inspectPermissions(): Boolean {
-        val needed = withContext(Dispatchers.IO) { PermissionStatusChecker.missing(context) }
+        val needed = withContext(Dispatchers.IO) {
+            PermissionStatusChecker.missing(context, includeUnboundAccessibility = true)
+        }
         if (needed.isEmpty()) {
             lastInspectMessages = emptyList()
             return true
@@ -68,7 +70,7 @@ class AdbPermissionHelper(context: Context) {
             packageName = packageName,
             appUid = Process.myUid(),
             sdk = Build.VERSION.SDK_INT,
-            missing = { PermissionStatusChecker.missing(context) },
+            missing = { PermissionStatusChecker.missing(context, includeUnboundAccessibility = true) },
             grant = { command -> executePermissionCommand(command, callback) },
             special = specialGrantHandler(callback),
             log = logSink,
@@ -105,9 +107,15 @@ class AdbPermissionHelper(context: Context) {
         return try {
             if (!connectAdb(callback)) return false
 
-            log(callback, "✓ ADB 连接成功")
+            val appUser = Process.myUid() / ANDROID_PER_USER_UID_RANGE
+            log(callback, "✓ ADB 连接成功 (Android 用户 $appUser)")
             log(callback, "")
-            for (command in AdbPermissionGrantPlan.build(packageName, Build.VERSION.SDK_INT)) {
+            for (command in AdbPermissionGrantPlan.build(
+                packageName = packageName,
+                sdk = Build.VERSION.SDK_INT,
+                userId = appUser,
+                includeReadLogs = true,
+            )) {
                 if (cancelled || !adbClient.isConnected) {
                     log(callback, "已取消")
                     break
@@ -115,7 +123,12 @@ class AdbPermissionHelper(context: Context) {
                 executePermissionCommand(command, callback)
             }
             val specialGrantHandler = specialGrantHandler(callback)
-            if (!cancelled && adbClient.isConnected) specialGrantHandler.handleAccessibilityService()
+            if (!cancelled && adbClient.isConnected) {
+                specialGrantHandler.handleAccessibilityService(
+                    userId = appUser,
+                    forceRebind = !KeepAliveAccessibilityService.isConnected,
+                )
+            }
             if (!cancelled && adbClient.isConnected) specialGrantHandler.handleBatteryWhitelist()
 
             logGrantSummary(callback)
@@ -197,6 +210,7 @@ class AdbPermissionHelper(context: Context) {
             markSuccess = { message -> markSuccess(callback, message) },
             markFailure = { message -> markFailure(callback, message) },
             isErrorResult = ::isErrorResult,
+            onAccessibilityApplied = PermissionStatusChecker::markAccessibilityRebindAttempted,
         )
 
     private fun resetState() {
@@ -235,6 +249,7 @@ class AdbPermissionHelper(context: Context) {
         const val TAG = "AdbPermissionHelper"
         const val PATROL_TAG = "PermissionPatrol"
         const val G2D_TAG = "G2dOptimizer"
+        const val ANDROID_PER_USER_UID_RANGE = 100_000
         val adbIo = Dispatchers.IO.limitedParallelism(1)
         @Volatile var lastInspectMessages: List<String> = emptyList()
         @Volatile var lastRootMessages: List<String> = emptyList()
