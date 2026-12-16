@@ -26,8 +26,8 @@ android {
         applicationId = "io.github.hyird.evcam"
         minSdk = libs.versions.androidMinSdk.get().toInt()
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
 
         // Build the proposed release without changing the last published version on disk.
         providers.gradleProperty("evcam.publishVersion").orNull?.let { version ->
