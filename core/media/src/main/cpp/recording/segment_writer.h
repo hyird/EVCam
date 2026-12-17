@@ -24,6 +24,7 @@ struct RecordingConfig {
 struct SegmentOptions {
     std::string directory;
     int64_t segmentDurationMs, reservedBytes;
+    int64_t destinationId = 0;
 };
 
 // One MP4 track per recording, with one or two hardware input surfaces.
@@ -51,7 +52,6 @@ public:
     // Serial control thread, never EGL.
     void requestBitrate(int bitrate);
     void configureNext(SegmentOptions options);
-    bool usingDirectory(const std::string& directory) const;
     // Abort a stalled producer; the drain thread stops the codec to unblock EGL.
     void interrupt();
     // Called after detaching EGL. Drains EOS, finalizes and joins before returning.

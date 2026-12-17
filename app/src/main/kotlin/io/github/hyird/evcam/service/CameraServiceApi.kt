@@ -2,7 +2,8 @@ package io.github.hyird.evcam.service
 
 import android.util.Size
 import android.view.Surface
-import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
+import io.github.hyird.evcam.service.preview.BlindSpotWindow
+import io.github.hyird.evcam.service.preview.BlindSpotWindowRequest
 import io.github.hyird.evcam.service.status.RecordingUiState
 import kotlinx.coroutines.flow.StateFlow
 
@@ -15,8 +16,8 @@ interface UiVisibilityControlApi {
 }
 
 interface MainPreviewServiceApi {
-    fun attachCompositePreviewSurface(surface: Surface)
-    fun detachCompositePreviewSurface(surface: Surface)
+    fun attachCompositePreviewSurface(surface: Surface): Long
+    fun detachCompositePreviewSurface(lease: Long)
 }
 
 interface CameraServiceUiApi : RecordingControlApi, UiVisibilityControlApi, MainPreviewServiceApi {
@@ -26,11 +27,7 @@ interface CameraServiceUiApi : RecordingControlApi, UiVisibilityControlApi, Main
 }
 
 interface BlindSpotPreviewServiceApi {
-    fun attachBlindSpotPreviewSurface(index: Int, surface: Surface, correction: BlindSpotCorrection)
-    fun updateBlindSpotPreviewCorrection(index: Int, correction: BlindSpotCorrection)
-    fun detachBlindSpotPreviewSurface(index: Int, surface: Surface)
-    fun dismissBlindSpotSession(sessionId: Long)
+    fun openBlindSpotWindow(request: BlindSpotWindowRequest): BlindSpotWindow<Surface>?
     fun previewInputSize(index: Int): Size?
-    fun previewIndexForPosition(position: String): Int?
     fun previewRenderedFrames(index: Int): Long
 }

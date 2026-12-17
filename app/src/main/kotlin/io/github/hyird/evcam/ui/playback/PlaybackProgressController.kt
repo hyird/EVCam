@@ -26,6 +26,7 @@ internal class PlaybackProgressController(
             }
 
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                if (!userSeeking) return
                 val target = seekBar?.progress ?: 0
                 binding.videoFront.seekTo(target)
                 binding.currentTime.text = PlaybackTimeFormatter.formatDuration(target)
@@ -54,6 +55,7 @@ internal class PlaybackProgressController(
     }
 
     fun reset() {
+        userSeeking = false
         binding.currentTime.text = "00:00"
         binding.totalTime.text = "00:00"
         binding.seekBar.progress = 0

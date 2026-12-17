@@ -1,278 +1,114 @@
 package io.github.hyird.evcam.ui.settings
 
-import android.hardware.display.DisplayManager
-import android.text.InputType
-import android.util.Size
-import android.view.Display
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
+import android.widget.CheckedTextView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.platform.settings.BlindSpotSettings
-import io.github.hyird.evcam.service.CameraServiceCommands
+import io.github.hyird.evcam.domain.camera.CameraCommand.Side
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot.SecondaryDisplay
 
 internal class BlindSpotSecondaryDisplaySettingsSection(
     private val activity: SettingsActivity,
     private val cards: SettingsCardFactory,
 ) {
-    private var displaySize = Size(1920, 1080)
+    private val settings = activity.settings.secondary
 
     fun create(): View {
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(12), 0, 0)
+            setPadding(0, cards.dp(12), 0, 0)
         }
         card.addView(cards.cardTexts(
             title = "副屏补盲",
             subtitle = "补盲触发时在副屏指定位置同步显示补盲画面",
             useWeight = false,
         ))
-
-        val container = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = if (BlindSpotSettings.isSecondaryDisplayEnabled(activity)) View.VISIBLE else View.GONE
+        var rendered: SecondaryDisplayState? = null
+        val toggle = cards.addToggle(card, "启用副屏补盲") { enabled ->
+            rendered?.let { settings.setEnabled(it, enabled) }
         }
-        card.addView(enableRow(container))
-        if (container.visibility == View.VISIBLE) rebuildParams(container)
-        card.addView(container)
+        toggle.isEnabled = false
+        var controls: Controls? = null
+        activity.bind(settings.state) { state ->
+            val previous = rendered
+            rendered = state
+            toggle.isEnabled = true
+            toggle.isChecked = state.config.enabled
+            if (previous == null || previous.devices != state.devices || previous.config.displayId != state.config.displayId) {
+                controls?.let { card.removeView(it) }
+                controls = null
+            }
+            if (state.config.enabled) {
+                if (controls == null) controls = Controls(state).also { card.addView(it) }
+                controls?.render(state.config)
+            }
+            controls?.isVisible = state.config.enabled
+        }
         return card
     }
 
-    private fun enableRow(paramsContainer: LinearLayout): View {
-        val row = cards.switchRow()
-        row.addView(TextView(activity).apply {
-            text = "启用副屏补盲"
-            textSize = 16f
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val switch = cards.settingSwitch(BlindSpotSettings.isSecondaryDisplayEnabled(activity)) { enabled ->
-            BlindSpotSettings.setSecondaryDisplayEnabled(activity, enabled)
-            if (enabled) {
-                if (BlindSpotSettings.secondaryDisplayId(activity) < 0) {
-                    detectDisplays().firstOrNull()?.let { BlindSpotSettings.setSecondaryDisplayId(activity, it.id) }
-                }
-                rebuildParams(paramsContainer)
+    private inner class Controls(state: SecondaryDisplayState) : LinearLayout(activity) {
+        private val rotations = listOf(0, 90, 180, 270)
+        private val rotationField: SettingsCardFactory.DropdownFieldView
+        private val sliders: List<SettingsSlider>
+        private val border: CheckedTextView
+
+        init {
+            orientation = VERTICAL
+            val displayRow = labeledRow("副屏")
+            if (state.devices.isEmpty()) {
+                displayRow.addView(TextView(activity).apply {
+                    text = "未检测到副屏"
+                    textSize = 16f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                })
+            } else {
+                val labels = state.devices.mapTo(mutableListOf()) { "副屏 ${it.id}（${it.width}×${it.height}）" }
+                if (state.selected == null) labels.add("请选择副屏")
+                displayRow.addView(cards.dropdownField(
+                    title = "副屏",
+                    labels = labels,
+                    selectedIndex = state.selected?.let { state.devices.indexOf(it) } ?: labels.lastIndex,
+                    onSelected = { position -> settings.setDisplay(state.devices[position].id) },
+                    widthDp = 280,
+                ))
             }
-            paramsContainer.visibility = if (enabled) View.VISIBLE else View.GONE
-            notifyChanged()
-        }
-        row.addView(switch)
-        return row
-    }
-
-    private fun rebuildParams(container: LinearLayout) {
-        container.removeAllViews()
-
-        val savedDisplayId = BlindSpotSettings.secondaryDisplayId(activity)
-        updateDisplaySize(savedDisplayId)
-
-        container.addView(displayIdRow(container))
-        container.addView(rotationRow())
-        container.addView(sliderRow("位置 X", 0, displaySize.width, BlindSpotSettings.secondaryDisplayX(activity)) { value ->
-            saveBounds(x = value)
-        })
-        container.addView(sliderRow("位置 Y", 0, displaySize.height, BlindSpotSettings.secondaryDisplayY(activity)) { value ->
-            saveBounds(y = value)
-        })
-        container.addView(sliderRow("宽度", 1, displaySize.width, BlindSpotSettings.secondaryDisplayWidth(activity)) { value ->
-            saveBounds(width = value)
-        })
-        container.addView(sliderRow("高度", 1, displaySize.height, BlindSpotSettings.secondaryDisplayHeight(activity)) { value ->
-            saveBounds(height = value)
-        })
-        container.addView(borderRow())
-        container.addView(previewButton())
-    }
-
-    private fun displayIdRow(container: LinearLayout): View {
-        val displays = detectDisplays()
-        val savedId = BlindSpotSettings.secondaryDisplayId(activity)
-        val selectedIndex = displays.indexOfFirst { it.id == savedId }
-
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        row.addView(TextView(activity).apply {
-            text = "副屏"
-            textSize = 16f
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        if (displays.isEmpty()) {
-            row.addView(TextView(activity).apply {
-                text = "未检测到副屏"
-                textSize = 16f
-                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-            })
-        } else {
-            val labels = displays.mapTo(mutableListOf()) { it.label }
-            if (selectedIndex < 0) labels.add("请选择副屏")
-            val dropdown = cards.dropdownField(
-                title = "副屏",
-                labels = labels,
-                selectedIndex = if (selectedIndex < 0) labels.lastIndex else selectedIndex,
-                onSelected = { position ->
-                    BlindSpotSettings.setSecondaryDisplayId(activity, displays[position].id)
-                    notifyChanged()
-                    rebuildParams(container)
-                },
-                widthDp = 280,
+            addView(displayRow)
+            rotationField = cards.dropdownField(
+                title = "旋转角度",
+                labels = rotations.map { "$it°" },
+                selectedIndex = 0,
+                onSelected = { position -> settings.rotate(rotations[position]) },
+                widthDp = 160,
             )
-            row.addView(dropdown, LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-        return row
-    }
-
-    private fun rotationRow(): View {
-        val labels = listOf("0°", "90°", "180°", "270°")
-        val values = listOf(0, 90, 180, 270)
-        val current = BlindSpotSettings.secondaryDisplayRotation(activity)
-        val selected = values.indexOf(current).coerceAtLeast(0)
-
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        row.addView(TextView(activity).apply {
-            text = "旋转角度"
-            textSize = 16f
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        val dropdown = cards.dropdownField(
-            title = "旋转角度",
-            labels = labels,
-            selectedIndex = selected,
-            onSelected = { position ->
-                BlindSpotSettings.setSecondaryDisplayRotation(activity, values[position])
-                notifyChanged()
-            },
-            widthDp = 160,
-        )
-        row.addView(dropdown, LinearLayout.LayoutParams(dp(160), ViewGroup.LayoutParams.WRAP_CONTENT))
-        return row
-    }
-
-    private fun sliderRow(label: String, min: Int, max: Int, value: Int, onChanged: (Int) -> Unit): View {
-        val clampedMax = max.coerceAtLeast(min + 1)
-        val clampedValue = value.coerceIn(min, clampedMax)
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        val valueLabel = TextView(activity).apply {
-            text = "$label  $clampedValue"
-            textSize = 16f
-            includeFontPadding = false
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-        }
-        val seekBar = cards.styleSlider(SeekBar(activity).apply {
-            this.max = clampedMax - min
-            progress = clampedValue - min
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    val current = progress + min
-                    valueLabel.text = "$label  $current"
-                    onChanged(current)
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+            addView(labeledRow("旋转角度").apply { addView(rotationField) })
+            sliders = DisplayField.entries.map { field ->
+                SettingsSlider(activity, cards, field.label, field.min.toFloat(), field.max(state).toFloat(), integer = true) {
+                    settings.adjust(state, field, it.toInt())
+                }.also { addView(it) }
+            }
+            border = cards.addToggle(this, "白色边框", settings::setBorder)
+            addView(cards.parameterButton("预览副屏补盲") {
+                activity.previewBlindSpot(Side.LEFT)
+                Toast.makeText(activity, "已触发补盲预览", Toast.LENGTH_SHORT).show()
             })
-        })
-        valueLabel.setOnClickListener {
-            activity.showInputDialog(
-                title = label,
-                value = (seekBar.progress + min).toString(),
-                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED,
-            ) { text ->
-                val v = text.toIntOrNull() ?: return@showInputDialog "请输入整数"
-                val clamped = v.coerceIn(min, clampedMax)
-                seekBar.progress = clamped - min
-                valueLabel.text = "$label  $clamped"
-                onChanged(clamped)
-                null
-            }
         }
-        row.addView(valueLabel, LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(10)
-        })
-        row.addView(seekBar, LinearLayout.LayoutParams(0, dp(40), 1f))
-        return row
-    }
 
-    private fun borderRow(): View {
-        val row = cards.switchRow()
-        row.addView(TextView(activity).apply {
-            text = "白色边框"
-            textSize = 16f
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val switch = cards.settingSwitch(BlindSpotSettings.isSecondaryDisplayBorderEnabled(activity)) { enabled ->
-            BlindSpotSettings.setSecondaryDisplayBorderEnabled(activity, enabled)
-            notifyChanged()
+        fun render(config: SecondaryDisplay) {
+            rotationField.select(rotations.indexOf(config.rotation).coerceAtLeast(0))
+            DisplayField.entries.forEach { field -> sliders[field.ordinal].render(field.read(config).toFloat()) }
+            border.isChecked = config.showBorder
         }
-        row.addView(switch)
-        return row
-    }
 
-    private fun previewButton(): View = cards.actionButton("预览副屏补盲", {
-        CameraServiceCommands.showBlindSpotPreview(activity, "left")
-        Toast.makeText(activity, "已触发补盲预览", Toast.LENGTH_SHORT).show()
-    }, minWidthDp = 220, minHeightDp = 80).apply {
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(80)).apply {
-            setMargins(0, dp(8), 0, dp(8))
+        private fun labeledRow(label: String) = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, cards.dp(8), 0, cards.dp(8))
+            addView(cards.parameterLabel(label))
         }
     }
-
-    private data class DisplayInfo(val id: Int, val label: String)
-
-    private fun detectDisplays(): List<DisplayInfo> {
-        val dm = activity.getSystemService(DisplayManager::class.java) ?: return emptyList()
-        return dm.displays
-            .filter { it.displayId != Display.DEFAULT_DISPLAY }
-            .map { display ->
-                val size = displayRealSize(display)
-                DisplayInfo(
-                    id = display.displayId,
-                    label = "副屏 ${display.displayId}（${size.width}×${size.height}）",
-                )
-            }
-    }
-
-    private fun updateDisplaySize(displayId: Int) {
-        val dm = activity.getSystemService(DisplayManager::class.java) ?: return
-        val display = dm.getDisplay(displayId) ?: return
-        displaySize = displayRealSize(display)
-    }
-
-    @Suppress("DEPRECATION")
-    private fun displayRealSize(display: Display): Size {
-        val metrics = android.util.DisplayMetrics()
-        display.getRealMetrics(metrics)
-        return Size(metrics.widthPixels, metrics.heightPixels)
-    }
-
-    private fun saveBounds(
-        x: Int = BlindSpotSettings.secondaryDisplayX(activity),
-        y: Int = BlindSpotSettings.secondaryDisplayY(activity),
-        width: Int = BlindSpotSettings.secondaryDisplayWidth(activity),
-        height: Int = BlindSpotSettings.secondaryDisplayHeight(activity),
-    ) {
-        BlindSpotSettings.setSecondaryDisplayBounds(activity, x, y, width, height)
-        notifyChanged()
-    }
-
-    private fun notifyChanged() = Unit
-
-    private fun dp(value: Int): Int = cards.dp(value)
 }

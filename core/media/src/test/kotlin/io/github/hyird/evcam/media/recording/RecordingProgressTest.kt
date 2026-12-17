@@ -57,7 +57,8 @@ class RecordingProgressTest {
             val stats = sample(s)
             dual.update(1_000 * s, stats)
             slowDisk.update(1_000 * s, stats.copy(ioUs = s * 400_000))
-            upstream.update(1_000 * s, stats.copy(gopRejected = 0, lateRejected = 0, backlogRejected = 0))
+            upstream.update(1_000 * s, stats.copy(gopRejected = 0, lateRejected = 0, backlogRejected = 0,
+                ispRejected = stats.droppedFrames))
             rotating.update(1_000 * s, stats.copy(segmentIndex = (s / 3).toInt()))
             if (s < 6) assertFalse(dual.overloaded)
         }
@@ -205,6 +206,30 @@ class RecordingProgressTest {
         repeat(7) { assertEquals(50_000_000, writer.tick(250, count = 7, ms = 250)) }
         assertEquals(40_000_000, writer.tick(250, count = 7, ms = 250))
         repeat(10) { assertEquals(40_000_000, writer.tick(100)) }
+    }
+
+    @Test fun dayOfRotationsAndIntermittentStoragePressurePreservesCumulativeRates() {
+        val progress = RecordingProgress(0, 3_000_000..12_000_000)
+        var bytes = 0L
+        var ioUs = 0L
+        for (second in 1L..86_400L) {
+            val applied = progress.targetBitrate
+            val slow = second % 600 in 1L..6L
+            val samples = second * 30
+            bytes += applied / 8
+            ioUs += if (slow) 350_000 else 20_000
+            val stats = RecordingMetrics(samples, samples, samples, 0, ((second - 1) / 60).toInt(),
+                bytes, applied, ioUs = ioUs, writeLagMs = if (slow) 220 else 40)
+            assertEquals(RecordingStage.NONE, progress.update(second * 1_000, stats))
+            assertEquals(RecordingPhase.RECORDING, progress.phase)
+            assertEquals(30.0, progress.fps, 0.001)
+            assertEquals(applied / 8.0, progress.bytesPerSecond, 0.001)
+            assertFalse(progress.overloaded)
+            when (second % 600) {
+                6L -> assertTrue(progress.targetBitrate in 3_000_000 until 12_000_000)
+                0L -> assertEquals(12_000_000, progress.targetBitrate)
+            }
+        }
     }
 
     @Test fun honorsHigherHardwareMinimumAndFixedRateRange() {

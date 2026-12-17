@@ -3,6 +3,8 @@ package io.github.hyird.evcam.media.playback
 import android.content.Context
 import android.os.SystemClock
 import android.util.AtomicFile
+import io.github.hyird.evcam.domain.storage.PlaybackEdit
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import io.github.hyird.evcam.domain.storage.PlaybackListEntry
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.platform.log.AppLog
@@ -14,7 +16,10 @@ import java.io.FileNotFoundException
 import java.io.IOException
 
 /** The index lane alone consumes native removal deltas, edits files and publishes immutable lists. */
-internal class PlaybackListCache(private val onScan: () -> Unit) {
+internal class PlaybackListCache(
+    private val onScan: () -> Unit,
+    private val onIndexRead: (Context) -> Unit,
+) {
     private val newestFirst = compareByDescending<PlaybackListEntry> { it.key }.thenByDescending { it.path }
     private class Snapshot(val roots: Array<String>, val entries: List<PlaybackListEntry>)
     @Volatile private var current: Snapshot? = null
@@ -29,8 +34,7 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
         val removed = NativePlayback.takeRemoved()
         if (!refresh && previous != null && previous.roots.contentEquals(roots) && removed != null) {
             if (removed.isEmpty()) return previous.entries
-            val paths = removed.toHashSet()
-            return publish(context, roots, previous.entries.filterNot { it.path in paths })
+            return reconcile(context, roots, previous.entries, removed.toHashSet())
         }
         if (!refresh && previous == null && removed != null) {
             val paths = readIndex(context)
@@ -39,6 +43,8 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
                 if (files.size == paths.size && NativePlayback.takeRemoved()?.isEmpty() == true) {
                     val entries = files.ordered()
                     current = Snapshot(roots, entries)
+                    // Valid paths do not prove the index covers the currently mounted library.
+                    onIndexRead(context)
                     return entries
                 }
             }
@@ -58,34 +64,28 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
         return previous != null && previous !== current
     }
 
-    fun deleteVideo(context: Context, video: File): Boolean {
-        if (!NativePlayback.isLoaded) return false
+    fun edit(context: Context, edit: PlaybackEdit): PlaybackEditResult {
+        if (!NativePlayback.isLoaded) return PlaybackEditResult.IO
         val roots = videoRoots(context)
-        val path = video.absolutePath
-        if (!NativePlayback.deleteVideo(roots, path)) return false
+        val result = when (edit) {
+            is PlaybackEdit.Delete -> NativePlayback.deleteVideo(roots, edit.target)
+            is PlaybackEdit.SetLocked -> NativePlayback.setLocked(roots, edit.target, edit.locked)
+            is PlaybackEdit.Snapshot -> return PlaybackImages.saveSnapshot(context, roots, edit)
+        }
         val previous = current
         if (previous != null && previous.roots.contentEquals(roots)) {
-            publish(context, roots, previous.entries.filterNot { it.path == path })
+            // Even a failed marker sync can change the visible lock. Never apply an
+            // old edit result to a new recording that has acquired the same path.
+            try {
+                reconcile(context, roots, previous.entries, setOf(edit.target.path))
+            } catch (error: IOException) {
+                current = null
+                AppLog.w(TAG, "Cannot refresh edited recording", error)
+            }
         } else {
             current = null
         }
-        return true
-    }
-
-    fun setLocked(context: Context, video: File, locked: Boolean): Boolean {
-        if (!NativePlayback.isLoaded) return false
-        val path = video.absolutePath
-        val roots = videoRoots(context)
-        if (!NativePlayback.setLocked(roots, path, locked)) return false
-        val previous = current ?: return true
-        val index = previous.entries.indexOfFirst { it.path == path }
-        if (index >= 0 && previous.entries[index].locked != locked) {
-            // The persistent index stores paths, not lock state.
-            val entries = previous.entries.toMutableList()
-            entries[index] = entries[index].copy(locked = locked)
-            current = Snapshot(previous.roots, entries)
-        }
-        return true
+        return result
     }
 
     fun segmentsFinalized(context: Context, batch: PendingSegments.Batch): Boolean {
@@ -96,23 +96,28 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
         if (batch.rescan || previous == null || !previous.roots.contentEquals(roots) || removed == null) {
             scan(context, roots)
         } else {
-            // Revalidate even if a queued segment was deleted or locked before its event ran.
-            val updates = NativePlayback.scan(roots, photos = false, selection = batch.paths)
-            val replaced = removed.toHashSet()
-            replaced.addAll(batch.paths)
-            val entries = previous.entries.filterNotTo(ArrayList(previous.entries.size + updates.size)) {
-                it.path in replaced
-            }
-            if (updates.size == 1) {
-                val entry = updates[0]
-                entries.add(-entries.binarySearch(entry, newestFirst) - 1, entry)
-            } else if (updates.isNotEmpty()) {
-                entries.addAll(updates)
-                entries.sortWith(newestFirst)
-            }
-            publish(context, roots, entries)
+            val changed = removed.toHashSet()
+            changed.addAll(batch.paths)
+            reconcile(context, roots, previous.entries, changed)
         }
         return previous !== current
+    }
+
+    // Both publication and removal deltas name paths, not identities. A later
+    // publication may already have reused a removed path before this lane runs.
+    private fun reconcile(
+        context: Context, roots: Array<String>, previous: List<PlaybackListEntry>, changed: Set<String>,
+    ): List<PlaybackListEntry> {
+        val updates = NativePlayback.scan(roots, photos = false, selection = changed.toTypedArray())
+        val entries = previous.filterNotTo(ArrayList(previous.size + updates.size)) { it.path in changed }
+        if (updates.size == 1) {
+            val entry = updates[0]
+            entries.add(-entries.binarySearch(entry, newestFirst) - 1, entry)
+        } else if (updates.isNotEmpty()) {
+            entries.addAll(updates)
+            entries.sortWith(newestFirst)
+        }
+        return publish(context, roots, entries)
     }
 
     private fun scan(context: Context, roots: Array<String>): List<PlaybackListEntry> {
@@ -121,15 +126,11 @@ internal class PlaybackListCache(private val onScan: () -> Unit) {
         // The writer can reclaim files while a USB directory walk is in progress.
         // Reconcile those deltas before exposing the result; overflow needs a fresh walk.
         val removed = NativePlayback.takeRemoved()
-        val entries = when {
-            removed == null -> NativePlayback.scan(roots, photos = false).ordered()
-            removed.isEmpty() -> files.ordered()
-            else -> {
-                val paths = removed.toHashSet()
-                files.filterNotTo(ArrayList(files.size)) { it.path in paths }.apply { sortWith(newestFirst) }
-            }
+        val result = when {
+            removed == null -> publish(context, roots, NativePlayback.scan(roots, photos = false).ordered())
+            removed.isEmpty() -> publish(context, roots, files.ordered())
+            else -> reconcile(context, roots, files.ordered(), removed.toHashSet())
         }
-        val result = publish(context, roots, entries)
         val elapsedMs = SystemClock.elapsedRealtime() - startedMs
         if (elapsedMs >= 50L) {
             AppLog.perf(TAG, "scanVideos", elapsedMs, "count=${result.size} roots=${roots.size} rescan=${removed == null}")

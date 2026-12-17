@@ -35,7 +35,7 @@ public:
                 pthread_setname_np(pthread_self(), "EVCamPrepare");
 #endif
                 try {
-                    if (checkSpace(directory, target, false) && state_ == State::Running)
+                    if (checkSpace(directory, target) && state_ == State::Running)
                         staged_.create(directory, wallMs);
                 } catch (const std::exception&) {
                     // Only the real opening IDR can make preparation failure fatal.

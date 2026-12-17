@@ -15,52 +15,31 @@ import androidx.recyclerview.widget.GridLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.databinding.ActivityVideoPlaybackBinding
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
-import io.github.hyird.evcam.media.playback.PlaybackChange
+import io.github.hyird.evcam.ui.padForSystemBars
 import io.github.hyird.evcam.ui.settings.SettingsActivity
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import java.io.File
 
 class VideoPlaybackActivity : AppCompatActivity() {
-    private val playbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val screen = PlaybackScreen()
     private lateinit var binding: ActivityVideoPlaybackBinding
     private lateinit var adapter: VideoPlaybackAdapter
-    private lateinit var contentLoader: PlaybackContentLoader
-    private lateinit var playerController: PlaybackPlayerController
-    private var playbackMode = PlaybackMode.NORMAL
+    private lateinit var content: PlaybackContentLoader
+    private lateinit var images: PlaybackThumbnailLoader
+    private lateinit var player: PlaybackPlayerController
     private var deleteDialog: AlertDialog? = null
+    private var displayedRequest: DeleteConfirmation? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityVideoPlaybackBinding.inflate(layoutInflater)
+        binding.library.padForSystemBars()
         setContentView(binding.root)
 
-        adapter = VideoPlaybackAdapter(
-            onItemClick = { playerController.play(it) },
-            onThumbnailNeeded = { group, display -> contentLoader.images.thumbnail(group, display) },
-        )
-        contentLoader = PlaybackContentLoader(
-            context = this,
-            scope = playbackScope,
-            adapter = adapter,
-            playbackMode = { playbackMode },
-            onGroupsLoaded = ::handleGroupsLoaded,
-        )
-        playerController = PlaybackPlayerController(
-            activity = this,
-            scope = playbackScope,
-            binding = binding,
-            images = contentLoader.images,
-            onSnapshotRequested = ::saveSnapshot,
-            onLockRequested = ::toggleCurrentLock,
-            onDeleteRequested = ::confirmDeleteCurrentVideo,
-        )
-        playerController.attach()
-
+        images = PlaybackThumbnailLoader(this, lifecycleScope)
+        content = PlaybackContentLoader(this, lifecycleScope, screen)
+        adapter = VideoPlaybackAdapter(screen::select, images::thumbnail)
+        player = PlaybackPlayerController(this, lifecycleScope, binding, images, screen, content::submit)
+        player.attach()
         binding.videoList.layoutManager = GridLayoutManager(this, 4).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int = adapter.getSpanSize(position)
@@ -69,174 +48,93 @@ class VideoPlaybackActivity : AppCompatActivity() {
         binding.videoList.adapter = adapter
         binding.swipeRefresh.setColorSchemeColors(ContextCompat.getColor(this, R.color.button_accent))
         binding.swipeRefresh.setProgressBackgroundColorSchemeColor(ContextCompat.getColor(this, R.color.page_background))
-        binding.swipeRefresh.setOnRefreshListener { refreshVideos() }
-        binding.tabNormalVideo.setOnClickListener { switchMode(PlaybackMode.NORMAL) }
-        binding.tabPhoto.setOnClickListener { switchMode(PlaybackMode.PHOTO) }
+        binding.swipeRefresh.setOnRefreshListener(content::refresh)
+        binding.tabNormalVideo.setOnClickListener { content.switchMode(PlaybackMode.NORMAL) }
+        binding.tabPhoto.setOnClickListener { content.switchMode(PlaybackMode.PHOTO) }
         binding.btnHome.setOnClickListener { finish() }
-        binding.btnRefresh.setOnClickListener { refreshVideos() }
+        binding.btnRefresh.setOnClickListener { content.refresh() }
         binding.btnSetting.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (playerController.showingPlayer) {
-                    playerController.showListMode(stopPlayback = true)
-                } else {
+                if (!screen.back()) {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
                 }
             }
         })
 
-        updateTabs()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                PlaybackCacheMaintainer.changes.collect { change ->
-                    if ((change == PlaybackChange.PHOTOS) == (playbackMode == PlaybackMode.PHOTO)) {
-                        contentLoader.cacheChanged()
+                images.start()
+                content.start()
+                try {
+                    var previous: PlaybackState? = null
+                    screen.state.collect { state ->
+                        if (previous?.mode != state.mode) updateTabs(state.mode)
+                        if (previous?.rows !== state.rows || previous == null) {
+                            if (state.rows == null) adapter.clear() else adapter.replaceAll(state.rows)
+                            binding.emptyText.visibility = if (state.rows?.items?.isEmpty() == true) View.VISIBLE else View.GONE
+                        }
+                        binding.swipeRefresh.isRefreshing = state.refreshing && state.player == null
+                        player.render(state)
+                        renderConfirmation(state.confirmation)
+                        state.notice?.let {
+                            Toast.makeText(this@VideoPlaybackActivity, it.text, Toast.LENGTH_SHORT).show()
+                            screen.shown(it)
+                        }
+                        previous = state
                     }
+                } finally {
+                    content.stop()
+                    images.stop()
+                    player.stop()
+                    renderConfirmation(null)
                 }
             }
         }
     }
 
-    override fun onDestroy() {
-        playbackScope.cancel()
-        deleteDialog?.dismiss()
-        binding.videoList.adapter = null
-        contentLoader.shutdown()
-        playerController.destroy()
-        super.onDestroy()
-    }
-
-    override fun onStart() {
-        super.onStart()
-        contentLoader.start()
-    }
-
-    override fun onStop() {
-        contentLoader.stop()
-        super.onStop()
-    }
-
     override fun onPause() {
-        playerController.pauseForLifecycle()
+        screen.pause()
+        player.exitPlayerImmersive()
         super.onPause()
     }
 
+    override fun onDestroy() {
+        binding.videoList.adapter = null
+        images.close()
+        player.destroy()
+        super.onDestroy()
+    }
+
     override fun finish() {
-        playerController.exitPlayerImmersive()
+        player.exitPlayerImmersive()
         super.finish()
     }
 
-    private fun refreshVideos() {
-        playerController.showListMode(stopPlayback = true)
-        binding.swipeRefresh.isRefreshing = true
-        playerController.clearSelection()
-        contentLoader.loadVideos(refresh = true)
-    }
-
-
-    private fun loadVideos() {
-        adapter.clear()
-        binding.emptyText.visibility = View.GONE
-        contentLoader.loadVideos()
-    }
-
-    private fun handleGroupsLoaded(groups: PlaybackRows?) {
-        binding.swipeRefresh.isRefreshing = false
-        if (groups == null) {
-            Toast.makeText(this, "读取失败，请稍后重试", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val empty = groups.items.isEmpty()
-        binding.emptyText.visibility = if (empty) View.VISIBLE else View.GONE
-        if (empty && !playerController.showingPlayer) playerController.stopCurrentPlaybackUi()
-        val current = playerController.currentVideo ?: return
-        groups.entries.firstOrNull { it.path == current.path }?.let { playerController.updateLock(current, it.locked) }
-    }
-
-    private fun toggleCurrentLock() {
-        val current = playerController.currentVideo ?: return
-        val lock = !playerController.currentLocked
-        playerController.editing = true
-        contentLoader.setLocked(current, lock) { success ->
-            if (success) {
-                playerController.updateLock(current, lock)
-                contentLoader.cacheChanged()
-            } else if (playbackMode == PlaybackMode.NORMAL) {
-                contentLoader.loadVideos(refresh = true)
-            }
-            playerController.editing = false
-            val message = when {
-                !success -> if (lock) "锁定失败，请检查存储设备" else "解锁失败，请检查存储设备"
-                lock -> "已锁定，循环录像不会覆盖此视频"
-                else -> "已解锁，此视频可被循环覆盖"
-            }
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun confirmDeleteCurrentVideo() {
-        val current = playerController.currentVideo
-        if (current == null) {
-            Toast.makeText(this, "无可删除的视频", Toast.LENGTH_SHORT).show()
-            return
-        }
-        playerController.pausePlayback()
-        deleteDialog = MaterialAlertDialogBuilder(this)
+    private fun renderConfirmation(request: DeleteConfirmation?) {
+        if (displayedRequest === request) return
+        displayedRequest = request
+        deleteDialog?.dismiss()
+        deleteDialog = if (request == null) null else MaterialAlertDialogBuilder(this)
             .setTitle("删除视频")
             .setMessage("确定删除当前视频？删除后无法恢复。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("删除") { _, _ -> deleteCurrentVideo(current) }
-            .setOnDismissListener { deleteDialog = null }
+            .setPositiveButton("删除") { _, _ -> content.submit(screen.confirmDelete(request)) }
+            .setOnDismissListener { screen.cancelDelete(request) }
             .show()
     }
 
-    private fun deleteCurrentVideo(file: File) {
-        playerController.editing = true
-        contentLoader.delete(file) { success ->
-            playerController.editing = false
-            Toast.makeText(this, if (success) "已删除" else "删除失败", Toast.LENGTH_SHORT).show()
-            if (success && file == playerController.currentVideo) {
-                playerController.clearSelection()
-                playerController.showListMode(stopPlayback = true)
-            }
-            if (success) contentLoader.cacheChanged() else contentLoader.loadVideos(refresh = true)
-        }
-    }
-
-    private fun switchMode(mode: PlaybackMode) {
-        if (playbackMode == mode) return
-        playbackMode = mode
-        updateTabs()
-        playerController.showListMode(stopPlayback = true)
-        playerController.clearSelection()
-        loadVideos()
-    }
-
-    private fun updateTabs() {
+    private fun updateTabs(mode: PlaybackMode) {
         val selectedBg = R.drawable.playback_tab_checked_bg
         val accent = ContextCompat.getColor(this, R.color.playback_accent)
         val normal = ContextCompat.getColor(this, R.color.text_secondary)
-
-        binding.tabNormalVideo.setBackgroundResource(if (playbackMode == PlaybackMode.NORMAL) selectedBg else 0)
-        binding.tabPhoto.setBackgroundResource(if (playbackMode == PlaybackMode.PHOTO) selectedBg else 0)
-        binding.tabNormalVideo.getChildAt(0)?.visibility = if (playbackMode == PlaybackMode.NORMAL) View.VISIBLE else View.INVISIBLE
-        binding.toolbarTitle.setTextColor(if (playbackMode == PlaybackMode.NORMAL) accent else normal)
-        binding.tabPhotoText.setTextColor(if (playbackMode == PlaybackMode.PHOTO) accent else normal)
-        binding.emptyText.text = when (playbackMode) {
-            PlaybackMode.NORMAL -> "暂无循环录像"
-            PlaybackMode.PHOTO -> "暂无图片"
-        }
-    }
-
-    private fun saveSnapshot() {
-        val video = playerController.currentVideo ?: return
-        binding.btnSnapshot.isEnabled = false
-        contentLoader.saveSnapshot(video, binding.videoFront.currentPosition) { success ->
-            binding.btnSnapshot.isEnabled = true
-            Toast.makeText(this, if (success) "截图已保存到图片" else "截图失败", Toast.LENGTH_SHORT).show()
-            if (success && playbackMode == PlaybackMode.PHOTO) contentLoader.cacheChanged()
-        }
+        val video = mode == PlaybackMode.NORMAL
+        binding.tabNormalVideo.setBackgroundResource(if (video) selectedBg else 0)
+        binding.tabPhoto.setBackgroundResource(if (video) 0 else selectedBg)
+        binding.tabNormalVideo.getChildAt(0)?.visibility = if (video) View.VISIBLE else View.INVISIBLE
+        binding.toolbarTitle.setTextColor(if (video) accent else normal)
+        binding.tabPhotoText.setTextColor(if (video) normal else accent)
+        binding.emptyText.text = if (video) "暂无循环录像" else "暂无图片"
     }
 }

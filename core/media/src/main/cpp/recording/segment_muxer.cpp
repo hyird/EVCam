@@ -98,10 +98,6 @@ void SegmentMuxer::configureNext(SegmentOptions options) {
     pending_ = std::move(options);
 }
 
-bool SegmentMuxer::usingDirectory(const std::string& directory) const {
-    std::scoped_lock guard(optionsMutex_);
-    return options_.directory == directory;
-}
 
 void SegmentMuxer::setThumbnail(std::vector<uint8_t> rgba) {
     std::scoped_lock lock(thumbnailMutex_);
@@ -110,9 +106,14 @@ void SegmentMuxer::setThumbnail(std::vector<uint8_t> rgba) {
 }
 
 void SegmentMuxer::report(WriterProgress& progress) const {
-    progress.written = written_.load();
-    progress.bytes = bytes_.load();
-    progress.segment = segment_.load();
+    {
+        std::scoped_lock guard(optionsMutex_);
+        progress.written = written_.load();
+        progress.bytes = bytes_.load();
+        progress.segment = segment_;
+        progress.destinationId = destinationId_;
+        progress.attemptId = options_.destinationId;
+    }
     progress.syncUs = syncUs_.load();
     progress.remainingMs = remainingMs_.load();
     progress.observedBytesPerSecond = observedBytesPerSecond_.load();
@@ -181,7 +182,7 @@ FinalizationResult SegmentMuxer::Segment::finalize() {
 
 std::unique_ptr<SegmentMuxer::Segment> SegmentMuxer::takeSegment(const QueuePeaks& peaks, bool rotating) {
     if (!active()) return {};
-    current_->number = segment_.load() + 1;
+    current_->number = segment_ + 1;
     current_->peaks = peaks;
     {
         std::scoped_lock lock(thumbnailMutex_);
@@ -226,7 +227,7 @@ bool SegmentMuxer::prepare(int64_t rawPtsUs, int bitrate, const QueuePeaks& peak
     const auto rate = active() ? observedRate(current_->bytes, rawPtsUs - current_->firstUs) : 0;
     const auto target = spaceTarget(std::max(initialBitrate_, bitrate), options_.segmentDurationMs,
                                     options_.reservedBytes, rate);
-    if (checkSpace(options_.directory, target, false)) return true;
+    if (checkSpace(options_.directory, target)) return true;
     int error = errno;
     if (error == ENOSPC && active() && sameVolume(current_->file.fd(), options_.directory)) {
         // The old track may still hold an unused KEEP_SIZE reservation. Only
@@ -236,7 +237,7 @@ bool SegmentMuxer::prepare(int64_t rawPtsUs, int bitrate, const QueuePeaks& peak
         finalizer_.finish(takeSegment(peaks, true));
         if (!checkFinalization()) return false;
         activity_.enter(Stage::Prepare);
-        if (checkSpace(options_.directory, target, false)) return true;
+        if (checkSpace(options_.directory, target)) return true;
         error = errno;
     }
     setError("Cannot reserve %lld bytes in %s: %s", static_cast<long long>(target),
@@ -328,9 +329,16 @@ bool SegmentMuxer::write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs
     segment.lastUs = rawPtsUs;
     segment.bytes += info.size;
     ++segment.samples;
-    bytes_ += info.size;
-    if (sample.action == SegmentTimeline::Action::Start && hasSamples()) ++segment_;
-    ++written_;
+    if (sample.action == SegmentTimeline::Action::Start) {
+        std::scoped_lock guard(optionsMutex_);
+        if (hasSamples()) ++segment_;
+        destinationId_ = options_.destinationId;
+        bytes_ += info.size;
+        ++written_;
+    } else {
+        bytes_ += info.size;
+        ++written_;
+    }
     if (segment.bytes - hintedBytes_ >= kWritebackStepBytes) {
         segment.file.hintWriteback(kWritebackStepBytes);
         hintedBytes_ = segment.bytes;

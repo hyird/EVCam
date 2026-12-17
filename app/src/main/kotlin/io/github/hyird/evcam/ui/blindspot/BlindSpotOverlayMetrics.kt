@@ -38,12 +38,9 @@ internal class BlindSpotOverlayMetrics(
         params: WindowManager.LayoutParams?,
         cameraIndex: Int,
         metricsView: TextView?,
-        fps: Float? = null,
     ) {
         params ?: return
-        val value = fps ?: sampleFps(cameraIndex) ?: return
-        metricsView?.text = String.format(Locale.US, "%dx%d\n%.1f fps", params.width, params.height, value)
-        logFpsIfNeeded(cameraIndex, value, params.width, params.height)
+        updateText(params.width, params.height, cameraIndex, metricsView)
     }
 
     fun updateText(

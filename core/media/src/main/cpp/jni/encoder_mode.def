@@ -1,0 +1,9 @@
+// Name, code, HEVC, dual encoder, constant bitrate.
+MODE(AVC_SINGLE_VBR, 0, false, false, false)
+MODE(AVC_SINGLE_CBR, 1, false, false, true)
+MODE(AVC_DUAL_VBR, 2, false, true, false)
+MODE(AVC_DUAL_CBR, 3, false, true, true)
+MODE(HEVC_SINGLE_VBR, 4, true, false, false)
+MODE(HEVC_SINGLE_CBR, 5, true, false, true)
+MODE(HEVC_DUAL_VBR, 6, true, true, false)
+MODE(HEVC_DUAL_CBR, 7, true, true, true)

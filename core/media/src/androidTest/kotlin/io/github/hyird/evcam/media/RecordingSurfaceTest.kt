@@ -14,7 +14,9 @@ import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.hyird.evcam.domain.settings.RecordingCodec
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.jni.GlesNative
+import io.github.hyird.evcam.media.jni.NativeCompositor
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
@@ -24,6 +26,7 @@ import io.github.hyird.evcam.media.recording.EncodingProfiles
 import io.github.hyird.evcam.media.recording.RecordingStage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -38,6 +41,17 @@ import kotlin.math.abs
 @RunWith(AndroidJUnit4::class)
 class RecordingSurfaceTest {
     private companion object { const val GOP_FRAMES = 30 }
+
+    @Test fun invalidBlindSpotCalibrationIsRejectedWithoutPoisoningLaterUpdates() {
+        val valid = SettingsSnapshot.Fisheye(enabled = true, blindSpotEnabled = true)
+        val bad = valid.blindSpotParams.toMutableList()
+        bad[bad.lastIndex] = bad.last().copy(fy = 0f)
+        NativeCompositor().use { native ->
+            check(native.isAvailable) { native.lastError() }
+            assertFalse(native.configure(valid.copy(blindSpotParams = bad)))
+            assertTrue(native.configure(valid))
+        }
+    }
 
     @Test fun changingInputKeepsPreviewLiveAndCaptureIntervalsIntact() {
         recordAndVerify(null)
@@ -124,13 +138,17 @@ class RecordingSurfaceTest {
             }
             check(GlesNative.setComposite(handle, preview.surface)) { GlesNative.getLastError() }
             expectPreview(Color.BLUE)
-            val started = GlesNative.startRecording(handle, output.absolutePath, 320, 240,
-                profile?.bitrate ?: 2_000_000, profile?.rateHint ?: 60, 60_000, 1_704_067_200_000L, 0,
-                profile?.codecName.orEmpty(), profile?.hevc ?: false, PlaybackCacheMaintainer.SegmentListener(context),
-                dual = profile != null, cbr = profile?.cbr ?: false)
+            val requested = profile ?: EncodingProfile(
+                codecName = "", hevc = false, hardware = false, dual = false,
+                width = 320, height = 240, rateHint = 60, bitrates = 2_000_000..2_000_000,
+            )
+            val stage = GlesNative.startRecording(
+                handle, output.absolutePath, requested, 60_000, 1_704_067_200_000L, 0,
+                PlaybackCacheMaintainer.SegmentListener(context),
+            )
             // Reported instance counts do not guarantee sufficient resources at runtime.
-            if (profile != null) assumeTrue(GlesNative.getLastError(), started)
-            check(started) { GlesNative.getLastError() }
+            if (profile != null) assumeTrue(GlesNative.getLastError(), stage != RecordingStage.CODEC)
+            check(stage == RecordingStage.NONE) { "$stage: ${GlesNative.getLastError()}" }
             val captures = mutableListOf<Long>()
             val gaps = listOf(0L, 17L, 80L, 31L, 125L)
             // A → B → A → B, then stop with the last group incomplete.

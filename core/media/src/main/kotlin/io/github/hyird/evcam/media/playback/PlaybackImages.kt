@@ -3,11 +3,15 @@ package io.github.hyird.evcam.media.playback
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.system.Os
+import io.github.hyird.evcam.domain.storage.PlaybackEdit
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import kotlinx.coroutines.CompletableDeferred
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -79,23 +83,43 @@ object PlaybackImages {
     }
 
     // The ordered edit queue owns snapshot naming and serialization with video deletion.
-    internal fun saveSnapshot(context: Context, video: File, positionMs: Int): Boolean = withImageIo(video) {
+    internal fun saveSnapshot(context: Context, roots: Array<String>, edit: PlaybackEdit.Snapshot): PlaybackEditResult {
+        val expected = edit.target
+        val current = NativePlayback.scan(roots, false, arrayOf(expected.path)).singleOrNull()
+            ?: return PlaybackEditResult.MISSING
+        if (current.identity != expected) return PlaybackEditResult.STALE
+        val video = File(expected.path)
+        val saved = withImageIo(video) {
+            FileInputStream(video).use { input ->
+                // A replacement between the scan and open must not supply the snapshot.
+                val file = Os.fstat(input.fd)
+                if (file.st_dev != expected.device || file.st_ino != expected.inode || file.st_size != expected.length ||
+                    file.st_mtim.tv_sec != expected.modifiedSeconds || file.st_mtim.tv_nsec != expected.modifiedNanos ||
+                    file.st_ctim.tv_sec != expected.changedSeconds || file.st_ctim.tv_nsec != expected.changedNanos
+                ) return PlaybackEditResult.STALE
+                saveFrame(context, input, edit.positionMs)
+            }
+        }
+        return if (saved) PlaybackEditResult.APPLIED else PlaybackEditResult.IO
+    }
+
+    private fun saveFrame(context: Context, input: FileInputStream, positionMs: Int): Boolean {
         val directory = StoragePathHelper.photoDir(context).toPath()
         val stem = timestamp.format(LocalDateTime.now()) + "_snapshot"
         var target = directory.resolve("$stem.jpg")
         var index = 0
         while (Files.exists(target, NOFOLLOW_LINKS)) {
-            if (++index > 999) return@withImageIo false
+            if (++index > 999) return false
             target = directory.resolve(String.format(Locale.US, "%s_%03d.jpg", stem, index))
         }
         val retriever = MediaMetadataRetriever()
         val frame = try {
-            retriever.setDataSource(video.absolutePath)
+            retriever.setDataSource(input.fd)
             retriever.getFrameAtTime(positionMs.coerceAtLeast(0) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
         } finally {
             retriever.release()
         }
-        saveJpeg(frame ?: return@withImageIo false, target, 95)
+        return saveJpeg(frame ?: return false, target, 95)
     }
 
     private inline fun withImageIo(video: File, action: () -> Boolean): Boolean = try {

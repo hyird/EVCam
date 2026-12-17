@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -19,6 +18,7 @@ import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.service.CameraServiceCommands
 import io.github.hyird.evcam.service.CameraServiceUiApi
 import io.github.hyird.evcam.service.keepalive.ManualExit
+import io.github.hyird.evcam.ui.padForSystemBars
 import io.github.hyird.evcam.ui.playback.VideoPlaybackActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -49,11 +49,7 @@ class MainActivity : AppCompatActivity() {
             if (it.isInMultiWindowMode) smallWindowGuard.closeIfLaunchedInSmallWindow("multi-window")
         }
         binding = ActivityMainBinding.inflate(layoutInflater)
-        binding.root.setOnApplyWindowInsetsListener { view, insets ->
-            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-            insets
-        }
+        binding.root.padForSystemBars()
         setContentView(binding.root)
         previewBinder = MainPreviewBinder(binding) { service }
         recordingUi = MainRecordingUiController(binding, lifecycleScope)

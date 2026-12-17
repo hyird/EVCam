@@ -4,7 +4,6 @@
 #include "gl.h"
 
 #include <cinttypes>
-#include <utility>
 
 namespace evcam {
 namespace {
@@ -92,7 +91,7 @@ void PreviewContext::viewport(int32_t width, int32_t height) {
 }
 
 PreviewOutput::~PreviewOutput() {
-    dropSurface();
+    detach();
 }
 
 void PreviewOutput::dropSurface() {
@@ -105,6 +104,7 @@ void PreviewOutput::dropSurface() {
 void PreviewOutput::detach() {
     if (!window_) return;
     dropSurface();
+    context_->outputs_.lost(bit_, false);
     window_.reset();
     context_ = nullptr;
     retry_ = {};
@@ -112,27 +112,36 @@ void PreviewOutput::detach() {
     timing_ = {};
 }
 
-bool PreviewOutput::replace(PreviewContext& context, ANativeWindow* window) {
+bool PreviewOutput::bind(PreviewContext& context, unsigned bit, ANativeWindow* window) {
     if (!window) {
         detach();
         return true;
     }
-    if (window_.get() == window && surface_ != EGL_NO_SURFACE) return true;
-    // Keep the previous target usable if the new BufferQueue cannot connect.
-    const EGLSurface surface = eglCreateWindowSurface(context.display(), context.config(), window, nullptr);
-    if (surface == EGL_NO_SURFACE) return eglFailure("eglCreateWindowSurface");
-    auto retained = retainWindow(window);
-    detach();
+    if (window_.get() == window) return true;
+    if (!context.outputs_.bind(bit)) {
+        setError("Preview output 0x%x already bound; detach before replacement", bit);
+        return false;
+    }
+    surface_ = eglCreateWindowSurface(context.display(), context.config(), window, nullptr);
+    if (surface_ == EGL_NO_SURFACE) {
+        context.outputs_.lost(bit, false);
+        return eglFailure("eglCreateWindowSurface");
+    }
     context_ = &context;
-    window_ = std::move(retained);
-    surface_ = surface;
+    bit_ = bit;
+    window_ = retainWindow(window);
     return true;
 }
 
 bool PreviewOutput::failed() {
     dropSurface();
     backoff_ = {};
-    if (!retry_.failed(Clock::now())) detach();
+    if (retry_.failed(Clock::now())) {
+        context_->outputs_.lost(bit_, true);
+    } else {
+        logWarn("Preview output 0x%x exhausted surface retries; detaching", bit_);
+        detach();
+    }
     return false;
 }
 
@@ -183,10 +192,7 @@ bool PreviewOutput::begin() {
             return failed();
         }
     }
-    if (width <= 0 || height <= 0) {
-        timing_.skip();
-        return false;
-    }
+    if (width <= 0 || height <= 0) return failed();
     context_->viewport(width, height);
     return true;
 }
@@ -207,6 +213,7 @@ bool PreviewOutput::swap(int slot, bool secondary, bool online) {
         previewSurfaceFailure("eglSwapBuffers");
         return failed();
     }
+    context_->outputs_.presented(bit_);
     retry_.presented();
     if (slot >= 0 && online) {
         const auto transition = backoff_.presented(end, elapsed);

@@ -44,8 +44,7 @@ internal object CameraServiceCommands {
     }
 
     fun stop(context: Context) {
-        ManualExit.mark(context)
-        context.stopService(serviceIntent(context))
+        ManualExit.mark(context) { context.stopService(serviceIntent(context)) }
     }
 
     fun toggleRecording(context: Context) = send(context, CameraCommand.ToggleRecording)

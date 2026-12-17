@@ -33,17 +33,27 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         subtitle: String,
         subtitleEndPaddingDp: Int = 12,
         useWeight: Boolean = true
-    ): LinearLayout = LinearLayout(activity).apply {
-        orientation = LinearLayout.VERTICAL
+    ): CardTexts = CardTexts(title, subtitle, subtitleEndPaddingDp).apply {
         layoutParams = if (useWeight) {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         } else {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        addView(cardTitle(title))
-        addView(cardSubtitle(subtitle).apply {
-            setPadding(0, dp(8), dp(subtitleEndPaddingDp), 0)
-        })
+    }
+
+    inner class CardTexts internal constructor(
+        title: String,
+        subtitle: String,
+        endPadding: Int,
+    ) : LinearLayout(activity) {
+        val subtitleView = cardSubtitle(subtitle)
+
+        init {
+            orientation = VERTICAL
+            addView(cardTitle(title))
+            subtitleView.setPadding(0, dp(8), dp(endPadding), 0)
+            addView(subtitleView)
+        }
     }
 
     fun cardTitle(title: String) = TextView(activity).apply {
@@ -62,7 +72,10 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         setTextColor(ContextCompat.getColor(activity, R.color.settings_title_secondary))
     }
 
-    fun cardRow(bottomMarginDp: Int = 16, onClick: (() -> Unit)? = null): LinearLayout = LinearLayout(activity).apply {
+    fun cardRow(bottomMarginDp: Int = 16, onClick: (() -> Unit)? = null): LinearLayout =
+        LinearLayout(activity).apply { styleRow(bottomMarginDp, onClick) }
+
+    private fun LinearLayout.styleRow(bottomMarginDp: Int = 16, onClick: (() -> Unit)? = null) {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(32), dp(24), dp(32), dp(24))
@@ -138,15 +151,19 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         checked: Boolean,
         enabled: Boolean = true,
         onCheckedChange: (Boolean) -> Unit
-    ): View {
-        val row = cardRow().apply {
-            alpha = if (enabled) 1f else 0.5f
+    ): SwitchCard = SwitchCard(title, subtitle, settingSwitch(checked, enabled, onCheckedChange))
+
+    inner class SwitchCard internal constructor(
+        title: String,
+        subtitle: String,
+        val toggle: CheckedTextView,
+    ) : LinearLayout(activity) {
+        init {
+            styleRow()
+            alpha = if (toggle.isEnabled) 1f else 0.5f
+            addView(cardTexts(title, subtitle))
+            addView(toggle)
         }
-        val texts = cardTexts(title, subtitle)
-        val switch = settingSwitch(checked, enabled, onCheckedChange)
-        row.addView(texts)
-        row.addView(switch)
-        return row
     }
 
     fun settingSwitch(
@@ -164,10 +181,44 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         alpha = if (enabled) 1f else 0.45f
         setOnClickListener {
             if (!isEnabled) return@setOnClickListener
-            isChecked = !isChecked
-            onCheckedChange(isChecked)
+            onCheckedChange(!isChecked)
         }
     }
+
+    internal fun addToggle(parent: LinearLayout, label: String, onChanged: (Boolean) -> Unit): CheckedTextView {
+        val row = switchRow()
+        row.addView(parameterLabel(label))
+        val toggle = settingSwitch(false, onCheckedChange = onChanged)
+        row.addView(toggle)
+        parent.addView(row)
+        return toggle
+    }
+
+    internal fun parameterLabel(label: String) = TextView(activity).apply {
+        text = label
+        textSize = 16f
+        setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
+    internal fun addCameraHeader(parent: LinearLayout, onReset: () -> Unit, onPreview: () -> Unit): TextView {
+        val row = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        val label = parameterLabel("").apply { typeface = Typeface.DEFAULT_BOLD }
+        row.addView(label)
+        row.addView(actionButton("重置", onReset, minWidthDp = 96, minHeightDp = 64),
+            LinearLayout.LayoutParams(dp(96), dp(64)).apply { marginEnd = dp(12) })
+        row.addView(actionButton("预览", onPreview, minWidthDp = 96, minHeightDp = 64),
+            LinearLayout.LayoutParams(dp(96), dp(64)))
+        parent.addView(row)
+        return label
+    }
+
+    internal fun parameterButton(label: String, onClick: () -> Unit): View =
+        actionButton(label, onClick, minWidthDp = 220, minHeightDp = 80).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(80)).apply {
+                setMargins(0, dp(8), 0, dp(8))
+            }
+        }
 
     fun styleCheckBox(checkBox: CheckBox): CheckBox = checkBox.apply {
         textSize = 20f
@@ -215,7 +266,7 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         onSelected: (Int) -> Unit,
         canSelect: ((Int) -> Boolean)? = null,
         widthDp: Int? = null,
-    ): View = DropdownFieldView(title, labels, selectedIndex, onSelected, canSelect).apply {
+    ): DropdownFieldView = DropdownFieldView(title, labels, selectedIndex, onSelected, canSelect).apply {
         layoutParams = if (widthDp == null) {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         } else {
@@ -223,7 +274,7 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
         }
     }
 
-    private inner class DropdownFieldView(
+    inner class DropdownFieldView internal constructor(
         private val title: String,
         private val labels: List<String>,
         selectedIndex: Int,
@@ -232,6 +283,7 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
     ) : LinearLayout(activity) {
         private val labelView = TextView(activity)
         private val chevronView = ImageView(activity)
+        private var choices: AlertDialog? = null
         private var currentIndex = selectedIndex.coerceIn(0, labels.lastIndex.coerceAtLeast(0))
 
         init {
@@ -265,24 +317,37 @@ class SettingsCardFactory(private val activity: SettingsActivity) {
             setOnClickListener { showChoices() }
         }
 
+        fun select(index: Int) {
+            if (index == currentIndex) return
+            currentIndex = index
+            labelView.text = labels.getOrNull(index)
+            choices?.listView?.setItemChecked(index, true)
+        }
+
+        override fun onDetachedFromWindow() {
+            choices?.dismiss()
+            choices = null
+            super.onDetachedFromWindow()
+        }
+
         private fun showChoices() {
-            if (labels.isEmpty()) return
-            MaterialAlertDialogBuilder(activity)
+            if (labels.isEmpty() || choices != null || !isAttachedToWindow) return
+            choices = MaterialAlertDialogBuilder(activity)
                 .setTitle(title)
                 .setSingleChoiceItems(labels.toTypedArray(), currentIndex) { dialog, index ->
+                    if (dialog !== choices || !isAttachedToWindow) return@setSingleChoiceItems
                     if (index != currentIndex) {
                         if (canSelect?.invoke(index) == false) {
                             // The list has already moved its check mark before calling us.
-                            (dialog as AlertDialog).listView.setItemChecked(currentIndex, true)
+                            choices?.listView?.setItemChecked(currentIndex, true)
                             return@setSingleChoiceItems
                         }
-                        currentIndex = index
-                        labelView.text = labels[index]
                         onSelected(index)
                     }
                     dialog.dismiss()
                 }
                 .setNegativeButton("取消", null)
+                .setOnDismissListener { if (choices === it) choices = null }
                 .show()
         }
     }

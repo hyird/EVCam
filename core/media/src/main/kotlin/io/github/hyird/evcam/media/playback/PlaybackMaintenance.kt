@@ -1,5 +1,6 @@
 package io.github.hyird.evcam.media.playback
 
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -27,13 +28,13 @@ internal class PlaybackRequests(
         }
     }
 
-    suspend fun edit(apply: () -> Boolean): Boolean {
-        if (!permits.tryAcquire()) return false
+    suspend fun edit(apply: () -> PlaybackEditResult): PlaybackEditResult {
+        if (!permits.tryAcquire()) return PlaybackEditResult.IO
         // A cancelled await detaches the UI without cancelling the write or releasing
         // its slot early. The process job captures no Activity or result listener.
         return process.async(index) {
             try {
-                attempt(false, apply)
+                attempt(PlaybackEditResult.IO, apply)
             } finally {
                 permits.release()
             }
@@ -52,7 +53,7 @@ internal class PlaybackRequests(
 
 /** Only scheduling state crosses threads. Neither volume discovery nor JNI runs under this monitor. */
 internal class PlaybackMaintenance {
-    enum class Refresh { PERIODIC, RECOVERY }
+    enum class Refresh { PERIODIC, INDEX, RECOVERY }
 
     private val recording = MutableStateFlow(false)
     var recordingActive: Boolean
@@ -105,7 +106,7 @@ internal class PlaybackMaintenance {
     @Synchronized fun requestRefresh(reason: Refresh, nowMs: Long): Boolean {
         if (reason == Refresh.PERIODIC && !canRefresh(nowMs)) return false
         val enqueue = queuedRefresh == null
-        if (enqueue || reason == Refresh.RECOVERY) queuedRefresh = reason
+        if (enqueue || reason == Refresh.RECOVERY || queuedRefresh == Refresh.PERIODIC) queuedRefresh = reason
         return enqueue
     }
 

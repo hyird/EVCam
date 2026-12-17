@@ -170,7 +170,8 @@ writer::Publication repair(const StagedVideo& file, const mp4::Layout& layout, u
     return temporary.publish();
 }
 
-void recoverOne(const StagedVideo& file) {
+void recoverOne(const StagedVideo& candidate) {
+    auto file = candidate;
     const auto started = std::chrono::steady_clock::now();
     const auto layout = mp4::inspect(file.source, file.original.st_size, Pause::active);
     if (Pause::active()) return;
@@ -198,6 +199,7 @@ void recoverOne(const StagedVideo& file) {
         return;
     }
     const bool indexed = status == writer::RecoveryRead::Ready;
+    if (indexed) file.journal = &info;
 
     writer::Publication result{"no-valid-samples", EBADMSG};
     const char* mode = "none";
@@ -218,7 +220,7 @@ void recoverOne(const StagedVideo& file) {
         if (layout.complete && prefix->matches(layout.samples)) {
             mode = "direct";
             result = file.publish(file.source);
-        } else if (prefix->count || indexed) {
+        } else if (!file.pending && (prefix->count || indexed)) {
             mode = prefix->count ? "extract_remux" : "index_replay";
             result = repair(file, layout, prefix->count, index, header, samples);
         }
@@ -229,13 +231,6 @@ void recoverOne(const StagedVideo& file) {
                 " op=%s renameat2Errno=%d linkatErrno=%d",
                 file.name.c_str(), mode, static_cast<int64_t>(file.original.st_size >> 10),
                 samples, indexed ? 1 : 0, elapsedMs, result.operation, result.renameError, result.linkError);
-        if (indexed) {
-            struct stat current{};
-            // 重封装发布后原片若仍在（删除失败或已被替换），必须给它保留索引。
-            if (fstatat(file.directory, (file.name + ".recording").c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0 &&
-                errno == ENOENT && writer::sameFile(file.directory, sidecar.c_str(), info, 1, info.st_size))
-                unlinkat(file.directory, sidecar.c_str(), 0);
-        }
     } else if (!Pause::active() && result.error != ECANCELED) {
         logWarn("Recovery failed %s mode=%s size=%" PRId64 "KB layoutSamples=%u samples=%u indexed=%d elapsed=%" PRId64
                 "ms op=%s errno=%d renameat2Errno=%d linkatErrno=%d",

@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -25,10 +26,11 @@ internal class CameraSlot(
     private var transition: Job? = null
     private var camera = 0L
     val monitor = InputMonitor()
-    private var advertisedFps = 0
+    private var activePlan: CapturePlan? = null
+    private var timedOut: CaptureFormat? = null
     val live get() = monitor.live
     val fps get() = monitor.fps
-    val rateHint get() = monitor.rateHint(advertisedFps)
+    val rateHint get() = monitor.rateHint(activePlan?.rateHint ?: 0)
     var unsupportedSize: Size? = null
         private set
 
@@ -42,6 +44,7 @@ internal class CameraSlot(
             val firstFrame = !monitor.live && !monitor.confirming
             val change = monitor.observe(now, metrics.online(index), latched)
             if (change == InputChange.Reconnect || change == InputChange.FirstFrameTimeout) {
+                if (change == InputChange.FirstFrameTimeout) timedOut = activePlan?.format
                 transition = control.launch { releaseCamera() }
             } else if (firstFrame && monitor.live) {
                 AppLog.perf(TAG, "firstFrame", now - monitor.openedAt, "${spec.name}/${spec.cameraId}")
@@ -62,8 +65,8 @@ internal class CameraSlot(
     }
 
     private suspend fun open(manager: CameraManager, requestedSize: Size) {
-        val inputConfig = try {
-            withContext(hardware) { CameraDeviceCapabilities.input(manager, spec.cameraId, requestedSize) }
+        val plans = try {
+            withContext(hardware) { CameraDeviceCapabilities.inputs(manager, spec.cameraId, requestedSize, timedOut) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: CameraAccessException) {
@@ -73,7 +76,7 @@ internal class CameraSlot(
             AppLog.w(TAG, "Cannot query ${spec.name}/${spec.cameraId}: ${error.message}")
             return
         }
-        if (inputConfig == null) {
+        if (plans.isEmpty()) {
             unsupportedSize = requestedSize
             AppLog.w(TAG, "${spec.name}/${spec.cameraId} does not support $requestedSize")
             return
@@ -81,30 +84,17 @@ internal class CameraSlot(
         unsupportedSize = null
         val openStartedMs = SystemClock.elapsedRealtime()
         try {
-            withContext(hardware) {
-                // Record ownership before the cancellable dispatch back. close() joins
-                // this job and must see even a handle returned during cancellation.
-                camera = compositor.openCameraInput(
-                    index,
-                    spec.cameraId,
-                    requestedSize.width,
-                    requestedSize.height,
-                    inputConfig.minFps,
-                    inputConfig.maxFps,
-                )
-                if (camera == 0L) {
-                    AppLog.e(TAG, "Cannot open ${spec.name}/${spec.cameraId}: ${compositor.lastError()}")
+            val opened = withContext(hardware) {
+                plans.firstOrNull { plan ->
+                    ensureActive()
+                    // Store ownership before the cancellable dispatch back. close() joins this job.
+                    camera = compositor.openCameraInput(index, plan)
+                    if (camera == 0L) AppLog.w(TAG, "Cannot open ${spec.name} $plan: ${compositor.lastError()}")
+                    camera != 0L
                 }
-            }
-            if (camera != 0L) {
-                advertisedFps = inputConfig.rateHint
-                AppLog.perf(
-                    TAG,
-                    "openCamera",
-                    SystemClock.elapsedRealtime() - openStartedMs,
-                    "${spec.name}/${spec.cameraId} size=$requestedSize fps=${inputConfig.minFps}-${inputConfig.maxFps}",
-                )
-            }
+            } ?: return
+            activePlan = opened
+            AppLog.perf(TAG, "openCamera", SystemClock.elapsedRealtime() - openStartedMs, "${spec.name} $opened")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: RuntimeException) {
@@ -123,7 +113,7 @@ internal class CameraSlot(
         if (active == 0L) return
         withContext(NonCancellable) {
             camera = 0L
-            advertisedFps = 0
+            activePlan = null
             withContext(hardware) { compositor.closeCameraInput(index, active) }
         }
     }

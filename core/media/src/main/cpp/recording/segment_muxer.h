@@ -35,7 +35,6 @@ public:
     bool finish(const QueuePeaks& peaks);
 
     void configureNext(SegmentOptions options);
-    bool usingDirectory(const std::string& directory) const;
     bool takeThumbnailRequest() { return wantThumbnail_.exchange(false, std::memory_order_acq_rel); }
     void setThumbnail(std::vector<uint8_t> rgba);
     bool hasSamples() const { return written_.load() != 0; }
@@ -56,7 +55,9 @@ private:
     std::mutex thumbnailMutex_;
     std::vector<uint8_t> thumbnail_;
     std::atomic<int64_t> written_{0}, bytes_{0}, lastWrittenPtsUs_{-1};
-    std::atomic<int> segment_{0};
+    // Only rotation and reporting need to agree on the segment/destination pair.
+    int segment_ = 0;
+    int64_t destinationId_ = -1;
     std::atomic<int64_t> syncUs_{0}, remainingMs_{-1}, observedBytesPerSecond_{0};
 
     SegmentTimeline timeline_;

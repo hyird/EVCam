@@ -32,37 +32,29 @@ internal class PlaybackPlayerChrome(
             playerTitleBar.animate().cancel()
             btnSnapshot.animate().cancel()
             controlsLayout.animate().cancel()
-            toolbar.animate().cancel()
-            btnRefresh.animate().cancel()
-            btnSetting.animate().cancel()
-            contentLayout.animate().cancel()
+            library.animate().cancel()
         }
         exitPlayerImmersive()
     }
 
-    fun showListMode(stopPlayback: Boolean, animate: Boolean = true, stopPlaybackUi: () -> Unit) {
+    fun showListMode() {
         val wasShowingPlayer = isShowingPlayer
         isShowingPlayer = false
         binding.swipeRefresh.isEnabled = true
 
-        val listChrome = listOf(binding.toolbar, binding.btnRefresh, binding.btnSetting, binding.contentLayout)
-        listChrome.forEach {
-            it.animate().cancel()
-            it.visibility = View.VISIBLE
-        }
-        binding.listContainer.visibility = View.VISIBLE
+        val library = binding.library
+        library.animate().cancel()
+        library.visibility = View.VISIBLE
 
-        if (animate && wasShowingPlayer && binding.previewContainer.visibility == View.VISIBLE) {
+        if (wasShowingPlayer && binding.previewContainer.visibility == View.VISIBLE) {
             setPlayerImmersive(false)
-            listChrome.forEach {
-                it.alpha = 0f
-                it.animate()
-                    .alpha(1f)
-                    .setStartDelay(90L)
-                    .setDuration(300L)
-                    .setInterpolator(playerUiInterpolator)
-                    .start()
-            }
+            library.alpha = 0f
+            library.animate()
+                .alpha(1f)
+                .setStartDelay(90L)
+                .setDuration(300L)
+                .setInterpolator(playerUiInterpolator)
+                .start()
             binding.previewContainer.animate().cancel()
             binding.previewContainer.animate()
                 .alpha(0f)
@@ -77,15 +69,13 @@ internal class PlaybackPlayerChrome(
                     binding.previewContainer.scaleY = 1f
                     setPlayerUiVisible(visible = false, animate = false, photoMode = false)
                     exitPlayerImmersive()
-                    if (stopPlayback) stopPlaybackUi()
                 }
                 .start()
             return
         }
 
         exitPlayerImmersive()
-        if (stopPlayback) stopPlaybackUi()
-        listChrome.forEach { it.alpha = 1f }
+        library.alpha = 1f
         binding.previewContainer.visibility = View.GONE
         binding.previewContainer.alpha = 1f
         binding.previewContainer.scaleX = 1f
@@ -98,8 +88,7 @@ internal class PlaybackPlayerChrome(
         setPlayerImmersive(false)
         binding.swipeRefresh.isRefreshing = false
         binding.swipeRefresh.isEnabled = false
-        val listChrome = listOf(binding.toolbar, binding.btnRefresh, binding.btnSetting, binding.contentLayout)
-        listChrome.forEach { it.animate().cancel() }
+        binding.library.animate().cancel()
         binding.previewContainer.visibility = View.VISIBLE
         binding.previewContainer.bringToFront()
         binding.previewContainer.alpha = 0f
@@ -115,10 +104,8 @@ internal class PlaybackPlayerChrome(
             .setInterpolator(playerUiInterpolator)
             .withEndAction {
                 if (isShowingPlayer) {
-                    listChrome.forEach {
-                        it.visibility = View.GONE
-                        it.alpha = 1f
-                    }
+                    binding.library.visibility = View.GONE
+                    binding.library.alpha = 1f
                 }
             }
             .start()

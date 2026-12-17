@@ -37,11 +37,11 @@ const char* childName(const std::string& root, const std::string& path) {
 }
 
 void appendFile(std::vector<PlaybackFile>& files, const std::string& root, int fd,
-                const char* name, bool photo) {
+                const struct stat& directory, const char* name, bool photo) {
     struct stat info;
     if (!validName(name, photo) || !readable(fd, name, info)) return;
     PlaybackFile file{std::string(name, View(name).rfind('.')), root + '/' + name,
-                      info.st_size, modified(info), {}};
+                      storage::identityOf(directory, info), {}};
     if (!photo) {
         file.locked = storage::protectedVideo(fd, name);
         const auto sidecar = file.key + ".jpg";
@@ -54,15 +54,15 @@ void appendFile(std::vector<PlaybackFile>& files, const std::string& root, int f
 }
 
 template <class Mutate>
-bool mutateVideo(const std::vector<std::string>& directories, const std::string& path, Mutate mutate) {
+PlaybackEditResult mutateVideo(const std::vector<std::string>& directories, const std::string& path,
+                               Mutate mutate) {
     for (const auto& root : directories) {
         if (!root.ends_with(kRecordingDirectory)) continue;
         const auto* name = childName(root, path);
         if (!name || !validName(name, false)) continue;
-        auto dir = openDirectory(root);
-        return dir && mutate(dirfd(dir.get()), name);
+        return mutate(root, name);
     }
-    return false;
+    return PlaybackEditResult::Stale;
 }
 
 }  // namespace
@@ -94,12 +94,14 @@ std::vector<PlaybackFile> scanPlayback(const std::vector<std::string>& directori
         auto dir = openDirectory(scan.root);
         if (!dir) return;
         const int fd = dirfd(dir.get());
+        struct stat directory;
+        if (fstat(fd, &directory) != 0) return;
         if (selection) {
             scan.files.reserve(scan.names.size());
-            for (const auto* name : scan.names) appendFile(scan.files, scan.root, fd, name, photos);
+            for (const auto* name : scan.names) appendFile(scan.files, scan.root, fd, directory, name, photos);
         } else {
             while (const auto* item = readdir(dir.get()))
-                appendFile(scan.files, scan.root, fd, item->d_name, photos);
+                appendFile(scan.files, scan.root, fd, directory, item->d_name, photos);
         }
     });
     // Keep the original directory order irrespective of worker completion order.
@@ -119,13 +121,17 @@ std::vector<PlaybackFile> scanPlayback(const std::vector<std::string>& directori
     return files;
 }
 
-bool deletePlaybackVideo(const std::vector<std::string>& directories, const std::string& path) {
-    return mutateVideo(directories, path, storage::deleteVideo);
+PlaybackEditResult deletePlaybackVideo(const std::vector<std::string>& directories, const std::string& path,
+                                       const PlaybackIdentity& expected) {
+    return mutateVideo(directories, path, [&](const std::string& root, const char* name) {
+        return storage::deleteVideo(root, name, expected);
+    });
 }
 
-bool lockPlaybackVideo(const std::vector<std::string>& directories, const std::string& path, bool locked) {
-    return mutateVideo(directories, path, [locked](int fd, const char* name) {
-        return storage::setLocked(fd, name, locked);
+PlaybackEditResult lockPlaybackVideo(const std::vector<std::string>& directories, const std::string& path,
+                                     const PlaybackIdentity& expected, bool locked) {
+    return mutateVideo(directories, path, [&](const std::string& root, const char* name) {
+        return storage::setLocked(root, name, expected, locked);
     });
 }
 
@@ -139,29 +145,81 @@ void visitStaging(const std::vector<std::string>& directories, void (*visit)(con
         // Publishing mutates this directory. Collect only eligible staging
         // names before visiting so renames cannot disturb an ongoing readdir.
         std::vector<std::string> candidates;
-        while (const auto* item = readdir(dir.get())) {
+        for (;;) {
             if (recovery::Pause::active()) return;
-            View name(item->d_name);
-            if (!name.ends_with(kStagingExtension)) continue;
-            name.remove_suffix(kStagingExtension.size());
-            if (validName(name, false)) candidates.emplace_back(name);
+            errno = 0;
+            const auto* item = readdir(dir.get());
+            if (!item) break;
+            const View path(item->d_name);
+            const auto end = path.find(".mp4.");
+            if (end == View::npos || !validName(path.substr(0, end + 4), false)) continue;
+            const auto suffix = path.substr(end + 4);
+            if (suffix == kStagingExtension || suffix.starts_with(writer::kIntent)) candidates.emplace_back(path);
         }
-        for (const auto& target : candidates) {
+        // 不完整的目录快照可能遗漏已安装的后缀目标，不能据此再次发布原片。
+        if (errno) continue;
+        std::sort(candidates.begin(), candidates.end());
+        for (size_t i = 0; i < candidates.size();) {
             if (recovery::Pause::active()) return;
-            const auto staging = target + ".recording";
-            // 兼容发布在排他创建和重命名之间断电，可能留下空的常规文件。
-            struct stat staged, placeholder;
-            const bool occupied = fstatat(fd, target.c_str(), &placeholder, AT_SYMLINK_NOFOLLOW) == 0;
-            if (occupied) {
-                if (!S_ISREG(placeholder.st_mode) || placeholder.st_nlink != 1 || placeholder.st_size != 0) continue;
-            } else if (errno != ENOENT) continue;
-            storage::StagingClaim claim(root + '/' + target);
-            if (!claim || !readable(fd, staging.c_str(), staged)) continue;
-            recovery::Descriptor source(openat(fd, staging.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+            const auto& first = candidates[i++];
+            const auto name = first.substr(0, first.find(".mp4.") + 4);
+            const auto staging = name + ".recording";
+            // 同一原名的 .publish.* 排在 .recording 前。只处理一次；冲突意图不猜测。
+            const auto begin = i;
+            while (i < candidates.size() && candidates[i].starts_with(name)) ++i;
+            if (i > begin && (i != begin + 1 || candidates[begin] != staging)) continue;
+            storage::StagingClaim claim(root + '/' + name);
+            if (!claim) continue;
+            writer::PendingInstall pending;
+            bool installed = false;
+            if (first != staging) {
+                const auto state = writer::reopen(fd, name, first, pending);
+                if (state == writer::PendingState::Deferred) continue;
+                installed = state == writer::PendingState::VerifyTarget;
+            }
+            struct stat staged{}, placeholder{};
+            bool occupied = false;
+            if (!installed) {
+                occupied = fstatat(fd, name.c_str(), &placeholder, AT_SYMLINK_NOFOLLOW) == 0;
+                if (occupied) {
+                    if (!S_ISREG(placeholder.st_mode)) continue;
+                    if (placeholder.st_nlink == 2 && placeholder.st_size > 0 &&
+                        writer::matches(fd, staging.c_str(), placeholder, 2)) {
+                        // 旧版本 linkat 留下的唯一可证明配对：同目录、同原名、无第三条链接。
+                        pending = {name, staging, {}, placeholder};
+                        installed = true;
+                    } else if (placeholder.st_nlink != 1 || placeholder.st_size != 0) continue;
+                } else if (errno != ENOENT) continue;
+                if (!installed && !readable(fd, staging.c_str(), staged)) continue;
+                if (occupied && !installed && first == staging) {
+                    // 仅空占位允许改用后缀。目录快照到取得原名之间，另一恢复者
+                    // 可能已安装重封装输出却未清除原片；此时不能再分配新后缀。
+                    auto prefix = name;
+                    prefix += writer::kIntent;
+                    rewinddir(dir.get());
+                    bool clear = false;
+                    for (;;) {
+                        if (recovery::Pause::active()) return;
+                        errno = 0;
+                        const auto* item = readdir(dir.get());
+                        if (!item) {
+                            clear = errno == 0;
+                            break;
+                        }
+                        if (View(item->d_name).starts_with(prefix)) break;
+                    }
+                    if (!clear) continue;
+                }
+            }
+            if (installed) staged = pending.ready;
+            const auto& input = installed ? pending.target : staging;
+            recovery::Descriptor source(openat(fd, input.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
             if (source.fd < 0) continue;
-            struct stat opened;
-            if (fstat(source.fd, &opened) == 0 && writer::unchanged(staged, opened) && !recovery::Pause::active())
-                visit({fd, source.fd, target, staged, root, occupied ? &placeholder : nullptr});
+            struct stat opened{};
+            if (fstat(source.fd, &opened) == 0 && writer::unchanged(staged, opened) &&
+                staged.st_nlink == opened.st_nlink && !recovery::Pause::active())
+                visit({fd, source.fd, name, staged, root, occupied && !installed ? &placeholder : nullptr,
+                       installed ? &pending : nullptr});
         }
     }
 }

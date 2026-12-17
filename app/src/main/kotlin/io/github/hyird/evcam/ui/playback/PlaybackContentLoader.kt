@@ -1,63 +1,65 @@
 package io.github.hyird.evcam.ui.playback
 
 import android.content.Context
+import io.github.hyird.evcam.domain.storage.PlaybackEdit
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.playback.PlaybackChange
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 internal class PlaybackContentLoader(
     context: Context,
     private val scope: CoroutineScope,
-    private val adapter: VideoPlaybackAdapter,
-    private val playbackMode: () -> PlaybackMode,
-    private val onGroupsLoaded: (PlaybackRows?) -> Unit,
+    private val screen: PlaybackScreen,
 ) {
     private val app = context.applicationContext
     private val loads = PlaybackLoads(::loadRows)
     private var read: Job? = null
     private var listing: PlaybackCacheMaintainer.Listing? = null
-    private var displayed: PlaybackRows? = null
-    private val started = MutableStateFlow(false)
-    val images = PlaybackThumbnailLoader(context, scope)
+    private var changes: Job? = null
 
     fun start() {
-        started.value = true
-        images.start()
-        loadVideos()
+        changes = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            PlaybackCacheMaintainer.changes.collect { change ->
+                val mode = screen.state.value.mode
+                if ((change == PlaybackChange.PHOTOS) == (mode == PlaybackMode.PHOTO) && listing?.isCurrent != true) {
+                    loads.request(mode, refresh = false)
+                }
+            }
+        }
+        val state = screen.state.value
+        loads.request(state.mode, state.refreshing)
     }
 
     fun stop() {
-        started.value = false
-        images.stop()
+        changes?.cancel()
+        changes = null
         loads.cancel()
         read?.cancel()
         read = null
     }
 
-    fun shutdown() {
-        stop()
-        images.close()
+    fun switchMode(mode: PlaybackMode) {
+        if (screen.state.value.mode == mode) return
+        screen.switchMode(mode)
+        listing = null
+        loads.request(mode, refresh = false)
     }
 
-    fun cacheChanged() {
-        if (listing?.isCurrent != true) loadVideos()
-    }
-
-    fun loadVideos(refresh: Boolean = false) {
-        if (started.value) loads.request(playbackMode(), refresh)
+    fun refresh() {
+        screen.refresh()
+        loads.request(screen.state.value.mode, refresh = true)
     }
 
     private fun loadRows(request: PlaybackLoads.Request) {
         val photos = request.mode == PlaybackMode.PHOTO
-        val previous = displayed
+        val previous = screen.state.value.rows?.takeUnless { request.refresh }
         read = scope.launch {
             val result = PlaybackCacheMaintainer.load(app, photos, request.refresh)
             val rows = when {
@@ -71,33 +73,23 @@ internal class PlaybackContentLoader(
             if (!loads.finish(request, stale = result?.isCurrent == false)) return@launch
             read = null
             listing = result
-            if (rows != null) {
-                displayed = rows
-                adapter.replaceAll(rows, request.refresh)
-            }
-            onGroupsLoaded(rows)
+            screen.loaded(request.mode, rows)
         }
     }
 
-    fun setLocked(file: File, locked: Boolean, onComplete: (Boolean) -> Unit) = edit(onComplete) {
-        PlaybackCacheMaintainer.setLocked(app, file, locked)
-    }
-
-    fun delete(file: File, onComplete: (Boolean) -> Unit) = edit(onComplete) {
-        PlaybackCacheMaintainer.deleteVideo(app, file)
-    }
-
-    fun saveSnapshot(file: File, positionMs: Int, onComplete: (Boolean) -> Unit) = edit(onComplete) {
-        PlaybackCacheMaintainer.saveSnapshot(app, file, positionMs)
-    }
-
-    private fun edit(onComplete: (Boolean) -> Unit, submit: suspend () -> Boolean) {
-        if (!scope.isActive) return
-        // Submit before returning from the click, even inside a nested main dispatch.
+    fun submit(edit: PlaybackEdit?) {
+        if (edit == null || !scope.isActive) return
+        // Accepted writes belong to the process. Only the result belongs to this screen.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val success = submit()
-            started.first { it }
-            onComplete(success)
+            val result = PlaybackCacheMaintainer.edit(app, edit)
+            screen.finished(edit, result)
+            if (changes == null) return@launch
+            val mode = screen.state.value.mode
+            if (edit is PlaybackEdit.Snapshot && result != PlaybackEditResult.APPLIED && mode == PlaybackMode.NORMAL) {
+                loads.request(mode, refresh = true)
+            } else if (listing?.isCurrent != true) {
+                loads.request(mode, refresh = false)
+            }
         }
     }
 }

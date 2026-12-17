@@ -2,6 +2,7 @@
 
 #include "diagnostics/timing.h"
 #include "native_window.h"
+#include "renderer.h"
 #include "window_policy.h"
 
 #include <EGL/egl.h>
@@ -22,6 +23,7 @@ public:
     EGLDisplay display() const { return display_; }
     EGLConfig config() const { return config_; }
     int clientVersion() const { return clientVersion_; }
+    OutputMasks outputs() const { return outputs_; }
 
 private:
     friend class PreviewOutput;
@@ -37,6 +39,7 @@ private:
     int clientVersion_ = 2;
     EGLSurface pbuffer_ = EGL_NO_SURFACE, current_ = EGL_NO_SURFACE;
     int32_t viewportW_ = -1, viewportH_ = -1;
+    OutputMasks outputs_;
 };
 
 // Owns a window reference across transient surface failures. The context must
@@ -49,7 +52,7 @@ public:
     PreviewOutput& operator=(const PreviewOutput&) = delete;
 
     ANativeWindow* window() const { return window_.get(); }
-    bool replace(PreviewContext& context, ANativeWindow* window);
+    bool bind(PreviewContext& context, unsigned bit, ANativeWindow* window);
     bool beginPreview(TimingWindow::Clock::time_point now, bool redraw, bool online);
     bool begin();
     bool swap(int slot = -1, bool secondary = false, bool online = false);
@@ -60,6 +63,7 @@ private:
     bool failed();
 
     PreviewContext* context_ = nullptr;
+    unsigned bit_ = 0;
     NativeWindow window_;
     EGLSurface surface_ = EGL_NO_SURFACE;
     bool started_ = false;

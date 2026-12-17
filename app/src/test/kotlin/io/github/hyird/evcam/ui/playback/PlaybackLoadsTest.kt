@@ -1,11 +1,131 @@
 package io.github.hyird.evcam.ui.playback
 
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
+import io.github.hyird.evcam.domain.storage.PlaybackIdentity
+import io.github.hyird.evcam.domain.storage.PlaybackListEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackLoadsTest {
+    private val original = PlaybackIdentity("/usb/20250101_020304.mp4", 2, 7, 2, 12, 42, 150, 123, 200, 234)
+
+    private fun PlaybackScreen.show(identity: PlaybackIdentity, locked: Boolean = false): VideoGroup {
+        val rows = PlaybackRows(listOf(PlaybackListEntry("20250101_020304", identity, locked = locked)), photos = false)
+        loaded(PlaybackMode.NORMAL, rows)
+        return rows.items.filterIsInstance<VideoGroup>().single()
+    }
+
+    @Test fun oldDialogAndRecycledRowCannotTargetReplacementWithSamePathSizeAndDisplayTimestamp() {
+        for (replacement in listOf(original.copy(inode = 13), original.copy(directoryInode = 8),
+            original.copy(modifiedNanos = 124), original.copy(changedNanos = 235))) {
+            val screen = PlaybackScreen()
+            val row = screen.show(original)
+            screen.select(row)
+            val old = screen.state.value.player!!.session
+            screen.askDelete(old)
+            val dialog = screen.state.value.confirmation!!
+            val next = screen.show(replacement)
+            assertNull(screen.state.value.player)
+            assertNull(screen.state.value.confirmation)
+            screen.select(row)
+            assertNull(screen.state.value.player)
+            screen.select(next)
+            val active = screen.state.value.player!!.session
+            screen.askDelete(active)
+            val confirmed = screen.state.value.confirmation!!
+            screen.cancelDelete(dialog)
+            assertNull(screen.confirmDelete(dialog))
+            assertEquals(replacement, screen.confirmDelete(confirmed)!!.target)
+            assertNull(screen.confirmDelete(confirmed))
+        }
+    }
+
+    @Test fun lockRefreshCancelsAPendingDeleteWithoutRestartingPlayback() {
+        val screen = PlaybackScreen()
+        screen.select(screen.show(original))
+        val session = screen.state.value.player!!.session
+        screen.prepared(session)
+        screen.askDelete(session)
+        val request = screen.state.value.confirmation!!
+        screen.show(original, locked = true)
+        assertSame(session, screen.state.value.player!!.session)
+        assertEquals(Transport.PAUSED, screen.state.value.player!!.transport)
+        assertNull(screen.confirmDelete(request))
+        screen.askDelete(session)
+        assertNull(screen.state.value.confirmation)
+        assertFalse(screen.toggleLock(session)!!.locked)
+        assertNull(screen.snapshot(session, 1000))
+    }
+
+    @Test fun latePlayerAndEditCallbacksCannotChangeTheNextVisitEvenToTheSameRecording() {
+        val screen = PlaybackScreen()
+        val row = screen.show(original)
+        screen.select(row)
+        val old = screen.state.value.player!!.session
+        screen.askDelete(old)
+        val delete = screen.confirmDelete(screen.state.value.confirmation!!)!!
+        screen.back()
+        screen.select(row)
+        val next = screen.state.value.player!!.session
+        val edit = screen.toggleLock(next)!!
+        screen.prepared(old)
+        screen.completed(old)
+        screen.failed(old)
+        screen.finished(delete, PlaybackEditResult.APPLIED)
+        assertSame(edit, screen.state.value.edit)
+        assertSame(next, screen.state.value.player!!.session)
+        assertEquals(Transport.PREPARING, screen.state.value.player!!.transport)
+        assertNull(screen.state.value.notice)
+        screen.finished(edit, PlaybackEditResult.STALE)
+        assertNull(screen.state.value.player)
+        assertNull(screen.state.value.edit)
+    }
+
+    @Test fun pauseWhilePreparingAndStopInvalidateAutoplayAndConfirmationButKeepThePosition() {
+        val screen = PlaybackScreen()
+        screen.select(screen.show(original))
+        val old = screen.state.value.player!!.session
+        screen.pause()
+        screen.prepared(old)
+        assertEquals(Transport.PAUSED, screen.state.value.player!!.transport)
+        screen.askDelete(old)
+        val dialog = screen.state.value.confirmation!!
+        screen.stop(2400)
+        screen.failed(old)
+        assertNull(screen.confirmDelete(dialog))
+        assertNull(screen.toggleLock(old))
+        val reopened = screen.state.value.player!!
+        assertEquals(2400, reopened.resumePosition)
+        assertEquals(Transport.PAUSED, reopened.transport)
+        screen.toggle(reopened.session)
+        screen.completed(old)
+        assertEquals(Transport.PLAYING, screen.state.value.player!!.transport)
+        screen.completed(reopened.session)
+        assertEquals(Transport.COMPLETED, screen.state.value.player!!.transport)
+    }
+
+    @Test fun failedDeletionKeepsLockedVideoButMissingVideoClosesAndReleasesEditing() {
+        val screen = PlaybackScreen()
+        screen.select(screen.show(original))
+        val session = screen.state.value.player!!.session
+        screen.askDelete(session)
+        val first = screen.confirmDelete(screen.state.value.confirmation!!)!!
+        screen.finished(first, PlaybackEditResult.LOCKED)
+        assertSame(session, screen.state.value.player!!.session)
+        screen.show(original, locked = true)
+        val unlock = screen.toggleLock(session)!!
+        screen.finished(unlock, PlaybackEditResult.MISSING)
+        assertNull(screen.state.value.player)
+        assertNull(screen.state.value.edit)
+        screen.switchMode(PlaybackMode.PHOTO)
+        screen.show(original)
+        assertNull(screen.state.value.rows)
+    }
+
     @Test fun explicitRefreshSurvivesCacheEventsWithoutReplayingEveryTap() {
         val scans = mutableListOf<PlaybackLoads.Request>()
         val loads = PlaybackLoads { scans.add(it) }

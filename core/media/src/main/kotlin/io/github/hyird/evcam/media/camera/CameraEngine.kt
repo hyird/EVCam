@@ -41,6 +41,7 @@ class CameraEngine(
 
     private val manager by lazy(LazyThreadSafetyMode.NONE) { requireNotNull(app.getSystemService(CameraManager::class.java)) }
     private val outputs = PreviewOutputs()
+    private var mainLease = 0L
     private var pipeline: Pipeline? = null
     private var allowed = false
     private var requested = false
@@ -54,6 +55,11 @@ class CameraEngine(
     private val worker = scope.launch(Dispatchers.IO.limitedParallelism(1)) {
         devices.withPermit {
             try {
+                launch {
+                    RecordingAccess.lifetime.completion.collect {
+                        mailbox.send(Change.RECORDING_READY) { nextPoll = 0 }
+                    }
+                }
                 while (isActive) {
                     val wait = if (nextPoll == Long.MAX_VALUE) Long.MAX_VALUE else nextPoll - SystemClock.elapsedRealtime()
                     if (wait > 0) mailbox.receive(wait)
@@ -131,8 +137,12 @@ class CameraEngine(
     }
 
     fun setMainPreviewVisible(visible: Boolean) { enqueue(Change.VISIBILITY) { outputs.setVisible(visible) } }
-    fun attachCompositePreviewSurface(surface: Surface) { enqueue { outputs.attachMain(surface) } }
-    fun detachCompositePreviewSurface(surface: Surface) { enqueue { outputs.detachMain(surface) } }
+    fun attachCompositePreviewSurface(surface: Surface): Long {
+        val lease = ++mainLease
+        return if (enqueue { outputs.attachMain(surface, lease) }) lease else 0L
+    }
+
+    fun detachCompositePreviewSurface(lease: Long) { enqueue { outputs.detachMain(lease) } }
 
     // Acceptance transfers a lease, not the Surface. Recheck validity at EGL binding time.
     fun attachPreviewSurface(
@@ -182,7 +192,9 @@ class CameraEngine(
     fun compositePreviewRenderedFrames(): Long = preview?.composite ?: 0L
     fun compositePreviewFpsMilli(): Long = preview?.fpsMilli ?: 0L
 
-    private fun publish(status: CameraSnapshot) {
+    private fun publish(snapshot: CameraSnapshot) {
+        val completion = RecordingAccess.lifetime.completion.value
+        val status = if (completion == null) snapshot else snapshot.copy(completion = completion)
         if (lastStatus == status) return
         lastStatus = status
         scope.launch { if (worker.isActive) onStatus(status) }
@@ -216,7 +228,7 @@ class CameraEngine(
     private suspend fun reconcile(control: CoroutineScope) {
         if (!allowed) {
             nextPoll = Long.MAX_VALUE
-            publish(CameraSnapshot.offline(CameraUnavailable.DISPLAY_OFF, requested))
+            publishOffline(CameraUnavailable.DISPLAY_OFF)
             return
         }
         val granted = app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -225,13 +237,28 @@ class CameraEngine(
         val current = pipeline
         val interval = if (current == null) {
             val reason = if (granted) CameraUnavailable.INIT_FAILED else CameraUnavailable.NO_PERMISSION
-            publish(CameraSnapshot.offline(reason, requested))
+            publishOffline(reason)
             3_000L
         } else {
-            current.poll()
-            if (requested) 250L else 500L
+            val readStarted = SystemClock.uptimeMillis()
+            val metrics = current.native.metrics()
+            if (metrics.terminal) {
+                AppLog.e(TAG, "Render loop terminated; retiring pipeline before reconnect")
+                releasePipeline()
+                publishOffline(CameraUnavailable.INIT_FAILED)
+                1_000L
+            } else {
+                current.poll(metrics, readStarted)
+                if (requested) 250L else 500L
+            }
         }
         nextPoll = SystemClock.elapsedRealtime() + interval
+    }
+
+    private fun publishOffline(reason: CameraUnavailable) {
+        val offline = CameraSnapshot.offline(reason, requested)
+        val retiring = RecordingAccess.lifetime.retiring
+        publish(if (retiring != null) offline.copy(phase = retiring) else offline)
     }
 
     private suspend fun releasePipeline() {
@@ -283,7 +310,6 @@ class CameraEngine(
         private var lastPollElapsed = 0L
         private var nextGapReport = 0L
         private var liveMask = 0
-        private var compositeReady = false
         private var lastNotice: RecordingNotice? = null
 
         init {
@@ -356,27 +382,26 @@ class CameraEngine(
             if (warning || slow) AppLog.w(TAG, message) else AppLog.i(TAG, message)
         }
 
-        suspend fun poll() {
-            val readStarted = SystemClock.uptimeMillis()
-            val metrics = native.metrics()
+        suspend fun poll(metrics: NativeMetricsSnapshot, readStarted: Long) {
             val now = SystemClock.elapsedRealtime()
+            outputs.observe(metrics, now)
             pollInputs(metrics, now, readStarted)
             preview = PreviewSnapshot(
                 sizeLabel,
                 descriptions,
                 config.size,
-                LongArray(slots.size) { metrics.previewFrames(it) },
+                LongArray(slots.size) { if (outputs.ready(it)) metrics.previewFrames(it) else 0L },
                 metrics.compositeFrames,
                 metrics.compositeFpsMilli,
             )
             if (requested) {
                 if (!inputs.deferDrain(metrics.active)) recorder.poll(config, slots, metrics, now)
-            } else if (recorder.finalizing) return
-            val hasComposite = metrics.compositeFrames > 0L
-            if (now >= nextReport || hasComposite != compositeReady || inputs.liveMask != liveMask ||
-                lastStatus?.phase != recorder.phase || lastNotice != recorder.notice
+            }
+            if (now >= nextReport || lastStatus?.previewLease != outputs.readyLease || inputs.liveMask != liveMask ||
+                lastStatus?.phase != recorder.phase || lastNotice != recorder.notice ||
+                lastStatus?.completion != RecordingAccess.lifetime.completion.value
             ) {
-                compositeReady = hasComposite
+                RecordingAccess.reportDestination(recorder.destinationState())
                 liveMask = inputs.liveMask
                 lastNotice = recorder.notice
                 nextReport = now + 500L
@@ -388,6 +413,7 @@ class CameraEngine(
                         compositeSizeLabel = sizeLabel,
                         compositeFrames = metrics.compositeFrames,
                         compositeFpsMilli = metrics.compositeFpsMilli,
+                        previewLease = outputs.readyLease,
                     ),
                 )
             }

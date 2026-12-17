@@ -141,11 +141,15 @@ internal class AdbTcpClient(
         socket?.soTimeout = timeoutMs
     }
 
-    override fun close() {
+    fun interrupt() {
         try {
             socket?.close()
-        } catch (_: Exception) {
+        } catch (_: IOException) {
         }
+    }
+
+    override fun close() {
+        interrupt()
         socket = null
         socketIn = null
         socketOut = null
@@ -169,6 +173,7 @@ internal class AdbTcpClient(
         val connection = Socket()
         socket = connection
         try {
+            if (isCancelled()) throw IOException("ADB session cancelled")
             connection.connect(InetSocketAddress(host, ADB_PORT), connectTimeoutMs)
             connection.soTimeout = readTimeoutMs
             socketIn = connection.getInputStream()
@@ -189,6 +194,5 @@ internal class AdbTcpClient(
 
     companion object {
         private const val TAG = "AdbTcpClient"
-        const val INSTALL_TIMEOUT_MS = 120000
     }
 }

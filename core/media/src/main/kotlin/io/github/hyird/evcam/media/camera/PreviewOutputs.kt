@@ -4,97 +4,89 @@ import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.media.jni.NativeCompositor
+import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.platform.log.AppLog
 
-/** Borrowed UI surfaces outlive a resolution change, but never own EGL resources. */
+/** The framework owns Surface lifetime. The mailbox owns desired leases; EGL owns actual binding. */
 internal class PreviewOutputs {
     private class Target(
         val surface: Surface,
-        val blindSpot: Boolean,
-        val rotation: Int,
+        val blindSpot: Boolean = false,
+        val rotation: Int = 0,
         var correction: BlindSpotCorrection? = null,
+        val lease: Long = 0,
     )
 
-    private val primary = arrayOfNulls<Target>(CAMERA_SLOT_COUNT)
-    private val secondary = arrayOfNulls<Target>(CAMERA_SLOT_COUNT)
-    private var main: Surface? = null
-    private var visible = false
-    private var attached: Surface? = null
     private var native: NativeCompositor? = null
+    private var main: Target? = null
+    private var visible = false
+    private val outputs = Array(1 + 2 * CAMERA_SLOT_COUNT) { bit ->
+        OutputBinding<Target>(bit) { target -> apply(bit, target) }
+    }
+    val readyLease: Long get() = outputs[0].presented?.lease ?: 0L
+    fun ready(index: Int) = outputs[1 + index].presented != null
 
     fun bind(next: NativeCompositor?) {
         native = next
-        attached = null
-        if (next == null) return
-        updateMain()
-        for (i in primary.indices) {
-            primary[i]?.let { apply(i, it, secondary = false) }
-            secondary[i]?.let { apply(i, it, secondary = true) }
-        }
+        for (output in outputs) output.bind(next != null)
+    }
+
+    fun observe(metrics: NativeMetricsSnapshot, now: Long) {
+        for (output in outputs) output.observe(metrics.boundOutputs, metrics.readyOutputs, now)
     }
 
     fun setVisible(value: Boolean) {
         visible = value
-        updateMain()
+        outputs[0].request(if (visible) main else null)
     }
 
-    fun attachMain(surface: Surface) {
-        main = surface
-        updateMain()
+    fun attachMain(surface: Surface, lease: Long) {
+        main = Target(surface, lease = lease)
+        if (visible) outputs[0].request(main)
     }
 
-    fun detachMain(surface: Surface) {
-        if (main !== surface) return
+    fun detachMain(lease: Long) {
+        if (main?.lease != lease) return
         main = null
-        updateMain()
+        outputs[0].request(null)
     }
 
-    private fun updateMain() {
-        val compositor = native ?: return
-        val next = main?.takeIf { visible && it.isValid }
-        if (attached === next) return
-        if (compositor.setComposite(next)) attached = next
-        else AppLog.w(TAG, "Cannot attach main preview: ${compositor.lastError()}")
-    }
+    private fun output(index: Int, secondary: Boolean) = outputs[1 + index + if (secondary) CAMERA_SLOT_COUNT else 0]
 
-    fun set(
-        index: Int,
-        surface: Surface?,
-        blindSpot: Boolean = false,
-        secondary: Boolean = false,
-        rotation: Int = 0,
-        correction: BlindSpotCorrection? = null,
-    ) {
-        val targets = if (secondary) this.secondary else primary
-        val previous = targets[index]
-        val retainedCorrection = when {
-            !blindSpot -> null
-            correction != null -> correction
-            surface != null && surface === previous?.surface && previous.blindSpot -> previous.correction
-            else -> null
+    fun set(index: Int, surface: Surface?, blindSpot: Boolean = false, secondary: Boolean = false,
+            rotation: Int = 0, correction: BlindSpotCorrection? = null) {
+        val output = output(index, secondary)
+        val previous = output.desired
+        if (previous != null && previous.surface === surface && previous.blindSpot == blindSpot && previous.rotation == rotation) {
+            if (correction != null) correct(index, secondary, correction)
+            return
         }
-        val target = surface?.let { Target(it, blindSpot, rotation, retainedCorrection) }
-        targets[index] = target
-        apply(index, target, secondary)
+        output.request(surface?.let { Target(it, blindSpot, rotation, correction) })
     }
 
     fun correct(index: Int, secondary: Boolean, value: BlindSpotCorrection) {
-        val targets = if (secondary) this.secondary else primary
-        val target = targets[index] ?: return
+        val output = output(index, secondary)
+        val target = output.desired ?: return
         if (!target.blindSpot) return
         target.correction = value
-        native?.setCorrection(index, secondary, value)
+        if (output.bound && native?.setCorrection(index, secondary, value) != true) output.rebind()
     }
 
-    private fun apply(index: Int, target: Target?, secondary: Boolean) {
-        val compositor = native ?: return
-        val surface = target?.surface?.takeIf { it.isValid }
-        if (!compositor.setPreview(index, surface, target?.blindSpot == true, secondary, target?.rotation ?: 0)) {
-            AppLog.w(TAG, "Cannot attach preview $index (secondary=$secondary): ${compositor.lastError()}")
-        } else if (surface != null && target.blindSpot) {
-            target.correction?.let { compositor.setCorrection(index, secondary, it) }
+    private fun apply(bit: Int, target: Target?): Boolean {
+        val compositor = requireNotNull(native)
+        if (target != null && !target.surface.isValid) return false
+        if (bit == 0) return compositor.setComposite(target?.surface)
+        val secondary = bit > CAMERA_SLOT_COUNT
+        val slot = (bit - 1) % CAMERA_SLOT_COUNT
+        if (!compositor.setPreview(slot, target?.surface, target?.blindSpot == true, secondary, target?.rotation ?: 0)) {
+            AppLog.w("PreviewOutputs", "Cannot bind $bit: ${compositor.lastError()}")
+            return false
         }
+        val correction = target?.correction
+        if (correction != null && !compositor.setCorrection(slot, secondary, correction)) {
+            compositor.setPreview(slot, null, secondary = secondary)
+            return false
+        }
+        return true
     }
-
-    private companion object { const val TAG = "PreviewOutputs" }
 }

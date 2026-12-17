@@ -1,0 +1,13 @@
+// FisheyeParams and Lens share field names. Main slots precede blind-spot slots.
+VERSION(1)
+FIELD(k1)
+FIELD(k2)
+FIELD(k3)
+FIELD(k4)
+FIELD(zoom)
+FIELD(centerX)
+FIELD(centerY)
+FIELD(fx)
+FIELD(fy)
+FIELD(sourceWidth)
+FIELD(sourceHeight)

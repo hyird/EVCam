@@ -2,6 +2,8 @@ package io.github.hyird.evcam.media.playback
 
 import android.content.Context
 import android.os.SystemClock
+import io.github.hyird.evcam.domain.storage.PlaybackEdit
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import io.github.hyird.evcam.domain.storage.PlaybackListEntry
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.media.playback.PlaybackMaintenance.Refresh
@@ -29,7 +31,10 @@ object PlaybackCacheMaintainer {
     private val segments = PendingSegments()
     private val thumbnails = PendingSegments()
     private val capturedThumbnails = ConcurrentHashMap<String, ByteArray>()
-    private val cache = PlaybackListCache { maintenance.scanned(SystemClock.elapsedRealtime()) }
+    private val cache = PlaybackListCache(
+        onScan = { maintenance.scanned(SystemClock.elapsedRealtime()) },
+        onIndexRead = { refresh(it, Refresh.INDEX) },
+    )
     @Volatile private var photoRevision = 0L
 
     private val changeEvents = MutableSharedFlow<PlaybackChange>(
@@ -112,7 +117,7 @@ object PlaybackCacheMaintainer {
     private fun refresh(app: Context, reason: Refresh) {
         if (!maintenance.requestRefresh(reason, SystemClock.elapsedRealtime())) return
         process.launch(index) {
-            val requested = maintenance.beginRefresh(SystemClock.elapsedRealtime()) ?: return@launch
+            maintenance.beginRefresh(SystemClock.elapsedRealtime()) ?: return@launch
             try {
                 if (requests.attempt(false) { cache.refresh(app) }) {
                     changeEvents.tryEmit(PlaybackChange.VIDEOS)
@@ -139,44 +144,24 @@ object PlaybackCacheMaintainer {
         }
     }
 
-    suspend fun setLocked(context: Context, file: File, locked: Boolean): Boolean {
+    suspend fun edit(context: Context, edit: PlaybackEdit): PlaybackEditResult {
         val app = context.applicationContext
-        return edit(PlaybackChange.VIDEOS) {
-            cache.setLocked(app, file, locked).also { ok ->
-                if (ok) AppLog.i(TAG, "Video lock changed: ${file.name} locked=$locked")
-                else AppLog.w(TAG, "Video lock failed: ${file.name} locked=$locked")
-            }
-        }
-    }
-
-    suspend fun deleteVideo(context: Context, file: File): Boolean {
-        val app = context.applicationContext
-        return edit(PlaybackChange.VIDEOS) {
-            cache.deleteVideo(app, file).also { ok ->
-                if (ok) AppLog.i(TAG, "Video deleted: ${file.name}")
-                else AppLog.w(TAG, "Video delete failed: ${file.name}")
-            }
-        }
-    }
-
-    suspend fun saveSnapshot(context: Context, file: File, positionMs: Int): Boolean {
-        val app = context.applicationContext
-        return edit(PlaybackChange.PHOTOS) {
+        return requests.edit {
             val startedMs = SystemClock.elapsedRealtime()
-            PlaybackImages.saveSnapshot(app, file, positionMs).also { ok ->
-                val elapsedMs = SystemClock.elapsedRealtime() - startedMs
-                if (ok) {
+            val result = cache.edit(app, edit)
+            val name = edit.target.path.substringAfterLast('/')
+            if (edit is PlaybackEdit.Snapshot) {
+                if (result == PlaybackEditResult.APPLIED) {
                     photoRevision++
-                    AppLog.perf(TAG, "saveSnapshot", elapsedMs, "video=${file.name} posMs=$positionMs")
-                } else {
-                    AppLog.w(TAG, "Snapshot failed: ${file.name} posMs=$positionMs elapsed=${elapsedMs}ms")
+                    changeEvents.tryEmit(PlaybackChange.PHOTOS)
+                    AppLog.perf(TAG, "saveSnapshot", SystemClock.elapsedRealtime() - startedMs,
+                        "video=$name posMs=${edit.positionMs}")
                 }
+            } else {
+                changeEvents.tryEmit(PlaybackChange.VIDEOS)
             }
+            if (result != PlaybackEditResult.APPLIED) AppLog.w(TAG, "Video edit failed: $name result=$result")
+            result
         }
     }
-
-    private suspend fun edit(change: PlaybackChange, action: () -> Boolean) =
-        requests.edit {
-            action().also { if (it) changeEvents.tryEmit(change) }
-        }
 }

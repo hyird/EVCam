@@ -254,7 +254,12 @@ void EncoderSurface::consume(SegmentWriter& writer, EncoderEglContext& egl, cons
     ThumbnailReadback thumbnail(writer, clientVersion_, width_, height_);
     const auto submit = [&](Frames::Frame& frame) {
         // Dropping after reserving a dual-codec timestamp would leave a hole in the GOP.
-        const int lane = inputsReady(frame.image) ? writer.submitInput(frame.ptsNs) : -1;
+        if (!inputsReady(frame.image)) {
+            frame.image.clear();
+            ++ispRejected_;
+            return true;
+        }
+        const int lane = writer.submitInput(frame.ptsNs);
         if (lane < 0) {
             frame.image.clear();
             ++skipped_;

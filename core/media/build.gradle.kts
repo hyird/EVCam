@@ -30,22 +30,99 @@ android {
     }
 }
 
-// Compile both sides of the packed JNI snapshot from the same field order.
-abstract class GenerateMetricLayout : DefaultTask() {
-    @get:InputFile
+// C++ includes the same declarations directly. Only the Kotlin side needs a generation step.
+abstract class GenerateMediaProtocol : DefaultTask() {
+    @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val schema: RegularFileProperty
+    abstract val schema: ConfigurableFileCollection
 
     @get:OutputDirectory abstract val output: DirectoryProperty
 
+    private fun declarations(name: String) = schema.files.single { it.name == "$name.def" }
+        .readLines().map { it.trim() }.filterNot { it.isEmpty() || it.startsWith("//") }
+
+    private fun String.args(kind: String): List<String> {
+        require(startsWith("$kind(") && endsWith(")")) { "Expected $kind: $this" }
+        return substringAfter('(').dropLast(1).split(',').map { it.trim() }
+    }
+
+    private fun write(pkg: String, name: String, source: StringBuilder.() -> Unit) {
+        val file = output.file("io/github/hyird/evcam/media/$pkg/$name.kt").get().asFile
+        file.parentFile.mkdirs()
+        file.writeText(buildString {
+            appendLine("package io.github.hyird.evcam.media.$pkg")
+            appendLine()
+            source()
+        })
+    }
+
     @TaskAction fun generate() {
-        val fields = schema.get().asFile.readLines().map { it.trim() }
-            .filterNot { it.isEmpty() || it.startsWith("//") }
-        val version = fields.first().removePrefix("VERSION(").removeSuffix(")").toInt()
+        metrics()
+        val stages = declarations("recording_stage").map { it.args("STAGE") }
+        require(stages.distinctBy { it[2].toInt() }.size == stages.size) { "Duplicate stage code" }
+        write("recording", "RecordingStage") {
+            appendLine("internal enum class RecordingStage(val code: Int, val storage: Boolean) {")
+            for ((_, name, code, storage) in stages) appendLine("    $name($code, $storage),")
+            appendLine("    ;")
+            appendLine("    companion object {")
+            appendLine("        fun fromCode(code: Int): RecordingStage = when (code) {")
+            for ((_, name, code) in stages) appendLine("            $code -> $name")
+            appendLine("            else -> CONFIGURATION")
+            appendLine("        }")
+            appendLine("    }")
+            appendLine("}")
+        }
+        write("camera", "CaptureFormat") {
+            appendLine("internal enum class CaptureFormat(val code: Int) {")
+            for (line in declarations("capture_format")) {
+                val (name, code) = line.args("FORMAT")
+                appendLine("    $name($code),")
+            }
+            appendLine("}")
+        }
+        val modes = declarations("encoder_mode").map { it.args("MODE") }
+        require(modes.map { it.drop(2) }.toSet().size == 8 && modes.size == 8) { "Incomplete encoder modes" }
+        write("jni", "RecordingStart") {
+            appendLine("import io.github.hyird.evcam.media.recording.EncodingProfile")
+            appendLine("internal enum class EncoderMode(val code: Int, val hevc: Boolean, val dual: Boolean, val cbr: Boolean) {")
+            for ((name, code, hevc, dual, cbr) in modes) appendLine("    $name($code, $hevc, $dual, $cbr),")
+            appendLine("    ;")
+            appendLine("    companion object {")
+            appendLine("        fun of(profile: EncodingProfile) = entries.first {")
+            appendLine("            it.hevc == profile.hevc && it.dual == profile.dual && it.cbr == profile.cbr")
+            appendLine("        }")
+            appendLine("    }")
+            appendLine("}")
+            val start = declarations("recording_start")
+            appendLine("internal object RecordingStart {")
+            appendLine("    const val VERSION = ${start.first().args("VERSION").single().toInt()}")
+            appendLine("    fun pack(profile: EncodingProfile, durationMs: Long, wallMs: Long, reserveBytes: Long) = longArrayOf(")
+            for (field in start.drop(1)) appendLine("        ${field.args("FIELD")[1]},")
+            appendLine("    )")
+            appendLine("}")
+        }
+        write("jni", "LensLayout") {
+            val lens = declarations("lens")
+            appendLine("import io.github.hyird.evcam.domain.settings.FisheyeParams")
+            appendLine("internal object LensLayout {")
+            appendLine("    const val VERSION = ${lens.first().args("VERSION").single().toInt()}")
+            appendLine("    const val STRIDE = ${lens.size - 1}")
+            appendLine("    fun put(values: FloatArray, slot: Int, profile: FisheyeParams) {")
+            appendLine("        val offset = slot * STRIDE")
+            lens.drop(1).forEachIndexed { i, field ->
+                appendLine("        values[offset + $i] = profile.${field.args("FIELD").single()}")
+            }
+            appendLine("    }")
+            appendLine("}")
+        }
+    }
+
+    private fun metrics() {
+        val fields = declarations("metrics")
+        val version = fields.first().args("VERSION").single().toInt()
         var header = 0
         var stride = 0
-        val source = buildString {
-            appendLine("package io.github.hyird.evcam.media.jni")
+        write("jni", "MetricLayout") {
             appendLine("internal object MetricLayout {")
             appendLine("    const val VERSION = $version")
             for (field in fields.drop(1)) {
@@ -61,21 +138,20 @@ abstract class GenerateMetricLayout : DefaultTask() {
             appendLine("    const val STRIDE = $stride")
             appendLine("}")
         }
-        val file = output.file("io/github/hyird/evcam/media/jni/MetricLayout.kt").get().asFile
-        file.parentFile.mkdirs()
-        file.writeText(source)
     }
 }
 
 androidComponents.onVariants { variant ->
-    val generate = tasks.register<GenerateMetricLayout>("generate${variant.name.replaceFirstChar { it.uppercase() }}MetricLayout") {
-        schema.set(layout.projectDirectory.file("src/main/cpp/jni/metrics.def"))
+    val generate = tasks.register<GenerateMediaProtocol>("generate${variant.name.replaceFirstChar { it.uppercase() }}MetricLayout") {
+        schema.from(layout.projectDirectory.dir("src/main/cpp/jni").asFileTree.matching { include("*.def") })
     }
-    checkNotNull(variant.sources.kotlin).addGeneratedSourceDirectory(generate, GenerateMetricLayout::output)
+    checkNotNull(variant.sources.kotlin).addGeneratedSourceDirectory(generate, GenerateMediaProtocol::output)
 }
 
 dependencies {
-    api(project(":core:domain"))
+    api(project(":core:media-api"))
+    implementation(project(":core:settings"))
+    implementation(project(":core:storage"))
     implementation(project(":core:platform"))
     implementation(libs.coroutines.android)
     testImplementation(libs.junit)

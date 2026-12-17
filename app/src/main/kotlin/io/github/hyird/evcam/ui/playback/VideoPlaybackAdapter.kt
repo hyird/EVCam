@@ -51,8 +51,8 @@ internal class VideoPlaybackAdapter(
         if (oldSize > 0) notifyItemRangeRemoved(0, oldSize)
     }
 
-    fun replaceAll(next: PlaybackRows, refresh: Boolean) {
-        if (!refresh && rows === next.items) return
+    fun replaceAll(next: PlaybackRows) {
+        if (rows === next.items) return
         rows = next.items
         notifyDataSetChanged()
     }

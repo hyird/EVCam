@@ -1,6 +1,6 @@
 package io.github.hyird.evcam.domain.camera
 
-enum class RecordingPhase { IDLE, STARTING, RECORDING, RECOVERING, FAILED }
+enum class RecordingPhase { IDLE, PREPARING, STARTING, RECORDING, STOPPING, FINALIZING, RECOVERING, FAILED }
 
 data class CameraStatus(
     val text: String,

@@ -118,6 +118,12 @@ object SettingsSnapshot {
             if (index !in 0 until CAMERA_SLOT_COUNT) this
             else copy(blindSpotParams = List(CAMERA_SLOT_COUNT) { i -> if (i == index) value.sanitized() else blindSpotParamsForIndex(i) })
 
+        fun resetPreviewParam(index: Int): Fisheye =
+            withPreviewParam(index, FisheyeParams.defaultForIndex(index))
+
+        fun resetBlindSpotParam(index: Int): Fisheye =
+            withBlindSpotParam(index, FisheyeParams.avm960ForIndex(index))
+
         fun resetPreviewParams(): Fisheye =
             copy(params = List(CAMERA_SLOT_COUNT) { FisheyeParams.defaultForIndex(it) })
 

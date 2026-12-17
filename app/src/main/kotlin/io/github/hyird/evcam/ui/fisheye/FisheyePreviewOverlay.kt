@@ -22,6 +22,7 @@ class FisheyePreviewOverlay(
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var root: FrameLayout? = null
+    private var previewTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
     private var windowParams: WindowManager.LayoutParams? = null
     private var cameraIndex: Int = -1
@@ -61,12 +62,12 @@ class FisheyePreviewOverlay(
         val owner = root
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-                if (root === owner) attachSurface(index, surfaceTexture)
+                if (root === owner && texture.surfaceTexture === surfaceTexture) attachSurface(index, surfaceTexture)
             }
             override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                if (root === owner) detachCurrentSurface()
+                if (root === owner && surface === previewTexture) detachCurrentSurface()
                 return true
             }
         }
@@ -75,27 +76,31 @@ class FisheyePreviewOverlay(
             .onFailure {
                 AppLog.e("FisheyePreviewOverlay", "add overlay failed", it)
                 root = null
+                windowParams = null
+                detachCurrentSurface()
                 cameraIndex = -1
                 return
             }
-        if (texture.isAvailable && texture.surfaceTexture != null) attachSurface(index, texture.surfaceTexture!!)
+        texture.surfaceTexture?.let { attachSurface(index, it) }
         AppLog.i("FisheyePreviewOverlay", "show label=$label index=$index")
     }
 
     fun hide() {
         val oldRoot = root ?: return
+        root = null
         detachCurrentSurface()
         runCatching { windowManager.removeView(oldRoot) }
             .onFailure { AppLog.e("FisheyePreviewOverlay", "remove overlay failed", it) }
-        root = null
         windowParams = null
         cameraIndex = -1
         AppLog.i("FisheyePreviewOverlay", "hide")
     }
 
     private fun attachSurface(index: Int, surfaceTexture: SurfaceTexture) {
+        if (previewTexture === surfaceTexture) return
         detachCurrentSurface()
         val surface = Surface(surfaceTexture)
+        previewTexture = surfaceTexture
         previewSurface = surface
         attachPreview(index, surface)
         AppLog.i("FisheyePreviewOverlay", "attach preview index=$index valid=${surface.isValid}")
@@ -104,8 +109,12 @@ class FisheyePreviewOverlay(
     private fun detachCurrentSurface() {
         val surface = previewSurface ?: return
         previewSurface = null
-        detachPreview(cameraIndex, surface)
-        surface.release()
+        previewTexture = null
+        try {
+            detachPreview(cameraIndex, surface)
+        } finally {
+            surface.release()
+        }
     }
 
     private fun layoutParams(): WindowManager.LayoutParams {

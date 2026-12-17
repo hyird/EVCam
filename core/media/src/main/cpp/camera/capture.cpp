@@ -21,18 +21,25 @@ bool ok(camera_status_t status, const char* operation) {
     return false;
 }
 
-AImageReader* createImageReader(int width, int height, const char* id) {
+AImageReader* createImageReader(const CaptureStream& stream, const char* id) {
+    // The HAL may advertise different FPS ranges at the same size. Only Kotlin
+    // selects a fallback, as a complete new plan, never as a reader substitution.
+    switch (stream.format) {
+#define FORMAT(name, code) case CaptureFormat::name: static_assert(AIMAGE_FORMAT_##name == code); break;
+#include "jni/capture_format.def"
+#undef FORMAT
+        default:
+            setError("Camera %s: invalid capture format", id);
+            return nullptr;
+    }
     constexpr uint64_t kUsage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
     constexpr int32_t kMaxImages = 8;
+    const int32_t format = static_cast<int32_t>(stream.format);
     AImageReader* reader = nullptr;
-    media_status_t status = AImageReader_newWithUsage(
-        width, height, AIMAGE_FORMAT_PRIVATE, kUsage, kMaxImages, &reader);
+    const auto status = AImageReader_newWithUsage(
+        stream.width, stream.height, format, kUsage, kMaxImages, &reader);
     if (status == AMEDIA_OK && reader) return reader;
-    reader = nullptr;
-    status = AImageReader_newWithUsage(
-        width, height, AIMAGE_FORMAT_YUV_420_888, kUsage, kMaxImages, &reader);
-    if (status == AMEDIA_OK && reader) return reader;
-    setError("Camera %s: AImageReader_newWithUsage failed (%d)", id, status);
+    setError("Camera %s: AImageReader_newWithUsage format=%d failed (%d)", id, format, status);
     return nullptr;
 }
 
@@ -164,17 +171,18 @@ struct CameraInputHandle {
     }
 };
 
-CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* cameraId,
-                                  int width, int height, int minFps, int maxFps) {
-    if (slot < 0 || slot >= kCameraCount || !cameraId || width <= 0 || height <= 0) {
+CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, std::string id, const CaptureStream& stream) {
+    const auto& [width, height, format, minFps, maxFps] = stream;
+    if (slot < 0 || slot >= kCameraCount || id.empty() || width <= 0 || height <= 0) {
         setError("Invalid camera input parameters (slot=%d, %dx%d)", slot, width, height);
         return nullptr;
     }
     const auto started = std::chrono::steady_clock::now();
-    AImageReader* raw = createImageReader(width, height, cameraId);
+    AImageReader* raw = createImageReader(stream, id.c_str());
     if (!raw) return nullptr;
     auto reader = std::make_shared<ImageReaderHandle>(raw, &compositor, slot);
-    reader->cameraId = cameraId;
+    reader->cameraId = std::move(id);
+    const char* cameraId = reader->cameraId.c_str();
     if (!reader->startListening()) {
         setError("Camera %s: AImageReader_setImageListener failed", cameraId);
         return nullptr;
@@ -200,8 +208,8 @@ CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* 
         return nullptr;
     }
     const auto elapsedMs = elapsedUsSince(started) / 1000;
-    logInfo("Camera opened slot=%d id=%s %dx%d fps=%d-%d elapsed=%lldms",
-            slot, cameraId, width, height, minFps, maxFps, static_cast<long long>(elapsedMs));
+    logInfo("Camera opened slot=%d id=%s %dx%d format=%d fps=%d-%d elapsed=%lldms",
+            slot, cameraId, width, height, static_cast<int>(format), minFps, maxFps, static_cast<long long>(elapsedMs));
     return capture.release();
 }
 

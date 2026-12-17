@@ -5,9 +5,9 @@ import android.util.Size
 import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CameraCommand
 import io.github.hyird.evcam.domain.camera.RecordingIntentPolicy
-import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.camera.CameraEngine
+import io.github.hyird.evcam.media.camera.RecordingAccess
 import io.github.hyird.evcam.permissions.AdbPermissionHelper
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.SettingsRepository
@@ -19,9 +19,10 @@ import io.github.hyird.evcam.service.display.DisplayPowerOrchestrator
 import io.github.hyird.evcam.service.keepalive.KeepAliveOrchestrator
 import io.github.hyird.evcam.service.keepalive.ManualExit
 import io.github.hyird.evcam.service.preview.BlindSpotController
+import io.github.hyird.evcam.service.preview.BlindSpotWindowRequest
+import io.github.hyird.evcam.service.preview.EnginePreviewCommands
 import io.github.hyird.evcam.service.preview.FisheyePreviewController
 import io.github.hyird.evcam.service.preview.PreviewLeaseManager
-import io.github.hyird.evcam.service.preview.PreviewLeaseManager.Owner.BLIND_SPOT
 import io.github.hyird.evcam.service.recording.RecordingTrip
 import io.github.hyird.evcam.service.status.RecordingUiState
 import io.github.hyird.evcam.service.status.ServiceStatusReporter
@@ -50,37 +51,26 @@ internal class CameraServiceRuntime(
         onDisplayOn = ::displayOn,
     )
     private val ui = UiVisibilityOrchestrator(service, engine::setMainPreviewVisible)
-    private val leases = PreviewLeaseManager(engine, display::isOn)
-    private val fisheye = FisheyePreviewController(
-        service, engine, leases, display::isOn, ::blindSpotActive, status::showToast,
-    )
+    private val leases = PreviewLeaseManager(EnginePreviewCommands(engine, display::isOn))
+    private val fisheye = FisheyePreviewController(service, engine, leases, display::isOn, status::showToast)
     private val blindSpot = BlindSpotController(
         context = service,
         scope = scope,
+        engine = engine,
+        leases = leases,
+        ui = ui,
+        fisheye = fisheye,
         isDisplayPowerOn = display::isOn,
-        isUiVisible = ui::isVisible,
         shouldAvoidWindow = ::avoidBlindSpot,
         avoidanceTarget = ::avoidanceTarget,
-        previewIndexForSide = engine::previewIndexForPosition,
-        previewDescription = engine::previewDescription,
-        attachPreview = { index, surface, correction -> leases.attach(index, surface, BLIND_SPOT, correction) },
-        updatePrimaryCorrection = leases::updateBlindSpotCorrection,
-        detachPreview = leases::detach,
-        previewInputSize = engine::previewInputSize,
-        renderedFrames = engine::previewRenderedFrames,
-        hideFisheyePreview = fisheye::hide,
-        hideUi = ui::hideForAvoidance,
         showToast = status::showToast,
-        attachSecondaryPreview = engine::attachSecondaryPreviewSurface,
-        detachSecondaryPreview = engine::detachSecondaryPreviewSurface,
-        setSecondaryPreviewCorrection = engine::setSecondaryPreviewCorrection,
     )
     private val signals = VehicleSignals(scope, blindSpot::onTurnSignal) {
         if (display.isOn()) {
             if (ui.isVisible) ui.hideForAvoidance() else ui.showFromCustomKey()
         }
     }
-    private val trip = RecordingTrip(service)
+    private val trip = RecordingTrip(service, scope, status::showToast)
     private val recording = RecordingIntentPolicy(startupPolicy().autoStartRecording, trip.restore())
     private val avoidance = AvoidanceController(
         context = service,
@@ -108,7 +98,7 @@ internal class CameraServiceRuntime(
         clearPreviews = ::clearPreviews,
         saveLog = AppLog::saveToPersistentLog,
     )
-    private val keepAlive = KeepAliveOrchestrator(service, display::isOn)
+    private val keepAlive = KeepAliveOrchestrator(service, scope, display::isOn)
     private val permissions = PermissionPatrol(
         scope = scope,
         inspect = { AdbPermissionHelper(service).inspectPermissions() },
@@ -120,7 +110,6 @@ internal class CameraServiceRuntime(
         blindSpot = blindSpot,
         signals = signals,
         avoidance = avoidance,
-        keepAlive = keepAlive,
         onAutoOptimizeG2dEnabled = {
             if (!closed && display.isOn()) {
                 scope.launch {
@@ -145,7 +134,9 @@ internal class CameraServiceRuntime(
     fun start() {
         storage.start()
         powerPolicy.start()
-        status.updateIntent(recording.wanted, recording.requested)
+        scope.launch {
+            RecordingAccess.paused.collect { if (!closed) applyRecordingIntent() }
+        }
         settings.start(scope)
         signals.setActive(display.isOn())
         keepAlive.start()
@@ -159,7 +150,7 @@ internal class CameraServiceRuntime(
             is CameraCommand.ShowFisheye -> fisheye.show(command.index)
             CameraCommand.HideFisheye -> fisheye.hide()
             is CameraCommand.ShowBlindSpot -> blindSpot.showPreview(command.side.position)
-            CameraCommand.HideBlindSpot -> blindSpot.hide()
+            CameraCommand.HideBlindSpot -> blindSpot.hidePreview()
         }
     }
 
@@ -181,7 +172,6 @@ internal class CameraServiceRuntime(
     }
 
     private fun startupPolicy() = SettingsRepository.startupPolicy(service)
-    private fun blindSpotActive(): Boolean = blindSpot.activeCameraIndex >= 0
     private fun avoidBlindSpot(): Boolean = avoidance.shouldAvoidBlindSpotWindow()
     private fun avoidanceTarget(): String? = avoidance.activeTarget
 
@@ -192,23 +182,24 @@ internal class CameraServiceRuntime(
     }
 
     private fun applyRecordingIntent() {
-        if (lastWanted != recording.wanted || lastRequested != recording.requested) {
+        val requested = recording.requested && !RecordingAccess.paused.value
+        if (lastWanted != recording.wanted || lastRequested != requested) {
             lastWanted = recording.wanted
-            lastRequested = recording.requested
+            lastRequested = requested
             AppLog.i(
                 "CameraService",
-                "recording intent wanted=${recording.wanted} requested=${recording.requested} displayOn=${display.isOn()} avoidance=${avoidance.activeTarget}",
+                "recording intent wanted=${recording.wanted} requested=$requested displayOn=${display.isOn()} avoidance=${avoidance.activeTarget}",
             )
         }
-        engine.setRecordingRequested(recording.requested)
-        status.updateIntent(recording.wanted, recording.requested)
+        engine.setRecordingRequested(requested)
+        status.updateIntent(recording.wanted, requested)
     }
 
     private fun toggleManually(coldStart: Boolean) {
         if (coldStart) recording.requestManually(true) else recording.toggle()
         trip.save(recording.wanted)
         applyRecordingIntent()
-        if (recording.wanted && !recording.requested) status.showToast("已请求录制，暂停解除后自动开始")
+        if (recording.wanted && lastRequested == false) status.showToast("已请求录制，暂停解除后自动开始")
     }
 
     private fun clearPreviews() {
@@ -229,25 +220,17 @@ internal class CameraServiceRuntime(
     }
 
     override fun previewInputSize(index: Int): Size? = engine.previewInputSize(index)
-    override fun previewIndexForPosition(position: String) = engine.previewIndexForPosition(position)
     override fun previewRenderedFrames(index: Int) = engine.previewRenderedFrames(index)
     override fun attachCompositePreviewSurface(surface: Surface) = engine.attachCompositePreviewSurface(surface)
-    override fun detachCompositePreviewSurface(surface: Surface) = engine.detachCompositePreviewSurface(surface)
+    override fun detachCompositePreviewSurface(lease: Long) = engine.detachCompositePreviewSurface(lease)
 
-    override fun attachBlindSpotPreviewSurface(index: Int, surface: Surface, correction: BlindSpotCorrection) =
-        leases.attach(index, surface, BLIND_SPOT, correction)
-
-    override fun updateBlindSpotPreviewCorrection(index: Int, correction: BlindSpotCorrection) =
-        leases.updateBlindSpotCorrection(index, correction)
-
-    override fun detachBlindSpotPreviewSurface(index: Int, surface: Surface) = leases.detach(index, surface)
-    override fun dismissBlindSpotSession(sessionId: Long) = blindSpot.dismissSession(sessionId)
+    override fun openBlindSpotWindow(request: BlindSpotWindowRequest) =
+        if (closed) null else blindSpot.openSmallWindow(request)
 
     override fun shutdownFromUi() {
         if (closed) return
         AppLog.i("CameraService", "shutdown requested from UI")
-        ManualExit.mark(service)
-        service.shutdown()
+        ManualExit.mark(service) { if (!closed) service.shutdown() }
     }
 
     override fun close() {

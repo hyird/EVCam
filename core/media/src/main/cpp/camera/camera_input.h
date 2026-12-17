@@ -13,6 +13,18 @@ namespace evcam {
 
 class Compositor;
 
+enum class CaptureFormat : int32_t {
+#define FORMAT(name, code) name = code,
+#include "jni/capture_format.def"
+#undef FORMAT
+};
+
+struct CaptureStream {
+    int width, height;
+    CaptureFormat format;
+    int minFps, maxFps;
+};
+
 struct ImageReaderHandle {
     AImageReader* reader = nullptr;
     std::atomic<Compositor*> compositor{nullptr};
@@ -33,8 +45,7 @@ struct ImageReaderHandle {
 
 struct CameraInputHandle;
 
-CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, const char* cameraId,
-                                  int width, int height, int minFps, int maxFps);
+CameraInputHandle* openCameraSlot(Compositor& compositor, int slot, std::string id, const CaptureStream& stream);
 void closeCameraSlot(Compositor* compositor, int slot, CameraInputHandle* camera);
 ANativeWindow* createSyntheticInputWindow(Compositor& compositor, int slot, int width, int height);
 

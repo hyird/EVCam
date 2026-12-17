@@ -3,234 +3,172 @@ package io.github.hyird.evcam.ui.playback
 import android.app.Activity
 import android.net.Uri
 import android.view.View
-import android.widget.Toast
-import android.widget.VideoView
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.databinding.ActivityVideoPlaybackBinding
+import io.github.hyird.evcam.domain.storage.PlaybackEdit
 import kotlinx.coroutines.CoroutineScope
-import java.io.File
 
+/** Owns the bound views and their callbacks, not selection, playback intent or edits. */
 internal class PlaybackPlayerController(
-    private val activity: Activity,
+    activity: Activity,
     scope: CoroutineScope,
     private val binding: ActivityVideoPlaybackBinding,
     private val images: PlaybackThumbnailLoader,
-    private val onSnapshotRequested: () -> Unit,
-    private val onLockRequested: () -> Unit,
-    private val onDeleteRequested: () -> Unit,
+    private val screen: PlaybackScreen,
+    private val submit: (PlaybackEdit?) -> Unit,
 ) {
     private val chrome = PlaybackPlayerChrome(activity, binding)
     private val progress = PlaybackProgressController(binding, scope)
-    private var selected: VideoGroup? = null
+    private var bound: PlaybackSession? = null
+    private var rendered: Transport? = null
     private var cancelPreview: (() -> Unit)? = null
-    private var playWhenPrepared = false
-    val showingPlayer: Boolean get() = chrome.showingPlayer
 
     fun attach() {
-        binding.btnPlayPause.setOnClickListener { togglePlayback() }
-        binding.btnPlayerBack.setOnClickListener { showListMode(stopPlayback = true) }
-        binding.btnSnapshot.setOnClickListener { onSnapshotRequested() }
-        binding.btnPlayerLock.setOnClickListener { onLockRequested() }
-        binding.btnPlayerDelete.setOnClickListener { onDeleteRequested() }
-        binding.gridContainer.setOnClickListener { togglePlayerUi() }
-        binding.videoFront.setOnClickListener { togglePlayerUi() }
-        binding.photoPreview.setOnClickListener { togglePlayerUi() }
-        binding.placeholderFront.setOnClickListener { togglePlayerUi() }
+        binding.btnPlayPause.setOnClickListener { bound?.let(screen::toggle) }
+        binding.btnPlayerBack.setOnClickListener { screen.back() }
+        binding.btnSnapshot.setOnClickListener {
+            bound?.let { submit(screen.snapshot(it, binding.videoFront.currentPosition)) }
+        }
+        binding.btnPlayerLock.setOnClickListener { bound?.let { submit(screen.toggleLock(it)) } }
+        binding.btnPlayerDelete.setOnClickListener { bound?.let(screen::askDelete) }
+        val toggleUi = View.OnClickListener {
+            screen.state.value.player?.let { chrome.togglePlayerUi(it.group.isPhoto) }
+        }
+        binding.gridContainer.setOnClickListener(toggleUi)
+        binding.videoFront.setOnClickListener(toggleUi)
+        binding.photoPreview.setOnClickListener(toggleUi)
+        binding.placeholderFront.setOnClickListener(toggleUi)
         chrome.installInsetsListener()
         progress.attach()
-        binding.videoFront.setOnErrorListener { _, _, _ ->
-            if (showingPlayer && currentVideo != null) {
-                showPlaybackError("视频无法播放或文件未完成: ${currentVideo?.name}")
-            }
-            true
+    }
+
+    fun render(state: PlaybackState) {
+        val player = state.player
+        if (player == null) {
+            if (bound != null) release()
+            if (chrome.showingPlayer) chrome.showListMode()
+            return
+        }
+        if (bound !== player.session) {
+            release()
+            bound = player.session
+            val group = player.group
+            chrome.showPlayerMode(photoMode = group.isPhoto)
+            binding.playerTitleDate.text = group.displayDate
+            binding.playerTitleTime.text = group.displayTime
+            binding.placeholderFront.visibility = View.GONE
+            binding.videoFront.visibility = if (group.isPhoto) View.GONE else View.VISIBLE
+            binding.photoPreview.visibility = if (group.isPhoto) View.VISIBLE else View.GONE
+            if (group.isPhoto) showPhoto(player) else bindVideo(player)
+        }
+        if (!player.group.isPhoto) {
+            updateEditActions(player.group.entry.locked, state.edit == null && state.confirmation == null)
+            if (player.transport != rendered) renderTransport(player.transport)
         }
     }
 
-    fun destroy() {
-        clearSelection()
-        chrome.destroy()
+    private fun updateEditActions(locked: Boolean, enabled: Boolean) {
+        binding.btnSnapshot.isEnabled = enabled
+        binding.btnPlayerLock.apply {
+            text = if (locked) "解锁" else "锁定"
+            contentDescription = if (locked) "已锁定，点击解锁录像" else "锁定录像，防止循环覆盖"
+            isEnabled = enabled
+            alpha = if (isEnabled) 1f else 0.4f
+        }
+        binding.btnPlayerDelete.apply {
+            isEnabled = enabled && !locked
+            alpha = if (isEnabled) 1f else 0.4f
+            contentDescription = if (locked) "请先解锁再删除" else "删除"
+        }
+    }
+
+    private fun bindVideo(player: PlaybackPlayer) {
+        val session = player.session
+        val view = binding.videoFront
+        view.setOnPreparedListener { media ->
+            if (bound !== session) return@setOnPreparedListener
+            media.isLooping = false
+            binding.totalTime.text = PlaybackTimeFormatter.formatDuration(media.duration)
+            binding.seekBar.max = media.duration.coerceAtLeast(1)
+            val position = player.resumePosition.coerceIn(0, binding.seekBar.max)
+            if (position > 0) view.seekTo(position)
+            binding.seekBar.progress = position
+            binding.currentTime.text = PlaybackTimeFormatter.formatDuration(position)
+            screen.prepared(session)
+        }
+        view.setOnCompletionListener { screen.completed(session) }
+        view.setOnErrorListener { _, _, _ ->
+            screen.failed(session)
+            true
+        }
+        view.setVideoURI(Uri.fromFile(player.group.file))
+    }
+
+    private fun renderTransport(transport: Transport) {
+        val view = binding.videoFront
+        val playing = transport == Transport.PLAYING
+        if (playing) {
+            if (rendered == Transport.COMPLETED) view.seekTo(0)
+            view.start()
+            progress.start()
+        } else {
+            progress.stop()
+            when (transport) {
+                Transport.PAUSED -> view.pause()
+                Transport.COMPLETED -> {
+                    binding.seekBar.progress = binding.seekBar.max
+                    binding.currentTime.text = binding.totalTime.text
+                }
+                Transport.FAILED -> {
+                    view.stopPlayback()
+                    binding.placeholderFront.visibility = View.VISIBLE
+                    progress.reset()
+                }
+                else -> Unit
+            }
+        }
+        rendered = transport
+        binding.btnPlayPause.setImageResource(if (playing) R.drawable.player_ic_pause else R.drawable.player_ic_play)
+        binding.btnPlayPause.contentDescription = if (playing) "暂停" else "播放"
+    }
+
+    private fun showPhoto(player: PlaybackPlayer) {
+        cancelPreview = images.preview(player.group) { bitmap ->
+            if (bound !== player.session) return@preview
+            cancelPreview = null
+            if (bitmap != null) binding.photoPreview.setImageBitmap(bitmap) else screen.failed(player.session)
+        }
+    }
+
+    fun exitPlayerImmersive() = chrome.exitPlayerImmersive()
+
+    fun stop() {
+        val position = binding.videoFront.currentPosition.coerceAtLeast(0)
+        release()
+        screen.stop(position)
+    }
+
+    private fun release() {
+        if (bound == null) return
+        bound = null
+        rendered = null
+        cancelPreview?.invoke()
+        cancelPreview = null
         progress.stop()
-        binding.seekBar.setOnSeekBarChangeListener(null)
+        progress.reset()
         binding.videoFront.apply {
             setOnPreparedListener(null)
             setOnCompletionListener(null)
             setOnErrorListener(null)
             stopPlayback()
+            // Surface recreation must not reopen an abandoned path on its own.
+            setVideoURI(null)
         }
         binding.photoPreview.setImageDrawable(null)
     }
 
-    fun pauseForLifecycle() {
-        chrome.exitPlayerImmersive()
-        pausePlayback()
-    }
-
-    fun clearSelection() {
-        selected = null
-        cancelPendingPlayback()
-    }
-
-    private fun cancelPendingPlayback() {
-        playWhenPrepared = false
-        cancelPreview?.invoke()
-        cancelPreview = null
-    }
-
-    val currentVideo: File? get() = selected?.takeUnless { it.isPhoto }?.file
-    val currentLocked: Boolean get() = selected?.entry?.locked == true
-    var editing = false
-        set(value) {
-            field = value
-            updateEditActions()
-        }
-
-    fun updateLock(file: File, locked: Boolean) {
-        val group = selected ?: return
-        if (file != currentVideo || locked == currentLocked) return
-        selected = VideoGroup(group.entry.copy(locked = locked), isPhoto = false)
-        updateEditActions()
-    }
-
-    private fun updateEditActions() {
-        binding.btnPlayerLock.apply {
-            text = if (currentLocked) "解锁" else "锁定"
-            contentDescription = if (currentLocked) "已锁定，点击解锁录像" else "锁定录像，防止循环覆盖"
-            isEnabled = !editing
-            alpha = if (isEnabled) 1f else 0.4f
-        }
-        binding.btnPlayerDelete.apply {
-            isEnabled = !editing && !currentLocked
-            alpha = if (isEnabled) 1f else 0.4f
-            contentDescription = if (currentLocked) "请先解锁再删除" else "删除"
-        }
-    }
-
-    fun stopCurrentPlaybackUi() {
-        progress.stop()
-        binding.videoFront.stopPlayback()
-        binding.videoFront.visibility = View.VISIBLE
-        binding.photoPreview.visibility = View.GONE
-        binding.photoPreview.setImageDrawable(null)
-        binding.placeholderFront.visibility = View.VISIBLE
-        setPlaybackButtonState(playing = false)
-        progress.reset()
-    }
-
-    fun showListMode(stopPlayback: Boolean, animate: Boolean = true) {
-        cancelPendingPlayback()
-        chrome.showListMode(stopPlayback, animate) { stopCurrentPlaybackUi() }
-    }
-
-    fun play(group: VideoGroup) {
-        cancelPendingPlayback()
-        selected = group
-        if (group.isPhoto) {
-            showPhoto(group)
-            return
-        }
-        updateEditActions()
-        chrome.showPlayerMode(photoMode = false)
-        updatePlayerTitle(group)
-        playFile(binding.videoFront, group.file)
-    }
-
-    fun exitPlayerImmersive() {
-        chrome.exitPlayerImmersive()
-    }
-
-    fun pausePlayback() {
-        playWhenPrepared = false
-        binding.videoFront.pause()
-        progress.stop()
-        setPlaybackButtonState(playing = false)
-    }
-
-    private fun playFile(view: VideoView, file: File) {
-        // The scanner already validated the file. A removed volume is reported by VideoView.
-        playWhenPrepared = true
-        chrome.updateActionsForMode(isPhoto = false)
-        binding.photoPreview.visibility = View.GONE
-        binding.videoFront.visibility = View.VISIBLE
-        binding.placeholderFront.visibility = View.GONE
-        setPlaybackButtonState(playing = false)
-        view.setOnPreparedListener { player ->
-            if (!showingPlayer || currentVideo != file) return@setOnPreparedListener
-            player.isLooping = false
-            binding.totalTime.text = PlaybackTimeFormatter.formatDuration(player.duration)
-            binding.seekBar.max = player.duration.coerceAtLeast(1)
-            binding.seekBar.progress = 0
-            binding.currentTime.text = "00:00"
-            if (playWhenPrepared) startPlayback()
-        }
-        view.setOnCompletionListener {
-            if (!showingPlayer || currentVideo != file) return@setOnCompletionListener
-            playWhenPrepared = false
-            setPlaybackButtonState(playing = false)
-            progress.stop()
-            binding.seekBar.progress = binding.seekBar.max
-            binding.currentTime.text = binding.totalTime.text
-        }
-        view.setVideoURI(Uri.fromFile(file))
-    }
-
-    private fun showPlaybackError(message: String) {
-        binding.videoFront.stopPlayback()
-        progress.stop()
-        binding.videoFront.visibility = View.VISIBLE
-        binding.photoPreview.visibility = View.GONE
-        binding.placeholderFront.visibility = View.VISIBLE
-        setPlaybackButtonState(playing = false)
-        progress.reset()
-        Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
-    }
-
-    private fun togglePlayback() {
-        if (selected?.isPhoto == true) return
-        if (binding.videoFront.isPlaying) {
-            pausePlayback()
-        } else {
-            startPlayback()
-        }
-    }
-
-    private fun updatePlayerTitle(group: VideoGroup) {
-        binding.playerTitleDate.text = group.displayDate
-        binding.playerTitleTime.text = group.displayTime
-    }
-
-    private fun togglePlayerUi() {
-        chrome.togglePlayerUi(photoMode = selected?.isPhoto == true)
-    }
-
-    private fun setPlaybackButtonState(playing: Boolean) {
-        binding.btnPlayPause.setImageResource(if (playing) R.drawable.player_ic_pause else R.drawable.player_ic_play)
-        binding.btnPlayPause.contentDescription = if (playing) "暂停" else "播放"
-    }
-
-    private fun startPlayback() {
-        if (selected?.isPhoto == true) return
-        playWhenPrepared = true
-        binding.videoFront.start()
-        progress.start()
-        setPlaybackButtonState(playing = true)
-    }
-
-    private fun showPhoto(group: VideoGroup) {
-        chrome.showPlayerMode(photoMode = true)
-        updatePlayerTitle(group)
-        progress.stop()
-        chrome.updateActionsForMode(isPhoto = true)
-        binding.videoFront.stopPlayback()
-        binding.videoFront.visibility = View.GONE
-        binding.photoPreview.visibility = View.VISIBLE
-        binding.photoPreview.setImageDrawable(null)
-        binding.placeholderFront.visibility = View.GONE
-        cancelPreview = images.preview(group) { bitmap ->
-            cancelPreview = null
-            if (bitmap != null) binding.photoPreview.setImageBitmap(bitmap)
-            else Toast.makeText(activity, "图片加载失败", Toast.LENGTH_SHORT).show()
-        }
-        progress.reset()
-        setPlaybackButtonState(playing = false)
+    fun destroy() {
+        chrome.destroy()
+        binding.seekBar.setOnSeekBarChangeListener(null)
     }
 }

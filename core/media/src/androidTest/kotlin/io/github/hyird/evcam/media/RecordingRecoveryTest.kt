@@ -10,6 +10,7 @@ import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.RecordingStage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -40,10 +41,15 @@ class RecordingRecoveryTest {
             }
             surface = producer
             fun startIn(target: File) {
-                check(GlesNative.startRecording(handle, target.absolutePath, 320, 240, 2_000_000, 30,
-                    60_000, 1_704_067_200_000L, 0, "", false, PlaybackCacheMaintainer.SegmentListener(context))) {
-                    GlesNative.getLastError()
-                }
+                val profile = EncodingProfile(
+                    codecName = "", hevc = false, hardware = false, dual = false,
+                    width = 320, height = 240, rateHint = 30, bitrates = 2_000_000..2_000_000,
+                )
+                val stage = GlesNative.startRecording(
+                    handle, target.absolutePath, profile, 60_000, 1_704_067_200_000L, 0,
+                    PlaybackCacheMaintainer.SegmentListener(context),
+                )
+                check(stage == RecordingStage.NONE) { "$stage: ${GlesNative.getLastError()}" }
                 val metrics = NativeMetricsSnapshot()
                 val deadline = SystemClock.elapsedRealtime() + 5_000
                 var frame = 0
@@ -72,7 +78,8 @@ class RecordingRecoveryTest {
             assertTrue(samples.size >= 4)
             val complete = final.readBytes()
             // Simulate a previously protected recording interrupted before publication.
-            assertTrue(NativePlayback.setLocked(roots, final.path, true))
+            assertEquals(io.github.hyird.evcam.domain.storage.PlaybackEditResult.APPLIED,
+                NativePlayback.setLocked(roots, NativePlayback.scan(roots, false, arrayOf(final.path)).single().identity, true))
             check(final.renameTo(live))
             File(live.path + ".idx").writeBytes(journal)
             // This complete file is no longer held by the writer. Even a recording
@@ -108,17 +115,20 @@ class RecordingRecoveryTest {
             assertTrue(entries.getValue(final.path).locked)
             assertFalse(live.exists() || File(live.path + ".idx").exists())
             assertArrayEquals(complete, final.readBytes())
-            assertFalse(NativePlayback.deleteVideo(roots, final.path))
-            assertTrue(NativePlayback.setLocked(roots, final.path, false))
+            val id = entries.getValue(final.path).identity
+            val locked = io.github.hyird.evcam.domain.storage.PlaybackEditResult.LOCKED
+            val applied = io.github.hyird.evcam.domain.storage.PlaybackEditResult.APPLIED
+            assertEquals(locked, NativePlayback.deleteVideo(roots, id))
+            assertEquals(applied, NativePlayback.setLocked(roots, id, false))
             assertFalse(NativePlayback.scan(roots, false, arrayOf(final.path)).single().locked)
-            assertTrue(NativePlayback.setLocked(roots, final.path, true))
-            assertFalse(NativePlayback.deleteVideo(roots, final.path))
-            assertTrue(NativePlayback.setLocked(roots, final.path, false))
-            assertTrue(NativePlayback.deleteVideo(roots, final.path))
+            assertEquals(applied, NativePlayback.setLocked(roots, id, true))
+            assertEquals(locked, NativePlayback.deleteVideo(roots, id))
+            assertEquals(applied, NativePlayback.setLocked(roots, id, false))
+            assertEquals(applied, NativePlayback.deleteVideo(roots, id))
 
             val repaired = File(directory, "20240201_000001_002.mp4")
             assertTrue(entries.getValue(repaired.path).locked)
-            assertFalse(NativePlayback.deleteVideo(roots, repaired.path))
+            assertEquals(locked, NativePlayback.deleteVideo(roots, entries.getValue(repaired.path).identity))
             assertTrue(placeholder.isFile && placeholder.length() == 0L && originalLock.isFile)
             assertArrayEquals(journal, occupied.readBytes())
             assertTimestamps(samples.dropLast(1), repaired)

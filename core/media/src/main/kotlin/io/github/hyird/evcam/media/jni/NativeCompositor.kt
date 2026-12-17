@@ -3,10 +3,11 @@ package io.github.hyird.evcam.media.jni
 import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
-import io.github.hyird.evcam.domain.settings.FisheyeParams
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import io.github.hyird.evcam.media.camera.CapturePlan
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
 import io.github.hyird.evcam.media.recording.EncodingProfile
+import io.github.hyird.evcam.media.recording.RecordingStage
 import java.io.File
 
 /** Serialized by the CameraEngine control coroutine and its slot hardware transitions. */
@@ -17,31 +18,18 @@ internal class NativeCompositor : AutoCloseable {
 
     fun configure(lenses: SettingsSnapshot.Fisheye): Boolean {
         if (!isAvailable) return false
-        val profiles = FloatArray(2 * CAMERA_SLOT_COUNT * 11)
-        var i = 0
-        fun append(p: FisheyeParams) {
-            profiles[i++] = p.k1
-            profiles[i++] = p.k2
-            profiles[i++] = p.k3
-            profiles[i++] = p.k4
-            profiles[i++] = p.zoom
-            profiles[i++] = p.centerX
-            profiles[i++] = p.centerY
-            profiles[i++] = p.fx
-            profiles[i++] = p.fy
-            profiles[i++] = p.sourceWidth
-            profiles[i++] = p.sourceHeight
+        val profiles = FloatArray(2 * CAMERA_SLOT_COUNT * LensLayout.STRIDE)
+        repeat(CAMERA_SLOT_COUNT) {
+            LensLayout.put(profiles, it, lenses.paramsForIndex(it))
+            LensLayout.put(profiles, CAMERA_SLOT_COUNT + it, lenses.blindSpotParamsForIndex(it))
         }
-        repeat(CAMERA_SLOT_COUNT) { append(lenses.paramsForIndex(it)) }
-        repeat(CAMERA_SLOT_COUNT) { append(lenses.blindSpotParamsForIndex(it)) }
-        return GlesNative.configure(handle, lenses.enabled, lenses.blindSpotEnabled, profiles)
+        return GlesNative.configure(handle, LensLayout.VERSION, lenses.enabled, lenses.blindSpotEnabled, profiles)
     }
 
-    fun openCameraInput(
-        index: Int, cameraId: String, width: Int, height: Int, minFps: Int, maxFps: Int,
-    ): Long = if (isAvailable) {
-        GlesNative.openCameraInput(handle, index, cameraId, width, height, minFps, maxFps)
-    } else 0L
+    fun openCameraInput(index: Int, plan: CapturePlan): Long = with(plan) {
+        if (isAvailable) GlesNative.openCameraInput(handle, index, cameraId, width, height, format.code, minFps, maxFps)
+        else 0L
+    }
 
     fun closeCameraInput(index: Int, camera: Long) {
         if (isAvailable && camera != 0L) GlesNative.closeCameraInput(handle, index, camera)
@@ -62,17 +50,14 @@ internal class NativeCompositor : AutoCloseable {
     fun startRecording(
         directory: File, profile: EncodingProfile, durationMs: Long, wallMs: Long, reserve: Long,
         listener: PlaybackCacheMaintainer.SegmentListener,
-    ): Boolean = GlesNative.startRecording(
-        handle, directory.absolutePath, profile.width, profile.height,
-        profile.bitrate, profile.rateHint, durationMs, wallMs, reserve, profile.codecName, profile.hevc,
-        listener, profile.dual, profile.cbr,
-    )
+    ): RecordingStage = if (isAvailable) {
+        GlesNative.startRecording(handle, directory.absolutePath, profile, durationMs, wallMs, reserve, listener)
+    } else RecordingStage.PRESENT
 
     fun requestBitrate(bitrate: Int) = GlesNative.requestBitrate(handle, bitrate)
-    fun configureNext(directory: File, durationMs: Long, reserve: Long) =
-        GlesNative.configureNext(handle, directory.absolutePath, durationMs, reserve)
+    fun configureNext(directory: File, durationMs: Long, reserve: Long, destinationId: Long) =
+        GlesNative.configureNext(handle, directory.absolutePath, durationMs, reserve, destinationId)
 
-    fun usingDirectory(directory: File): Boolean = GlesNative.usingDirectory(handle, directory.absolutePath)
     suspend fun stopRecording(released: () -> Unit) = GlesNative.stopRecording(handle, 2_000L, released)
     fun recordingError() = GlesNative.recordingError(handle)
 

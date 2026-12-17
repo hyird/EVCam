@@ -67,6 +67,10 @@ android {
 dependencies {
     implementation(project(":core:domain"))
     implementation(project(":core:platform"))
+    implementation(project(":core:settings"))
+    implementation(project(":core:storage"))
+    implementation(project(":core:runtime"))
+    implementation(project(":core:update"))
     implementation(project(":core:vehicle"))
     implementation(project(":core:media"))
 
@@ -74,6 +78,7 @@ dependencies {
     implementation(libs.material)
     implementation(libs.activity)
     implementation(libs.lifecycle.runtime)
+    implementation(libs.lifecycle.viewmodel)
     implementation(libs.constraintlayout)
     implementation(libs.recyclerview)
     implementation(libs.swiperefreshlayout)

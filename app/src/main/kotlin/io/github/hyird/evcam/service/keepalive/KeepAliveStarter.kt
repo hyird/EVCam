@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import io.github.hyird.evcam.platform.settings.SettingsStore
 import io.github.hyird.evcam.service.CameraForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,10 +17,11 @@ import kotlinx.coroutines.launch
 
 /** Main looper only. A running camera service needs neither polling nor a second foreground service. */
 internal object KeepAliveStarter {
-    private val process = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val process = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val gate = RestartGate()
     private var pending: Job? = null
     private var enabled: Boolean? = null
+    private var scheduledGeneration: Long? = null
     var listening = false
         private set
     private val wake = object : BroadcastReceiver() {
@@ -28,10 +30,22 @@ internal object KeepAliveStarter {
         }
     }
 
-    fun setEnabled(context: Context, value: Boolean) {
-        if (enabled == value) return
+    fun observe(context: Context) {
+        val app = context.applicationContext
+        process.launch {
+            SettingsStore.initialize(app)
+            SettingsStore.persistence(app).collect {
+                val generation = ManualExit.generation(app)
+                setEnabled(app, ManualExit.canRestart(app, generation), generation)
+            }
+        }
+    }
+
+    private fun setEnabled(context: Context, value: Boolean, generation: Long) {
+        if (enabled == value && (!value || scheduledGeneration == generation)) return
         enabled = value
-        if (value) KeepAliveScheduler.schedule(context) else {
+        scheduledGeneration = if (value) generation else null
+        if (value) KeepAliveScheduler.schedule(context, generation) else {
             cancelPending()
             KeepAliveScheduler.cancel(context)
         }

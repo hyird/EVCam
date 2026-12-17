@@ -11,6 +11,7 @@ import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.RecordingStage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -39,10 +40,15 @@ class RecordingRotationTest {
             surface = producer
             val listener = PlaybackCacheMaintainer.SegmentListener(context)
             val metrics = NativeMetricsSnapshot()
-            fun start(reserve: Long) = GlesNative.startRecording(handle, first.path, 320, 240, 4_000_000, 30,
-                1_000, 1_704_067_200_000L, reserve, "", false, listener)
-            assertFalse(GlesNative.prepareStorage(first.path, 4_000_000, 1_000, Long.MAX_VALUE, 0, 0, null))
-            assertTrue(GlesNative.prepareStorage(first.path, 4_000_000, 1_000, 0, 0, 0, null))
+            val profile = EncodingProfile(
+                codecName = "", hevc = false, hardware = false, dual = false,
+                width = 320, height = 240, rateHint = 30, bitrates = 2_000_000..4_000_000,
+            )
+            fun start(reserve: Long) = GlesNative.startRecording(
+                handle, first.path, profile, 1_000, 1_704_067_200_000L, reserve, listener,
+            )
+            assertFalse(GlesNative.prepareStorage(first.path, 4_000_000, 1_000, Long.MAX_VALUE, 0, 0, null) { true })
+            assertTrue(GlesNative.prepareStorage(first.path, 4_000_000, 1_000, 0, 0, 0, null, null))
             var number = 0
             fun feedUntil(done: () -> Boolean) {
                 val deadline = SystemClock.elapsedRealtime() + 5_000
@@ -60,12 +66,14 @@ class RecordingRotationTest {
             }
             // Free space may have changed since preparation. The muxer must still
             // refuse the first file and preserve the storage fault through EOS.
-            check(start(Long.MAX_VALUE)) { GlesNative.getLastError() }
+            check(start(Long.MAX_VALUE) == RecordingStage.NONE) { GlesNative.getLastError() }
             feedUntil { !metrics.active }
             assertEquals(RecordingStage.PREPARE, metrics.fault)
             assertEquals(RecordingStage.PREPARE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
             assertTrue(first.listFiles()!!.isEmpty())
-            check(start(0)) { GlesNative.getLastError() }
+            // A rejected start must report this attempt, not the previous writer's PREPARE failure.
+            assertEquals(RecordingStage.CONFIGURATION, start(-1))
+            check(start(0) == RecordingStage.NONE) { GlesNative.getLastError() }
             metrics.read(handle)
             assertEquals(-1L, metrics.recording().writeLagMs)
             feedUntil { metrics.recording().writtenSamples > 0 }
@@ -75,17 +83,18 @@ class RecordingRotationTest {
             val live = first.listFiles()!!.single {
                 it.name.endsWith(".mp4.recording") && File(it.path + ".idx").length() > 0
             }
-            assertFalse(NativePlayback.setLocked(arrayOf(first.path), live.path.removeSuffix(".recording"), true))
+            assertTrue(NativePlayback.scan(arrayOf(first.path), false, arrayOf(live.path.removeSuffix(".recording"))).isEmpty())
             GlesNative.requestBitrate(handle, 2_000_000)
             feedUntil { metrics.recording().bitrate == 2_000_000 }
             assertEquals(0, metrics.recording().segmentIndex)
-            GlesNative.configureNext(handle, second.path, 60_000, 0)
-            assertTrue(GlesNative.usingDirectory(handle, first.path))
-            assertFalse(GlesNative.usingDirectory(handle, second.path))
+            val destination = 0x1_0000_0001L
+            GlesNative.configureNext(handle, second.path, 60_000, 0, destination)
+            metrics.read(handle)
+            assertEquals(0L, metrics.destinationId)
             feedUntil { metrics.recording().segmentIndex == 1 }
+            assertEquals(destination, metrics.destinationId)
             // The file starts at zero again, but write lag must stay on the session timeline.
             feedUntil { metrics.recording().writeLagMs in 0L..499L }
-            assertTrue(GlesNative.usingDirectory(handle, second.path))
             assertEquals(2_000_000, metrics.recording().bitrate)
             assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
             for (directory in listOf(first, second)) {

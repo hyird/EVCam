@@ -1,12 +1,5 @@
 package io.github.hyird.evcam.media.recording
 
-/** Order matches recording_health.h. Only a terminal fault or a sustained stall changes policy. */
-internal enum class RecordingStage {
-    NONE, CAPTURE, PRESENT, CODEC, KEYFRAME, PREPARE, WRITE, INDEX, SYNC, PUBLISH, DRAIN, PREVIOUS_DESTINATION;
-
-    val storage: Boolean get() = this >= PREPARE && this <= PUBLISH
-}
-
 internal data class RecordingMetrics(
     val requestedFrames: Long,
     val renderedFrames: Long,
@@ -28,4 +21,5 @@ internal data class RecordingMetrics(
     val gopWaitUs: Long = 0,
     // The latest capture and completed write use the same session timeline. -1 until the first write.
     val writeLagMs: Long = -1,
+    val ispRejected: Long = 0,
 )

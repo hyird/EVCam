@@ -2,18 +2,96 @@
 #include "parallel_batch.h"
 #include "render/fisheye_lut.h"
 #include "render/hardware_buffer_cache.h"
+#include "render/render_loop.h"
 #include "render/renderer_geometry.h"
 #include "render/window_policy.h"
 
 #include <cassert>
-#include <memory>
 #include <cmath>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 
 using namespace evcam;
 using namespace evcam::geometry;
 using namespace std::chrono_literals;
+
+// The looper may fail while a command is pending, or just after committing
+// an ownership transfer but before the borrower has observed its result.
+static void terminalRenderChannel(bool committed) {
+    std::mutex mutex;
+    RenderChannel channel;
+    channel.start();
+    const RenderChannel::Command command;
+    std::promise<void> submitted, competing;
+    auto borrower = std::async(std::launch::async, [&] {
+        std::unique_lock lock(mutex);
+        RenderChannel::Request request{command, false};
+        return channel.submit(lock, request, [&] { submitted.set_value(); });
+    });
+    assert(submitted.get_future().wait_for(1s) == std::future_status::ready);
+    auto next = std::async(std::launch::async, [&] {
+        std::unique_lock lock(mutex);
+        competing.set_value();
+        RenderChannel::Request request{command, false};
+        return channel.submit(lock, request, [] { assert(false); });
+    });
+    assert(competing.get_future().wait_for(1s) == std::future_status::ready);
+    bool released = false;
+    auto render = std::async(std::launch::async, [&] {
+        std::unique_lock lock(mutex);
+        if (committed) channel.complete(true);
+        channel.retire(lock);
+        return released;
+    });
+    assert(borrower.wait_for(1s) == std::future_status::ready && borrower.get() == committed);
+    assert(next.wait_for(1s) == std::future_status::ready && !next.get());
+    {
+        std::unique_lock lock(mutex);
+        RenderChannel::Request late{command, false};
+        assert(!channel.submit(lock, late, [] { assert(false); }));
+        assert(render.wait_for(0s) == std::future_status::timeout);
+        released = true;
+        channel.stop();
+    }
+    assert(render.wait_for(1s) == std::future_status::ready && render.get());
+}
+
+static void previewBindingRecovery() {
+    OutputMasks outputs;
+    constexpr auto composite = OutputMasks::compositeBit;
+    constexpr auto main = OutputMasks::previewBit(2, false);
+    constexpr auto second = OutputMasks::previewBit(2, true);
+    assert(outputs.bind(composite) && outputs.bind(main) && outputs.bind(second));
+    assert(!outputs.readyOutputs && outputs.previewMask() == 0b0100);
+    outputs.presented(second);
+    assert(outputs.readyOutputs == 0x80);  // A peer cannot mark the primary ready.
+    outputs.presented(main);
+    assert(!outputs.bind(main));  // Replacement rejected, old presentation preserved.
+    assert(outputs.readyOutputs == 0x88);
+
+    SurfaceRetry retry;
+    auto now = SurfaceRetry::Clock::time_point{};
+    for (int i = 0; i < 4; ++i) {
+        outputs.lost(main, retry.failed(now));
+        assert(outputs.readyOutputs == second);
+        if (i < 3) assert(!outputs.bind(main));
+        now += 500ms;
+    }
+    assert(outputs.boundOutputs == (composite | second));
+    assert(outputs.bind(main) && outputs.readyOutputs == second);
+    outputs.lost(second, false);
+    assert(outputs.previewMask() == 0b0100 && !outputs.readyOutputs);
+    outputs.presented(main);
+    outputs.presented(composite);
+    outputs.lost(main, false);
+    assert(!outputs.previewMask() && outputs.readyOutputs == composite);
+    outputs.lost(composite, false);
+    assert(!outputs.hasComposite() && !outputs.readyOutputs);
+    assert(outputs.bind(composite) && !outputs.readyOutputs);
+}
 
 static void previewIsolation() {
     PreviewBackoff slow, peer;
@@ -287,6 +365,9 @@ int main() {
     static_assert(batchWidth(8, 0) == 1 && batchWidth(8, 2) == 1);
     static_assert(batchWidth(8, 4) == 2 && batchWidth(8, 32) == 4 && batchWidth(1, 8) == 1);
     lensSnapshotsRemainValidAcrossEdits();
+    terminalRenderChannel(false);
+    terminalRenderChannel(true);
+    previewBindingRecovery();
     previewIsolation();
     boundedSurfaceRecovery();
     swapPercentiles();

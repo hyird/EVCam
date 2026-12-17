@@ -11,9 +11,12 @@ struct StagedVideo {
     int directory;
     int source;
     const std::string& name;  // 始终使用原名定位暂存文件和索引。
-    struct stat original;
+    const struct stat& original;
     const std::string& root;
     const struct stat* placeholder;
+    // 非空时 source 已是待确认的成片，只能验证并完成这次安装，不能再次重封装。
+    writer::PendingInstall* pending = nullptr;
+    const struct stat* journal = nullptr;
 
     // 发布已验证的原片或重封装文件。仅扫描时已存在的空占位允许改用后缀。
     writer::Publication publish(int output, const char* replacement = nullptr) const;

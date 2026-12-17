@@ -3,6 +3,8 @@
 #undef NDEBUG
 #endif
 
+#include "playback/playback_files.h"
+#include "playback/recovery_file.h"
 #include "playback/staging.h"
 #include "playback/recovery_samples.h"
 #include "recording/recording_health.h"
@@ -29,12 +31,13 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
-// 此独立可执行文件只替换车机不支持的两个系统调用。占位、改名、扫描、
-// 锁和清理仍在真实目录上执行，发布模块与本测试一起链接。
+// 只在指定的提交边界注入系统故障。目录项、硬链接、占位和锁均使用真实文件系统。
 extern "C" int renameat2(int, const char*, int, const char*, unsigned int) noexcept {
     errno = ENOSYS;
     return -1;
@@ -42,7 +45,19 @@ extern "C" int renameat2(int, const char*, int, const char*, unsigned int) noexc
 
 static int linkError = ENOSYS;
 static bool replaceSource = false;
-extern "C" int linkat(int dir, const char* source, int, const char*, int) noexcept {
+enum class Interruption { None, BeforeLink, AfterLink, LostAcknowledgement };
+static Interruption interruption = Interruption::None;
+extern "C" int linkat(int dir, const char* source, int destination, const char* target, int flags) noexcept {
+    if (interruption == Interruption::BeforeLink) _exit(42);
+    if (!linkError) {
+        const int result = static_cast<int>(syscall(SYS_linkat, dir, source, destination, target, flags));
+        if (!result && interruption == Interruption::AfterLink) _exit(42);
+        if (!result && interruption == Interruption::LostAcknowledgement) {
+            errno = EIO;
+            return -1;
+        }
+        return result;
+    }
     if (replaceSource) {
         assert(renameat(dir, source, dir, "original") == 0);
         const int other = openat(dir, source, O_CREAT | O_EXCL | O_WRONLY, 0600);
@@ -50,6 +65,26 @@ extern "C" int linkat(int dir, const char* source, int, const char*, int) noexce
     }
     errno = linkError;
     return -1;
+}
+
+struct SyncFault {
+    int error = 0;
+    const char* installed = nullptr;
+    nlink_t links = 0;
+    const char* retired = nullptr;
+};
+static thread_local SyncFault directoryFault;
+
+extern "C" int fsync(int fd) {
+    struct stat info{};
+    if (directoryFault.error && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) &&
+        (!directoryFault.installed || (lstat(directoryFault.installed, &info) == 0 && info.st_size > 0 &&
+                                       info.st_nlink == directoryFault.links)) &&
+        (!directoryFault.retired || (lstat(directoryFault.retired, &info) != 0 && errno == ENOENT))) {
+        errno = directoryFault.error;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_fsync, fd));
 }
 
 namespace {
@@ -512,6 +547,239 @@ void repairedRecordingKeepsProtectionOnUnsupportedStorage() {
     assert(unlink(target.c_str()) == 0 && unlink((recovered + ".lock").c_str()) == 0);
 }
 
+void writeJournal(int fd) {
+    constexpr uint8_t sps[]{0, 0, 0, 1, 0x67}, pps[]{0, 0, 0, 1, 0x68};
+    assert(evcam::writer::writeRecoveryHeader(fd, false, 1280, 720, sps, sizeof(sps), pps, sizeof(pps)));
+}
+
+// 主机没有 MediaExtractor。这里从已确认有效的样本开始，索引仍需真实打开和识别。
+void resumeValidated(const evcam::StagedVideo& candidate) {
+    auto file = candidate;
+    evcam::recovery::Descriptor index(openat(file.directory, (file.name + ".recording.idx").c_str(),
+                                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat journal{};
+    evcam::writer::RecoveryHeader header{};
+    assert(index.fd >= 0 && fstat(index.fd, &journal) == 0);
+    assert(evcam::writer::readRecoveryHeader(index.fd, header) == evcam::writer::RecoveryRead::Ready);
+    file.journal = &journal;
+    assert(file.publish(file.source));
+}
+
+void interruptedLinkRecoversOnce(Interruption point) {
+    RecordingDirectory storage;
+    const std::vector<std::string> dirs{storage.directory};
+    SegmentFile current;
+    assert(current.create(storage.directory, kWallMs));
+    const auto target = current.path();
+    const auto staging = target + ".recording";
+    assert(write(current.fd(), "V", 1) == 1);
+    writeJournal(current.indexFd());
+    const auto child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        interruption = point;
+        linkError = 0;
+        current.publish();
+        _exit(1);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    current.retain();
+    struct stat info{};
+    assert(stat(staging.c_str(), &info) == 0);
+    assert(info.st_nlink == (point == Interruption::BeforeLink ? 1U : 2U));
+    assert(evcam::scanPlayback(dirs, false).empty());
+    evcam::visitStaging(dirs, resumeValidated);
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    const auto files = evcam::scanPlayback(dirs, false);
+    assert(files.size() == 1 && files.front().path == target);
+    assert(access(staging.c_str(), F_OK) != 0 && access((staging + ".idx").c_str(), F_OK) != 0);
+    checkMarkerAndRemove(target, 'V');
+}
+
+void onlyExactLegacyPairsCanBeRetired() {
+    RecordingDirectory storage;
+    const std::vector<std::string> dirs{storage.directory};
+    const auto target = storage.directory + "/20260101_010203.mp4";
+    const auto other = storage.directory + "/20260101_010203_001.mp4";
+    const auto staging = target + ".recording";
+    createMarker(staging, 'S');
+    // 另一后缀、第三个名字或两个不同 inode 均不能授权删除。
+    assert(link(staging.c_str(), other.c_str()) == 0);
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    assert(link(staging.c_str(), target.c_str()) == 0);
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    checkMarkerAndRemove(other, 'S');
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& staged) {
+        const auto path = staged.root + '/' + staged.name;
+        assert(link(path.c_str(), (path + ".extra").c_str()) == 0);
+        assert(!staged.publish(staged.source));
+        checkMarkerAndRemove(path + ".extra", 'S');
+    });
+    assert(unlink(target.c_str()) == 0);
+    createMarker(target, 'F');
+    assert(link(target.c_str(), other.c_str()) == 0);
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    checkMarkerAndRemove(target, 'F');
+    checkMarkerAndRemove(other, 'F');
+    assert(link(staging.c_str(), target.c_str()) == 0);
+    createMarker(target + ".lock", 'L');
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& staged) { assert(staged.publish(staged.source)); });
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    const auto files = evcam::scanPlayback(dirs, false);
+    assert(files.size() == 1 && files.front().path == target && files.front().locked);
+    checkMarkerAndRemove(target + ".lock", 'L');
+    checkMarkerAndRemove(target, 'S');
+}
+
+void unconfirmedRecordingRetainsJournal(int linkFailure, nlink_t links) {
+    RecordingDirectory storage;
+    const std::vector<std::string> dirs{storage.directory};
+    SegmentFile current;
+    assert(current.create(storage.directory, kWallMs));
+    const auto target = current.path();
+    const auto journal = target + ".recording.idx";
+    assert(write(current.fd(), "V", 1) == 1);
+    writeJournal(current.indexFd());
+    linkError = linkFailure;
+    directoryFault = {EIO, target.c_str(), links};
+    const auto result = current.publish();
+    assert(!result && result.error == EIO && result.installed() && current.path() == target);
+    linkError = ENOSYS;
+    struct stat info{};
+    assert(stat(target.c_str(), &info) == 0 && info.st_nlink == links);
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
+        const auto failed = file.publish(file.source);
+        assert(!failed && failed.error == EIO && failed.installed());
+    });
+    assert(stat(journal.c_str(), &info) == 0 && info.st_size > 0);
+    directoryFault = {};
+    evcam::visitStaging(dirs, resumeValidated);
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    assert(access(journal.c_str(), F_OK) != 0 && errno == ENOENT);
+    checkMarkerAndRemove(target, 'V');
+}
+
+void interruptedRepairKeepsOneLockedCopy(int linkFailure, bool afterRetirement, bool lostAck = false) {
+    RecordingDirectory storage;
+    const std::vector<std::string> dirs{storage.directory};
+    const auto stem = storage.directory + "/20260101_010203";
+    const auto origin = stem + ".mp4";
+    const auto target = stem + "_001.mp4";
+    const auto stage = origin + ".recording";
+    const int placeholder = open(origin.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(placeholder >= 0 && close(placeholder) == 0);
+    createMarker(origin + ".lock", 'L');
+    createMarker(stage, 'S');
+    const int index = open((stage + ".idx").c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(index >= 0);
+    writeJournal(index);
+    assert(close(index) == 0);
+
+    linkError = linkFailure;
+    if (lostAck) interruption = Interruption::LostAcknowledgement;
+    else directoryFault = {EIO, target.c_str(), linkFailure || afterRetirement ? 1U : 2U,
+                           afterRetirement ? stage.c_str() : nullptr};
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
+        evcam::recovery::RepairFile repaired(file);
+        assert(write(repaired.fd(), "R", 1) == 1);
+        const auto failed = repaired.publish();
+        assert(!failed && failed.error == EIO && failed.installed());
+    });
+    directoryFault = {};
+    interruption = Interruption::None;
+    linkError = ENOSYS;
+    assert(access((target + ".lock").c_str(), F_OK) == 0 && access((stage + ".idx").c_str(), F_OK) == 0);
+    if (!afterRetirement) {
+        // 恢复绝不能为了清理已安装的输出而删除同名替换的原片。
+        assert(rename(stage.c_str(), (stage + ".save").c_str()) == 0);
+        createMarker(stage, 'X');
+        evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+        checkMarkerAndRemove(stage, 'X');
+        assert(rename((stage + ".save").c_str(), stage.c_str()) == 0);
+    } else {
+        assert(access(stage.c_str(), F_OK) != 0 && errno == ENOENT);
+    }
+    evcam::visitStaging(dirs, resumeValidated);
+    evcam::visitStaging(dirs, [](const auto&) { assert(false); });
+    const auto files = evcam::scanPlayback(dirs, false);
+    assert(files.size() == 1 && files.front().path == target && files.front().locked);
+    assert(access((stage + ".idx").c_str(), F_OK) != 0 && errno == ENOENT);
+    checkMarkerAndRemove(target, 'R');
+    checkMarkerAndRemove(origin + ".lock", 'L');
+    assert(unlink((target + ".lock").c_str()) == 0 && unlink(origin.c_str()) == 0);
+}
+
+void staleRecoverySnapshotCannotAllocateAnotherSuffix() {
+    RecordingDirectory storage;
+    const std::vector<std::string> dirs{storage.directory};
+    const auto first = storage.directory + "/20260101_010202.mp4.recording";
+    const auto origin = storage.directory + "/20260101_010203.mp4";
+    const auto target = storage.directory + "/20260101_010203_001.mp4";
+    createMarker(first, 'A');
+    createMarker(origin + ".recording", 'S');
+    const int placeholder = open(origin.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(placeholder >= 0 && close(placeholder) == 0);
+
+    // 外层已列出两个原片。内层独立恢复第二个，安装后目录同步失败，外层仍持旧列表。
+    directoryFault = {EIO, target.c_str(), 1};
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& outer) {
+        assert(outer.name == "20260101_010202.mp4");
+        evcam::visitStaging({outer.root}, [](const evcam::StagedVideo& inner) {
+            evcam::recovery::RepairFile repaired(inner);
+            assert(write(repaired.fd(), "R", 1) == 1);
+            const auto result = repaired.publish();
+            assert(!result && result.installed());
+        });
+        directoryFault = {};
+    });
+    checkMarkerAndRemove(first, 'A');
+    evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) { assert(file.publish(file.source)); });
+    checkMarkerAndRemove(target, 'R');
+    assert(unlink(origin.c_str()) == 0);
+}
+
+void unsupportedDirectoryBarriersDifferFromIoFailures() {
+    using evcam::PlaybackEditResult;
+    RecordingDirectory storage;
+    const std::vector<std::string> dirs{storage.directory};
+    SegmentFile current;
+    directoryFault = {EOPNOTSUPP};
+    assert(evcam::writer::probePublication(storage.directory.c_str()));
+    assert(current.create(storage.directory, kWallMs) && write(current.fd(), "V", 1) == 1);
+    const auto target = current.path();
+    const auto result = current.publish();
+    assert(result && result.commit == evcam::writer::Commit::BestEffort);
+    const auto files = evcam::scanPlayback(dirs, false);
+    assert(files.size() == 1);
+    const auto change = [&](bool locked) {
+        return evcam::lockPlaybackVideo(dirs, target, files.front().identity, locked);
+    };
+    directoryFault = {EIO};
+    assert(!evcam::writer::probePublication(storage.directory.c_str()) && errno == EIO);
+    assert(change(true) == PlaybackEditResult::Io);
+    assert(change(true) == PlaybackEditResult::Io);  // 上一次的空标记不是持久化确认。
+    directoryFault = {EINVAL};
+    assert(change(true) == PlaybackEditResult::Applied);
+    directoryFault = {EIO};
+    assert(change(false) == PlaybackEditResult::Io);
+    assert(evcam::scanPlayback(dirs, false).front().locked);
+    directoryFault = {ENOSYS};
+    assert(change(false) == PlaybackEditResult::Applied);
+    assert(!evcam::scanPlayback(dirs, false).front().locked);
+    checkMarkerAndRemove(target, 'V');
+
+    assert(current.create(storage.directory, kWallMs) && write(current.fd(), "S", 1) == 1);
+    writeJournal(current.indexFd());
+    directoryFault = {EIO};
+    const auto failed = current.publish();
+    assert(!failed && failed.error == EIO && !failed.installed());
+    assert(access(target.c_str(), F_OK) != 0 && access((target + ".recording").c_str(), F_OK) == 0);
+    directoryFault = {};
+    evcam::visitStaging(dirs, resumeValidated);
+    checkMarkerAndRemove(target, 'S');
+}
+
 void collisionSkipsProtectedAndUnfinishedFiles() {
     RecordingDirectory storage;
     SegmentFile file;
@@ -886,6 +1154,18 @@ int main() {
     unsupportedLinksUseExclusiveRenameForRecordingAndRecovery();
     sourceChangedDuringFallbackRollsBackOnlyOurReservation();
     repairedRecordingKeepsProtectionOnUnsupportedStorage();
+    interruptedLinkRecoversOnce(Interruption::BeforeLink);
+    interruptedLinkRecoversOnce(Interruption::AfterLink);
+    onlyExactLegacyPairsCanBeRetired();
+    unconfirmedRecordingRetainsJournal(0, 2);
+    unconfirmedRecordingRetainsJournal(0, 1);
+    unconfirmedRecordingRetainsJournal(ENOSYS, 1);
+    interruptedRepairKeepsOneLockedCopy(0, false);
+    interruptedRepairKeepsOneLockedCopy(0, false, true);
+    interruptedRepairKeepsOneLockedCopy(ENOSYS, false);
+    interruptedRepairKeepsOneLockedCopy(ENOSYS, true);
+    staleRecoverySnapshotCannotAllocateAnotherSuffix();
+    unsupportedDirectoryBarriersDifferFromIoFailures();
     collisionSkipsProtectedAndUnfinishedFiles();
     lateOrphanMarkerCannotBeInherited();
     failedStageRemainsRecoverableButNeverLive();

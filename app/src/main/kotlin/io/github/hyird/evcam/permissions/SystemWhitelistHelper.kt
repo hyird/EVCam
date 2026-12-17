@@ -2,8 +2,6 @@ package io.github.hyird.evcam.permissions
 
 import android.content.Context
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -12,50 +10,40 @@ import java.io.IOException
  * 银河E5（E245）系统白名单配置助手。
  * 通过 ADB TCP 协议执行 assets 中的配置/恢复脚本。
  */
-class SystemWhitelistHelper(context: Context) {
-    private val context = context.applicationContext
-
-    suspend fun executeWhitelistSetup(onLog: (String) -> Unit) = executeScriptAsset(
+internal class SystemWhitelistHelper(private val context: Context, private val session: AdbSession) {
+    fun executeWhitelistSetup() = executeScriptAsset(
         assetName = SCRIPT_ASSET_NAME,
         preparingMessage = "[INFO] 正在准备脚本文件...",
         prepareErrorMessage = "[ERROR] 无法准备脚本文件",
-        onLog = onLog,
     )
 
-    suspend fun executeWhitelistRestore(onLog: (String) -> Unit) = executeScriptAsset(
+    fun executeWhitelistRestore() = executeScriptAsset(
         assetName = RESTORE_SCRIPT_ASSET_NAME,
         preparingMessage = "[INFO] 正在准备恢复脚本...",
         prepareErrorMessage = "[ERROR] 无法准备恢复脚本",
-        onLog = onLog,
     )
 
-    private suspend fun executeScriptAsset(
+    private fun executeScriptAsset(
         assetName: String,
         preparingMessage: String,
         prepareErrorMessage: String,
-        onLog: (String) -> Unit,
     ): Boolean {
-        withContext(Dispatchers.Main.immediate) { onLog(preparingMessage) }
-        return withContext(Dispatchers.IO) {
-            val scriptFile = copyScriptFromAssets(assetName)
-            if (scriptFile == null) {
-                withContext(Dispatchers.Main.immediate) { onLog(prepareErrorMessage) }
-                return@withContext false
+        session.log(preparingMessage)
+        val scriptFile = File(context.cacheDir, assetName)
+        return try {
+            if (!copyScriptFromAssets(assetName, scriptFile)) {
+                session.log(prepareErrorMessage)
+                return false
             }
-            try {
-                withContext(Dispatchers.Main.immediate) {
-                    onLog("[OK] 脚本已准备: ${scriptFile.absolutePath}")
-                    onLog("")
-                }
-                AdbPermissionHelper(context).executeScriptFile(scriptFile.absolutePath, onLog)
-            } finally {
-                if (scriptFile.exists()) scriptFile.delete()
-            }
+            session.log("[OK] 脚本已准备: ${scriptFile.absolutePath}")
+            session.log("")
+            AdbScriptExecutor(session.client, session::connect, session.log).executeWithRetry(scriptFile.absolutePath)
+        } finally {
+            if (scriptFile.exists()) scriptFile.delete()
         }
     }
 
-    private fun copyScriptFromAssets(assetName: String): File? {
-        val scriptFile = File(context.cacheDir, assetName)
+    private fun copyScriptFromAssets(assetName: String, scriptFile: File): Boolean {
         return try {
             context.assets.open(assetName).use { input ->
                 FileOutputStream(scriptFile).use { output ->
@@ -64,10 +52,10 @@ class SystemWhitelistHelper(context: Context) {
                 }
             }
             scriptFile.setReadable(true, false)
-            scriptFile
+            true
         } catch (error: IOException) {
             Log.e(TAG, "复制脚本文件失败", error)
-            null
+            false
         }
     }
 

@@ -9,7 +9,6 @@ internal class BlindSpotOverlayGestureController(
     private val resizeButtonView: () -> View?,
     private val currentSide: () -> String,
     private val shouldHandleRootTouch: (Float, Float) -> Boolean,
-    private val onPreviewTransformNeeded: () -> Unit,
 ) {
     private var dragStartRawX = 0f
     private var dragStartRawY = 0f
@@ -74,8 +73,6 @@ internal class BlindSpotOverlayGestureController(
     }
 
     private inner class ResizeTouchListener : View.OnTouchListener {
-        private var active = false
-
         override fun onTouch(v: View?, event: MotionEvent): Boolean {
             val params = windowLayout.currentParams ?: return false
             val view = rootView() ?: return false
@@ -88,11 +85,10 @@ internal class BlindSpotOverlayGestureController(
                     resizeStartX = params.x
                     resizeStartY = params.y
                     resizeInProgress = true
-                    active = true
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!active) return false
+                    if (!resizeInProgress) return false
                     val fromTopRightHandle = v === resizeButtonView()
                     val deltaX = (event.rawX - resizeStartRawX).toInt()
                     val deltaY = (event.rawY - resizeStartRawY).toInt()
@@ -111,17 +107,14 @@ internal class BlindSpotOverlayGestureController(
                         } else {
                             windowLayout.clampY(resizeStartY, params.height)
                         }
-                        onPreviewTransformNeeded()
                         windowLayout.requestUpdate(view)
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!active) return false
-                    active = false
+                    if (!resizeInProgress) return false
                     resizeInProgress = false
                     windowLayout.updateNow(view)
-                    onPreviewTransformNeeded()
                     windowLayout.saveBounds(currentSide())
                     return true
                 }

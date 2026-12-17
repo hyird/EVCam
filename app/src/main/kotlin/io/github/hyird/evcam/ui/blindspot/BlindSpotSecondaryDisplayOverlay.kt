@@ -13,6 +13,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.SecondaryDisplay
 import io.github.hyird.evcam.platform.log.AppLog
+import io.github.hyird.evcam.service.preview.PreviewSurfaceEvents
 
 /** The service and SurfaceHolder callbacks share the main looper. Detach before removing a window. */
 internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context) {
@@ -20,19 +21,11 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
     private var rootView: FrameLayout? = null
     private val metrics = DisplayMetrics()
     private var config: SecondaryDisplay? = null
-    private var surface: Surface? = null
-    private var onSurfaceReady: ((Surface, Int) -> Unit)? = null
-    private var onSurfaceDestroyed: (() -> Unit)? = null
-    private var generation = 0
+    private var callbacks: HolderEvents? = null
 
-    val currentSurface: Surface?
-        get() = surface
+    val isShowing: Boolean get() = rootView != null
 
-    fun show(
-        config: SecondaryDisplay,
-        onSurfaceReady: (Surface, Int) -> Unit,
-        onSurfaceDestroyed: () -> Unit,
-    ) {
+    fun show(config: SecondaryDisplay, events: PreviewSurfaceEvents<Surface>) {
         hide()
         val displayManager = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val display = displayManager.getDisplay(config.displayId)
@@ -42,9 +35,6 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
         }
 
         this.config = config
-        this.onSurfaceReady = onSurfaceReady
-        this.onSurfaceDestroyed = onSurfaceDestroyed
-        val gen = generation
         val displayContext = appContext.createDisplayContext(display)
         val wm = displayContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         @Suppress("DEPRECATION")
@@ -53,26 +43,7 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
         val container = FrameLayout(displayContext)
         // Rotation and correction are handled at the native GL level.
         val sv = SurfaceView(displayContext)
-        sv.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                if (gen != generation) return
-                val current = this@BlindSpotSecondaryDisplayOverlay.config ?: return
-                if (holder.surface.isValid) {
-                    surface = holder.surface
-                    onSurfaceReady(holder.surface, current.rotation)
-                }
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
-                if (gen == generation) AppLog.d(TAG, "secondary display surface changed ${w}x$h format=$format")
-            }
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                if (gen != generation) return
-                surface = null
-                onSurfaceDestroyed()
-            }
-        })
+        callbacks = HolderEvents(sv.holder, events).also { sv.holder.addCallback(it) }
         updateBorder(container, config.showBorder)
         container.addView(sv, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -93,9 +64,14 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
             updateBounds(this, config)
         }
 
-        runCatching { wm.addView(container, params) }.onFailure {
-            AppLog.w(TAG, "failed to add secondary display overlay", it)
-            clearState()
+        try {
+            wm.addView(container, params)
+        } catch (error: RuntimeException) {
+            if (error !is WindowManager.BadTokenException && error !is WindowManager.InvalidDisplayException &&
+                error !is SecurityException
+            ) throw error
+            AppLog.w(TAG, "failed to add secondary display overlay", error)
+            hide()
             return
         }
 
@@ -121,9 +97,6 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
         }
         if (next.showBorder != previous.showBorder) updateBorder(view, next.showBorder)
         config = next
-        if (next.rotation != previous.rotation) {
-            surface?.let { onSurfaceReady?.invoke(it, next.rotation) }
-        }
         return true
     }
 
@@ -148,28 +121,47 @@ internal class BlindSpotSecondaryDisplayOverlay(private val appContext: Context)
     }
 
     fun hide() {
-        generation++
+        callbacks?.close()
+        callbacks = null
         val wm = windowManager
         val view = rootView
-        val destroyCallback = onSurfaceDestroyed
-        clearState()
-        if (wm == null || view == null) return
-
-        // Detach native preview for the old surface before the view is removed.
-        destroyCallback?.invoke()
-        runCatching { wm.removeViewImmediate(view) }.onFailure {
-            AppLog.w(TAG, "failed to remove secondary display overlay", it)
-        }
-        AppLog.i(TAG, "secondary display overlay hidden")
-    }
-
-    private fun clearState() {
         rootView = null
         windowManager = null
         config = null
-        surface = null
-        onSurfaceReady = null
-        onSurfaceDestroyed = null
+        if (wm == null || view == null) return
+        try {
+            wm.removeViewImmediate(view)
+        } catch (error: IllegalArgumentException) {
+            AppLog.w(TAG, "secondary window already removed", error)
+        }
+    }
+
+    private class HolderEvents(
+        private val holder: SurfaceHolder,
+        private val events: PreviewSurfaceEvents<Surface>,
+    ) : SurfaceHolder.Callback, AutoCloseable {
+        private var generation: AutoCloseable? = null
+        private var closed = false
+
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            if (closed) return
+            generation?.close()
+            generation = events.surfaceAvailable(holder.surface)
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = Unit
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            generation?.close()
+            generation = null
+        }
+
+        override fun close() {
+            closed = true
+            holder.removeCallback(this)
+            generation?.close()
+            generation = null
+        }
     }
 
     private companion object {

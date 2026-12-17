@@ -1,178 +1,180 @@
 <?xml version="1.0" encoding="utf-8"?>
-<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/root_layout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/playback_background">
 
-    <LinearLayout
-        android:id="@+id/toolbar"
-        android:layout_width="536dp"
-        android:layout_height="0dp"
-        android:orientation="vertical"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent">
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:id="@+id/library"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
 
         <LinearLayout
-            android:id="@+id/tab_normal_video"
+            android:id="@+id/toolbar"
             android:layout_width="536dp"
-            android:layout_height="128dp"
-            android:layout_marginTop="52dp"
-            android:background="@drawable/playback_tab_checked_bg"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <View
-                android:layout_width="10dp"
-                android:layout_height="match_parent"
-                android:background="@color/playback_accent" />
-
-            <ImageView
-                android:id="@+id/tab_normal_video_icon"
-                android:layout_width="80dp"
-                android:layout_height="80dp"
-                android:layout_marginStart="60dp"
-                android:contentDescription="循环录像"
-                android:src="@drawable/playback_ic_normal_video_checked" />
-
-            <TextView
-                android:id="@+id/toolbar_title"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="32dp"
-                android:text="循环录像"
-                android:textColor="@color/playback_accent"
-                android:textSize="38sp"
-                android:fontFamily="sans-serif-medium" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/tab_photo"
-            android:layout_width="536dp"
-            android:layout_height="128dp"
-            android:layout_marginTop="64dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <ImageView
-                android:id="@+id/tab_photo_icon"
-                android:layout_width="80dp"
-                android:layout_height="80dp"
-                android:layout_marginStart="70dp"
-                android:contentDescription="图片"
-                android:src="@drawable/playback_ic_photo" />
-
-            <TextView
-                android:id="@+id/tab_photo_text"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="32dp"
-                android:text="图片"
-                android:textColor="@color/text_secondary"
-                android:textSize="38sp"
-                android:fontFamily="sans-serif-medium" />
-        </LinearLayout>
-
-        <Space
-            android:layout_width="1dp"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:orientation="vertical"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent">
 
-        <TextView
-            android:id="@+id/btn_home"
-            android:layout_width="452dp"
-            android:layout_height="120dp"
-            android:layout_marginStart="60dp"
-            android:layout_marginBottom="60dp"
-            android:background="@drawable/playback_live_button_bg"
-            android:contentDescription="实时画面"
-            android:drawableStart="@drawable/playback_ic_camera"
-            android:drawablePadding="16dp"
-            android:gravity="center_vertical"
-            android:paddingStart="20dp"
-            android:paddingEnd="20dp"
-            android:text="实时画面"
-            android:textColor="@color/playback_on_accent"
-            android:textSize="34sp"
-            android:fontFamily="sans-serif-medium" />
-    </LinearLayout>
+            <LinearLayout
+                android:id="@+id/tab_normal_video"
+                android:layout_width="536dp"
+                android:layout_height="128dp"
+                android:layout_marginTop="52dp"
+                android:background="@drawable/playback_tab_checked_bg"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-    <ImageButton
-        android:id="@+id/btn_refresh"
-        android:layout_width="80dp"
-        android:layout_height="80dp"
-        android:layout_marginEnd="40dp"
-        android:background="@drawable/playback_ic_select_date"
-        android:contentDescription="选择日期"
-        app:layout_constraintEnd_toStartOf="@id/btn_setting"
-        app:layout_constraintTop_toTopOf="@id/btn_setting" />
+                <View
+                    android:layout_width="10dp"
+                    android:layout_height="match_parent"
+                    android:background="@color/playback_accent" />
 
-    <ImageButton
-        android:id="@+id/btn_setting"
-        android:layout_width="80dp"
-        android:layout_height="80dp"
-        android:layout_marginTop="40dp"
-        android:layout_marginEnd="110dp"
-        android:background="@drawable/playback_ic_setting"
-        android:contentDescription="设置"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintTop_toTopOf="parent" />
+                <ImageView
+                    android:id="@+id/tab_normal_video_icon"
+                    android:layout_width="80dp"
+                    android:layout_height="80dp"
+                    android:layout_marginStart="60dp"
+                    android:contentDescription="循环录像"
+                    android:src="@drawable/playback_ic_normal_video_checked" />
 
-    <FrameLayout
-        android:id="@+id/content_layout"
-        android:layout_width="0dp"
-        android:layout_height="0dp"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toEndOf="@id/toolbar"
-        app:layout_constraintTop_toTopOf="parent">
+                <TextView
+                    android:id="@+id/toolbar_title"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="32dp"
+                    android:text="循环录像"
+                    android:textColor="@color/playback_accent"
+                    android:textSize="38sp"
+                    android:fontFamily="sans-serif-medium" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/tab_photo"
+                android:layout_width="536dp"
+                android:layout_height="128dp"
+                android:layout_marginTop="64dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ImageView
+                    android:id="@+id/tab_photo_icon"
+                    android:layout_width="80dp"
+                    android:layout_height="80dp"
+                    android:layout_marginStart="70dp"
+                    android:contentDescription="图片"
+                    android:src="@drawable/playback_ic_photo" />
+
+                <TextView
+                    android:id="@+id/tab_photo_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="32dp"
+                    android:text="图片"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="38sp"
+                    android:fontFamily="sans-serif-medium" />
+            </LinearLayout>
+
+            <Space
+                android:layout_width="1dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/btn_home"
+                android:layout_width="452dp"
+                android:layout_height="120dp"
+                android:layout_marginStart="60dp"
+                android:layout_marginBottom="60dp"
+                android:background="@drawable/playback_live_button_bg"
+                android:contentDescription="实时画面"
+                android:drawableStart="@drawable/playback_ic_camera"
+                android:drawablePadding="16dp"
+                android:gravity="center_vertical"
+                android:paddingStart="20dp"
+                android:paddingEnd="20dp"
+                android:text="实时画面"
+                android:textColor="@color/playback_on_accent"
+                android:textSize="34sp"
+                android:fontFamily="sans-serif-medium" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btn_refresh"
+            android:layout_width="80dp"
+            android:layout_height="80dp"
+            android:layout_marginEnd="40dp"
+            android:background="@drawable/playback_ic_select_date"
+            android:contentDescription="选择日期"
+            app:layout_constraintEnd_toStartOf="@id/btn_setting"
+            app:layout_constraintTop_toTopOf="@id/btn_setting" />
+
+        <ImageButton
+            android:id="@+id/btn_setting"
+            android:layout_width="80dp"
+            android:layout_height="80dp"
+            android:layout_marginTop="40dp"
+            android:layout_marginEnd="110dp"
+            android:background="@drawable/playback_ic_setting"
+            android:contentDescription="设置"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintTop_toTopOf="parent" />
 
         <FrameLayout
-            android:id="@+id/list_container"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:paddingStart="120dp"
-            android:paddingTop="160dp"
-            android:paddingEnd="116dp">
+            android:id="@+id/content_layout"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toEndOf="@id/toolbar"
+            app:layout_constraintTop_toTopOf="parent">
 
-            <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-                android:id="@+id/swipe_refresh"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent">
-
-                <androidx.recyclerview.widget.RecyclerView
-                    android:id="@+id/video_list"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:clipToPadding="false"
-                    android:overScrollMode="never" />
-            </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
-
-            <TextView
-                android:id="@+id/empty_text"
+            <FrameLayout
+                android:id="@+id/list_container"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:gravity="center"
-                android:text="暂无录制文件"
-                android:textColor="@color/text_secondary"
-                android:textSize="32sp"
-                android:visibility="gone" />
-        </FrameLayout>
+                android:paddingStart="120dp"
+                android:paddingTop="160dp"
+                android:paddingEnd="116dp">
 
-    </FrameLayout>
+                <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                    android:id="@+id/swipe_refresh"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent">
+
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/video_list"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:clipToPadding="false"
+                        android:overScrollMode="never" />
+                </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+                <TextView
+                    android:id="@+id/empty_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:text="暂无录制文件"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="32sp"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+        </FrameLayout>
+    </androidx.constraintlayout.widget.ConstraintLayout>
 
     <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/preview_container"
-        android:layout_width="0dp"
-        android:layout_height="0dp"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
         android:background="@color/playback_background"
-        android:visibility="gone"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent">
+        android:visibility="gone">
 
         <androidx.constraintlayout.widget.ConstraintLayout
             android:id="@+id/player_title_bar"
@@ -401,4 +403,4 @@
             </LinearLayout>
         </LinearLayout>
     </androidx.constraintlayout.widget.ConstraintLayout>
-</androidx.constraintlayout.widget.ConstraintLayout>
+</FrameLayout>

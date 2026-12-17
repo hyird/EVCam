@@ -11,9 +11,11 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -78,27 +80,92 @@ struct SegmentListener {
     }
 };
 
-bool readProfiles(JNIEnv* env, jfloatArray values, bool main, bool blindSpot, Scene& scene) {
-    constexpr int stride = 11;
-    constexpr int count = 2 * kCameraCount * stride;
-    if (!values || env->GetArrayLength(values) != count) {
-        setError("Expected two lens profiles for each camera");
+namespace lensLayout {
+#define VERSION(value) constexpr int version = value; enum Field : int {
+#define FIELD(name) name,
+#include "lens.def"
+    stride
+};
+#undef FIELD
+#undef VERSION
+}  // namespace lensLayout
+
+bool readProfiles(JNIEnv* env, jint version, jfloatArray values, bool main, bool blindSpot, Scene& scene) {
+    constexpr int count = 2 * kCameraCount * lensLayout::stride;
+    if (version != lensLayout::version || !values || env->GetArrayLength(values) != count) {
+        setError("Incompatible lens configuration");
         return false;
     }
     std::array<jfloat, count> fields;
     env->GetFloatArrayRegion(values, 0, count, fields.data());
     if (env->ExceptionCheck()) return false;
     for (int i = 0; i < 2 * kCameraCount; ++i) {
-        const float* p = fields.data() + stride * i;
-        if (!std::all_of(p, p + stride, [](float x) { return std::isfinite(x); }) ||
-            p[4] <= 0 || p[7] <= 0 || p[8] <= 0 || p[9] <= 0 || p[10] <= 0) {
+        const float* p = fields.data() + lensLayout::stride * i;
+        auto& lens = i < kCameraCount ? scene.main[i] : scene.blindSpot[i - kCameraCount];
+        lens.enabled = i < kCameraCount ? main : blindSpot;
+#define VERSION(value)
+#define FIELD(name) lens.name = p[lensLayout::name];
+#include "lens.def"
+#undef FIELD
+#undef VERSION
+        if (!std::all_of(p, p + lensLayout::stride, [](float x) { return std::isfinite(x); }) ||
+            lens.zoom <= 0 || lens.fx <= 0 || lens.fy <= 0 || lens.sourceWidth <= 0 || lens.sourceHeight <= 0) {
             setError("Invalid camera calibration %d", i);
             return false;
         }
-        auto& lens = i < kCameraCount ? scene.main[i] : scene.blindSpot[i - kCameraCount];
-        lens = {i < kCameraCount ? main : blindSpot, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]};
     }
     return true;
+}
+
+namespace startLayout {
+#define VERSION(value) constexpr int version = value; enum Field : int {
+#define FIELD(name, source) name,
+#include "recording_start.def"
+    count
+};
+#undef FIELD
+#undef VERSION
+}  // namespace startLayout
+
+enum class EncoderMode : jlong {
+#define MODE(name, code, hevc, dual, cbr) name = code,
+#include "encoder_mode.def"
+#undef MODE
+};
+
+bool readStart(JNIEnv* env, jint version, jlongArray values, RecordingConfig& config) {
+    if (version != startLayout::version || !values || env->GetArrayLength(values) != startLayout::count) {
+        setError("Incompatible recording configuration");
+        return false;
+    }
+    std::array<jlong, startLayout::count> fields;
+    env->GetLongArrayRegion(values, 0, startLayout::count, fields.data());
+    if (env->ExceptionCheck()) return false;
+    for (auto index : {startLayout::width, startLayout::height, startLayout::bitrate, startLayout::rateHint}) {
+        if (fields[index] <= 0 || fields[index] > std::numeric_limits<int>::max()) {
+            setError("Invalid recording dimensions, bitrate or rate hint");
+            return false;
+        }
+    }
+    config.width = static_cast<int>(fields[startLayout::width]);
+    config.height = static_cast<int>(fields[startLayout::height]);
+    config.bitrate = static_cast<int>(fields[startLayout::bitrate]);
+    config.rateHint = static_cast<int>(fields[startLayout::rateHint]);
+    config.segmentDurationMs = fields[startLayout::segmentDurationMs];
+    config.startWallMs = fields[startLayout::startWallMs];
+    config.reservedBytes = fields[startLayout::reservedBytes];
+    if (config.segmentDurationMs <= 0 || config.startWallMs < 0 || config.reservedBytes < 0) {
+        setError("Invalid recording duration, start time or storage reservation");
+        return false;
+    }
+    switch (static_cast<EncoderMode>(fields[startLayout::mode])) {
+#define MODE(name, code, useHevc, useDual, useCbr) \
+        case EncoderMode::name: config.hevc = useHevc; config.dual = useDual; config.cbr = useCbr; return true;
+#include "encoder_mode.def"
+#undef MODE
+    }
+    setError("Unknown encoder mode");
+    return false;
 }
 
 bool bakeWatermarkAtlas(JNIEnv* env, jint canvasWidth, jint canvasHeight, WatermarkAtlas& atlas) {
@@ -199,23 +266,24 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_release(JNIEnv*, jobject, jlong 
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_configure(JNIEnv* env, jobject, jlong handle,
+Java_io_github_hyird_evcam_media_jni_GlesNative_configure(JNIEnv* env, jobject, jlong handle, jint version,
                                                           jboolean main, jboolean blindSpot, jfloatArray values) {
     Scene scene;
-    if (!readProfiles(env, values, main, blindSpot, scene)) return false;
+    if (!readProfiles(env, version, values, main, blindSpot, scene)) return false;
     return owner(handle).configure(scene);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_openCameraInput(
         JNIEnv* env, jobject, jlong handle, jint slot, jstring cameraId,
-        jint width, jint height, jint minFps, jint maxFps) {
+        jint width, jint height, jint format, jint minFps, jint maxFps) {
     if (!handle || !cameraId) return 0;
     const char* rawId = env->GetStringUTFChars(cameraId, nullptr);
     if (!rawId) return 0;
-    const std::string id(rawId);
+    std::string id(rawId);
     env->ReleaseStringUTFChars(cameraId, rawId);
-    auto* opened = openCameraSlot(owner(handle), slot, id.c_str(), width, height, minFps, maxFps);
+    const CaptureStream stream{width, height, static_cast<CaptureFormat>(format), minFps, maxFps};
+    auto* opened = openCameraSlot(owner(handle), slot, std::move(id), stream);
     return reinterpret_cast<jlong>(opened);
 }
 
@@ -283,40 +351,48 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_setCorrection(
     }, true);
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_startRecording(
-        JNIEnv* env, jobject, jlong handle, jstring directory, jint width, jint height,
-        jint bitrate, jint rateHint, jlong duration, jlong wallMs, jlong reserved,
-        jstring codecName, jboolean hevc, jobject listener, jboolean dual, jboolean cbr) {
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_startRecordingNative(
+        JNIEnv* env, jobject, jlong handle, jstring directory, jstring codecName, jint version,
+        jlongArray values, jobject listener) {
+    constexpr auto invalid = static_cast<jint>(RecordingStage::Configuration);
+    if (!handle) return static_cast<jint>(RecordingStage::Present);
+    RecordingConfig config{};
+    if (!readStart(env, version, values, config)) return invalid;
     const char* path = env->GetStringUTFChars(directory, nullptr);
-    if (!path) return false;
-    RecordingConfig config{path, width, height, bitrate, rateHint, duration, wallMs, reserved, {},
-                           hevc != 0, dual != 0, cbr != 0};
+    if (!path) return invalid;
+    config.directory = path;
     env->ReleaseStringUTFChars(directory, path);
     const char* codec = env->GetStringUTFChars(codecName, nullptr);
-    if (!codec) return false;
+    if (!codec) return invalid;
     config.codecName = codec;
     env->ReleaseStringUTFChars(codecName, codec);
 
     auto callback = std::make_shared<SegmentListener>();
-    if (env->GetJavaVM(&callback->vm) != JNI_OK) return false;
+    if (env->GetJavaVM(&callback->vm) != JNI_OK) {
+        setError("Cannot obtain JVM for segment notifications");
+        return invalid;
+    }
     auto listenerType = env->GetObjectClass(listener);
-    if (!listenerType) return false;
+    if (!listenerType) return invalid;
     callback->method = env->GetMethodID(listenerType, "onNativeSegmentFinalized", "(Ljava/lang/String;[B)V");
     env->DeleteLocalRef(listenerType);
     if (!callback->method || env->ExceptionCheck()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        return false;
+        setError("Cannot locate segment notification callback");
+        return invalid;
     }
     callback->target = env->NewGlobalRef(listener);
-    if (!callback->target) return false;
+    if (!callback->target) return invalid;
 
     WatermarkAtlas atlas;
-    if (!bakeWatermarkAtlas(env, width, height, atlas)) return false;
+    if (!bakeWatermarkAtlas(env, config.width, config.height, atlas))
+        return static_cast<jint>(RecordingStage::Present);
 
-    return owner(handle).startRecording(
+    const RecordingStage stage = owner(handle).startRecording(
         config, std::move(atlas),
         [callback](const std::string& name, const std::vector<uint8_t>& rgba) { callback->notify(name, rgba); });
+    return static_cast<jint>(stage);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -352,21 +428,12 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_requestBitrate(JNIEnv*, jobject,
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_configureNext(
-        JNIEnv* env, jobject, jlong handle, jstring directory, jlong duration, jlong reserved) {
+        JNIEnv* env, jobject, jlong handle, jstring directory, jlong duration, jlong reserved, jlong destinationId) {
     const char* path = env->GetStringUTFChars(directory, nullptr);
     if (!path) return;
-    SegmentOptions options{path, duration, reserved};
+    SegmentOptions options{path, duration, reserved, destinationId};
     env->ReleaseStringUTFChars(directory, path);
     owner(handle).configureNext(std::move(options));
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_hyird_evcam_media_jni_GlesNative_usingDirectory(JNIEnv* env, jobject, jlong handle, jstring directory) {
-    const char* path = env->GetStringUTFChars(directory, nullptr);
-    if (!path) return false;
-    const bool matches = owner(handle).usingDirectory(path);
-    env->ReleaseStringUTFChars(directory, path);
-    return matches;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

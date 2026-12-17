@@ -42,13 +42,15 @@ internal class MainRecordingUiController(
         }
         binding.btnStartRecord.contentDescription = action
         binding.btnStartRecord.isChecked = recording
-        binding.tvRecordingPill.isVisible = recording || state?.wanted == true
+        binding.tvRecordingPill.isVisible = recording || state?.wanted == true ||
+            state?.camera?.phase == RecordingPhase.STOPPING || state?.camera?.phase == RecordingPhase.FINALIZING
         val label = state?.label ?: "未连接"
         if (binding.tvRecordingStateText.text != label) binding.tvRecordingStateText.text = label
         details = state?.camera?.text ?: unavailable
-        warning = when (state?.camera?.phase) {
-            null -> unavailable
-            RecordingPhase.FAILED, RecordingPhase.RECOVERING -> state.camera.notice.ifEmpty { details }
+        warning = when {
+            state == null -> unavailable
+            state.saveFailed || state.camera.phase == RecordingPhase.FAILED ||
+                state.camera.phase == RecordingPhase.RECOVERING -> state.camera.notice.ifEmpty { details }
             else -> ""
         }
         updateStats()

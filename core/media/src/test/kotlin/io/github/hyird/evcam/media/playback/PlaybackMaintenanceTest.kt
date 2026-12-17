@@ -1,5 +1,6 @@
 package io.github.hyird.evcam.media.playback
 
+import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import io.github.hyird.evcam.media.playback.PlaybackMaintenance.Refresh
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -24,6 +25,7 @@ class PlaybackMaintenanceTest {
                 save.cancel()
                 delete.cancel()
                 operations.add("saved")
+                PlaybackEditResult.APPLIED
             }
             operations.add("save callback")
         }
@@ -32,7 +34,10 @@ class PlaybackMaintenanceTest {
             operations.add("scan callback")
         }.cancel()
         delete = launch(start = CoroutineStart.UNDISPATCHED) {
-            queue.edit { operations.add("deleted") }
+            queue.edit {
+                operations.add("deleted")
+                PlaybackEditResult.APPLIED
+            }
             operations.add("delete callback")
         }
         val reopened = queue.read { operations.last() }
@@ -47,12 +52,22 @@ class PlaybackMaintenanceTest {
         val queue = PlaybackRequests(this, StandardTestDispatcher(testScheduler), 1) { errors.add(it) }
         val fault = IOException("unmounted")
         val first = launch(start = CoroutineStart.UNDISPATCHED) {
-            assertFalse(queue.edit { throw fault })
+            assertEquals(PlaybackEditResult.IO, queue.edit { throw fault })
         }
-        assertFalse(queue.edit { error("rejected delete must not run") })
+        assertEquals(PlaybackEditResult.IO, queue.edit { error("rejected delete must not run") })
         first.join()
-        assertTrue(queue.edit { true })
+        assertEquals(PlaybackEditResult.STALE, queue.edit { PlaybackEditResult.STALE })
         assertEquals(listOf(fault), errors)
+    }
+
+    @Test fun indexHintsCannotSuppressDiscoveryOfUnindexedRecordingsWhileRecording() {
+        val state = PlaybackMaintenance()
+        assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
+        state.recordingActive = true
+        assertFalse(state.requestRefresh(Refresh.INDEX, 2))
+        assertEquals(Refresh.INDEX, state.beginRefresh(3))
+        state.finishRefresh()
+        assertFalse(state.requestRefresh(Refresh.PERIODIC, 4))
     }
 
     @Test fun recoveryUpgradesPendingRefreshAndAMountDuringRepairGetsOneMorePass() = runTest {

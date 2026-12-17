@@ -37,7 +37,7 @@ public:
 
     writer::Publication publish() {
         const auto result = file_.publish(output_.fd, name_.c_str());
-        published_ = static_cast<bool>(result);
+        published_ = result.installed();
         return result;
     }
 

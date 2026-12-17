@@ -12,6 +12,7 @@ internal class MainPreviewBinder(
     private val service: () -> MainPreviewServiceApi?,
 ) : SurfaceHolder.Callback {
     private var attachedSurface: Surface? = null
+    private var lease = 0L
     private var latestState: RecordingUiState? = null
 
     fun bind() {
@@ -47,21 +48,22 @@ internal class MainPreviewBinder(
         if (surface === attachedSurface) return
         detach()
         attachedSurface = surface
-        camera.attachCompositePreviewSurface(surface)
+        lease = camera.attachCompositePreviewSurface(surface)
         render(latestState)
     }
 
     private fun detach() {
-        val surface = attachedSurface ?: return
+        if (attachedSurface == null) return
         attachedSurface = null
-        service()?.detachCompositePreviewSurface(surface)
+        service()?.detachCompositePreviewSurface(lease)
+        lease = 0L
         binding.fpsFront.text = "--×--\n-- fps"
     }
 
     fun render(state: RecordingUiState?) {
         latestState = state
         val paused = state?.previewPaused == true
-        val ready = state != null && attachedSurface != null && state.previewReady
+        val ready = state != null && state.previewReady && state.previewLease == lease
         showPlaceholders(paused, ready)
         if (state == null || !ready) {
             val sizeLabel = state?.previewSizeLabel ?: "--×--"

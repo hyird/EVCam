@@ -36,11 +36,12 @@ public:
     void retain();
 
     // The muxer is stopped, flushed and independently validated by the caller.
+    // An installed but unconfirmed target keeps its path and journal for recovery.
     Publication publish();
 
 private:
     Publication publishExclusive(int dir, size_t base, std::string& target);
-    void removeIndex(int dir, size_t base, bool emptyOnly = false) const;
+    void removeIndex(int dir, size_t base, bool emptyOnly) const;
     void finish(bool retain, bool emptyOnly = false);
     bool fullSync() const;
 

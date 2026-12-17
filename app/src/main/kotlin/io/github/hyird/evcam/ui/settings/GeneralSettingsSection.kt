@@ -13,15 +13,17 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.CameraMapping
 import io.github.hyird.evcam.log.LogUploadClient
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.StartupSettings
-import io.github.hyird.evcam.platform.settings.VehicleModelSettings
 import io.github.hyird.evcam.service.keepalive.KeepAliveStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -45,13 +47,12 @@ class GeneralSettingsSection(
     fun keepAliveStatusCard(): View {
         val row = cards.cardRow()
         val texts = cards.cardTexts("保活状态", "正在读取保活状态…", 0)
-        val summaryText = texts.getChildAt(1) as TextView
         fun refresh() {
-            summaryText.text = KeepAliveStatus.summary(activity.applicationContext)
+            texts.subtitleView.text = KeepAliveStatus.summary(activity.applicationContext)
         }
         row.addView(texts)
         row.addView(cards.actionButton("刷新", ::refresh, minWidthDp = 168, minHeightDp = 88))
-        refresh()
+        activity.bind(activity.settings.persistence) { refresh() }
         return row
     }
 
@@ -82,39 +83,27 @@ class GeneralSettingsSection(
         return row
     }
 
-    fun vehicleModelCard(modelId: String, onChanged: () -> Unit): View {
-        val models = VehicleModelSettings.models
-        val currentIndex = models.indexOfFirst { it.id == modelId }.coerceAtLeast(0)
-
+    fun vehicleModelCard(): View {
+        val models = SettingsSnapshot.vehicleModels
         val container = cards.cardContainer()
-
         val row = cards.cardRow(bottomMarginDp = 0)
-        val texts = cards.cardTexts(
-            "车型配置",
-            vehicleModelSubtitle()
-        )
-        val summaryText = texts.getChildAt(1) as TextView
-
-        fun applyVehicle() {
-            summaryText.text = vehicleModelSubtitle()
-            onChanged()
-        }
-
-        val customMappingPanel = buildCustomMappingPanel(::applyVehicle)
-        customMappingPanel.visibility = if (models[currentIndex].id == VehicleModelSettings.MODEL_CUSTOM) View.VISIBLE else View.GONE
-
+        val texts = cards.cardTexts("车型配置", "")
+        val customMappingPanel = buildCustomMappingPanel()
         val dropdown = cards.dropdownField(
             title = "车型配置",
             labels = models.map { it.label },
-            selectedIndex = currentIndex,
-            onSelected = { position ->
-                val selectedModel = models[position]
-                VehicleModelSettings.setModelId(activity, selectedModel.id)
-                customMappingPanel.visibility = if (selectedModel.id == VehicleModelSettings.MODEL_CUSTOM) View.VISIBLE else View.GONE
-                applyVehicle()
-            },
+            selectedIndex = 0,
+            onSelected = { position -> activity.settings.setModelId(models[position].id) },
             widthDp = 290,
         )
+        activity.bind(activity.settings.vehicle) { selection ->
+            val model = selection.resolve()
+            dropdown.select(models.indexOfFirst { it.id == model.id })
+            texts.subtitleView.text = with(model.mapping) {
+                "${model.label}\n前:$front 后:$back 左:$left 右:$right\n更改映射后自动重新连接受影响的摄像头，预览布局不变。"
+            }
+            customMappingPanel.visibility = if (model.id == SettingsSnapshot.MODEL_CUSTOM) View.VISIBLE else View.GONE
+        }
         row.addView(texts)
         row.addView(dropdown)
         row.setOnClickListener { dropdown.performClick() }
@@ -124,8 +113,7 @@ class GeneralSettingsSection(
         return container
     }
 
-    private fun buildCustomMappingPanel(onChanged: () -> Unit): LinearLayout {
-        val mapping = VehicleModelSettings.getCustomMapping(activity)
+    private fun buildCustomMappingPanel(): LinearLayout {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density + 0.5f).toInt() }
 
         val panel = LinearLayout(activity).apply {
@@ -133,7 +121,6 @@ class GeneralSettingsSection(
             setPadding(0, dp(16), 0, 0)
         }
 
-        val labels = listOf("前" to mapping.front, "后" to mapping.back, "左" to mapping.left, "右" to mapping.right)
         val inputs = mutableListOf<EditText>()
 
         val grid = LinearLayout(activity).apply {
@@ -141,7 +128,7 @@ class GeneralSettingsSection(
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        for ((label, value) in labels) {
+        for (label in listOf("前", "后", "左", "右")) {
             val item = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -161,7 +148,6 @@ class GeneralSettingsSection(
             }
 
             val input = EditText(activity).apply {
-                setText(value)
                 textSize = 17f
                 inputType = InputType.TYPE_CLASS_NUMBER
                 gravity = Gravity.CENTER
@@ -178,6 +164,12 @@ class GeneralSettingsSection(
             grid.addView(item)
         }
 
+        activity.bind(activity.settings.vehicle.map { it.customMapping }.distinctUntilChanged()) { mapping ->
+            inputs[0].setText(mapping.front)
+            inputs[1].setText(mapping.back)
+            inputs[2].setText(mapping.left)
+            inputs[3].setText(mapping.right)
+        }
         panel.addView(grid)
         panel.addView(cards.actionButton("应用映射", {
             val missing = inputs.firstOrNull { it.text.isBlank() }
@@ -191,32 +183,41 @@ class GeneralSettingsSection(
                     left = inputs[2].text.toString(),
                     right = inputs[3].text.toString(),
                 )
-                if (next != VehicleModelSettings.getCustomMapping(activity)) {
-                    VehicleModelSettings.setCustomMapping(activity, next)
-                    onChanged()
-                }
+                activity.settings.setCustomMapping(next)
             }
         }, minWidthDp = 140, minHeightDp = 72))
         return panel
     }
 
-    fun startupSwitchCard(): View = cards.switchCard(
-        title = "开机自启动",
-        subtitle = "车机开机后自动启动 EVCam",
-        checked = StartupSettings.isAutoStartOnBoot(activity),
-        onCheckedChange = { enabled ->
-            StartupSettings.setAutoStartOnBoot(activity, enabled)
+    fun startupSwitchCard(): View {
+        var latestRevision = 0L
+        val card = cards.switchCard(
+            title = "开机自启动",
+            subtitle = "车机开机后自动启动 EVCam",
+            checked = false,
+        ) { enabled ->
+            val commit = activity.settings.setAutoStartOnBoot(enabled)
+            latestRevision = commit.revision
+            activity.homeScope.launch {
+                if (commit.await().isFailure && latestRevision == commit.revision) {
+                    Toast.makeText(activity, "开机自启动设置保存失败，后台恢复已停用", Toast.LENGTH_LONG).show()
+                }
+            }
         }
-    )
+        activity.bind(activity.settings.startup) { card.toggle.isChecked = it.autoStartOnBoot }
+        return card
+    }
 
-    fun recordingSwitchCard(): View = cards.switchCard(
-        title = "自动录制",
-        subtitle = "立即生效，应用启动时也会自动录制。手动停止后，本次行程不再自动恢复。",
-        checked = StartupSettings.isAutoStartRecording(activity),
-        onCheckedChange = { enabled ->
-            StartupSettings.setAutoStartRecording(activity, enabled)
-        }
-    )
+    fun recordingSwitchCard(): View {
+        val card = cards.switchCard(
+            title = "自动录制",
+            subtitle = "立即生效，应用启动时也会自动录制。手动停止后，本次行程不再自动恢复。",
+            checked = false,
+            onCheckedChange = activity.settings::setAutoStartRecording,
+        )
+        activity.bind(activity.settings.startup) { card.toggle.isChecked = it.autoStartRecording }
+        return card
+    }
 
     private fun saveLogs() {
         if (exportJob?.isActive == true) return
@@ -251,7 +252,7 @@ class GeneralSettingsSection(
                 val metadata = LogUploadClient.Metadata(
                     versionName = packageInfo.versionName ?: "unknown",
                     versionCode = packageInfo.longVersionCode,
-                    vehicleModel = VehicleModelSettings.getModelId(app),
+                    vehicleModel = activity.settings.vehicle.first().resolve().id,
                     device = "${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})",
                 )
                 val currentJob = requireNotNull(coroutineContext[Job])
@@ -294,9 +295,6 @@ class GeneralSettingsSection(
             }
         }
     }
-
-    private fun vehicleModelSubtitle(): String =
-        VehicleModelSettings.mappingSummary(activity) + "\n更改映射后自动重新连接受影响的摄像头，预览布局不变。"
 
     private companion object {
         const val TAG = "SettingsActivity"

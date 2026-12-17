@@ -19,14 +19,10 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.permissions.AdbPermissionHelper
+import io.github.hyird.evcam.permissions.PermissionAction
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
-import io.github.hyird.evcam.permissions.SystemWhitelistHelper
-import io.github.hyird.evcam.platform.settings.StartupSettings
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 internal class PermissionSettingsSection(
     private val activity: SettingsActivity,
@@ -112,11 +108,7 @@ internal class PermissionSettingsSection(
         val log = ActionLog()
         val button = cards.actionButton("一键获取权限")
         button.setOnClickListener {
-            runAction(button, log, "正在执行...") {
-                val success = AdbPermissionHelper(activity).grantAllPermissions(log::append)
-                refreshPermissions()
-                Toast.makeText(activity, if (success) "权限获取完成" else "部分权限获取失败", Toast.LENGTH_SHORT).show()
-            }
+            runAction(button, log, PermissionAction.GRANT)
         }
         return cards.cardContainer().apply {
             addView(LinearLayout(activity).apply {
@@ -132,23 +124,18 @@ internal class PermissionSettingsSection(
         val log = ActionLog()
         val button = cards.actionButton("一键优化")
         button.setOnClickListener {
-            runAction(button, log, "正在优化...") {
-                val success = AdbPermissionHelper(activity).optimizeG2dAffinity(log::append)
-                Toast.makeText(
-                    activity,
-                    if (success) "优化已完成（重启后恢复默认）" else "优化未完成，请查看日志",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
+            runAction(button, log, PermissionAction.OPTIMIZE)
         }
-        val autoSwitch = cards.settingSwitch(StartupSettings.isAutoOptimizeG2d(activity)) { checked ->
-            StartupSettings.setAutoOptimizeG2d(activity, checked)
+        val autoSwitch = cards.settingSwitch(false, enabled = false) { checked ->
+            activity.settings.setAutoOptimizeG2d(checked)
         }
-        refreshers.add {
-            autoSwitch.isChecked = StartupSettings.isAutoOptimizeG2d(activity)
+        activity.bind(activity.settings.startup) {
+            autoSwitch.isChecked = it.autoOptimizeG2d
+            autoSwitch.isEnabled = true
+            autoSwitch.alpha = 1f
         }
         val autoRow = cards.switchRow {
-            autoSwitch.performClick()
+            if (autoSwitch.isEnabled) autoSwitch.performClick()
         }.apply {
             setPadding(0, cards.dp(16), 0, 0)
             addView(cards.cardTexts("启动时自动优化", "服务启动或唤醒时自动应用此调度优化（需本机 ADB 具备权限）"))
@@ -174,13 +161,13 @@ internal class PermissionSettingsSection(
         val setupButton = cards.actionButton("一键配置")
         val restoreButton = cards.actionButton("恢复系统白名单")
         setupButton.setOnClickListener {
-            showWhitelistRiskDialog { runWhitelist(setupButton, setupLog, restore = false) }
+            showWhitelistRiskDialog { runAction(setupButton, setupLog, PermissionAction.WHITELIST_SETUP) }
         }
         restoreButton.setOnClickListener {
             MaterialAlertDialogBuilder(activity)
                 .setTitle("恢复确认")
                 .setMessage("将从备份恢复系统白名单。$ROOT_NOTICE\n\n恢复后请重启车机。")
-                .setPositiveButton("确认恢复") { _, _ -> runWhitelist(restoreButton, restoreLog, restore = true) }
+                .setPositiveButton("确认恢复") { _, _ -> runAction(restoreButton, restoreLog, PermissionAction.WHITELIST_RESTORE) }
                 .setNegativeButton("取消", null)
                 .show()
         }
@@ -202,16 +189,8 @@ internal class PermissionSettingsSection(
         }
     }
 
-    private fun runWhitelist(button: TextView, log: ActionLog, restore: Boolean) {
-        runAction(button, log, if (restore) "正在恢复..." else "正在执行...") {
-            val helper = SystemWhitelistHelper(activity)
-            val success = if (restore) helper.executeWhitelistRestore(log::append) else helper.executeWhitelistSetup(log::append)
-            Toast.makeText(activity, if (success) "执行完成，请重启车机" else "执行失败，请查看日志", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun runAction(button: TextView, log: ActionLog, label: String, action: suspend () -> Unit) {
-        if (!button.isEnabled) return
+    private fun runAction(button: TextView, log: ActionLog, action: PermissionAction) {
+        if (!button.isEnabled || !button.isAttachedToWindow) return
         val owner = button.findViewTreeLifecycleOwner() ?: return
         owner.lifecycleScope.launch {
             // Settings replaces this page without destroying its activity.
@@ -222,10 +201,24 @@ internal class PermissionSettingsSection(
             button.addOnAttachStateChangeListener(listener)
             val previousLabel = button.text
             button.isEnabled = false
-            button.text = label
+            button.text = when (action) {
+                PermissionAction.OPTIMIZE -> "正在优化..."
+                PermissionAction.WHITELIST_RESTORE -> "正在恢复..."
+                else -> "正在执行..."
+            }
             log.reset()
             try {
-                actions.withLock { action() }
+                val success = action.execute(activity, log::append)
+                val message = when (action) {
+                    PermissionAction.GRANT -> {
+                        refreshPermissions()
+                        if (success) "权限获取完成" else "部分权限获取失败"
+                    }
+                    PermissionAction.OPTIMIZE -> if (success) "优化已完成（重启后恢复默认）" else "优化未完成，请查看日志"
+                    PermissionAction.WHITELIST_SETUP, PermissionAction.WHITELIST_RESTORE ->
+                        if (success) "执行完成，请重启车机" else "执行失败，请查看日志"
+                }
+                Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
             } finally {
                 button.removeOnAttachStateChangeListener(listener)
                 if (button.isAttachedToWindow) {
@@ -299,8 +292,5 @@ internal class PermissionSettingsSection(
     private companion object {
         const val ROOT_NOTICE = "若 ADB shell 不是 root，将尝试设置 root 属性并重启 adbd，必要时再尝试一次 adb root。" +
             "这会中断 ADB 连接，调试服务可能保持 root 权限。仅在确认 UID 为 0 后继续。"
-
-        // Preserve click order from preparation through cleanup, even across page replacement.
-        val actions = Mutex()
     }
 }

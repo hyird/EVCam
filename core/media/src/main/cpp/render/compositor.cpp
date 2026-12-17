@@ -17,8 +17,8 @@ using namespace std::chrono_literals;
 
 Compositor::Compositor() : thread_(&Compositor::run, this) {
     std::unique_lock lock(mutex_);
-    wake_.wait(lock, [this] { return initialized_; });
-    if (!ready_) relayError(commandError_);
+    channel_.waitForStart(lock);
+    if (!channel_.ready()) relayError(terminalError_);
 }
 
 Compositor::~Compositor() {
@@ -29,27 +29,23 @@ Compositor::~Compositor() {
     }
     {
         std::scoped_lock lock(mutex_);
-        stopping_ = true;
+        channel_.stop();
         if (loop_) loop_->wake();
     }
     thread_.join();
 }
 
+bool Compositor::ready() const {
+    std::scoped_lock lock(mutex_);
+    return channel_.ready();
+}
+
 bool Compositor::invoke(const Command& command, bool redraw) {
-    // Serialize concurrent callers (e.g., parallel camera slot open/close) so command_ is never overwritten.
-    std::scoped_lock invokeLock(invokeMutex_);
+    RenderChannel::Request request{command, redraw};
     std::unique_lock lock(mutex_);
-    if (!loop_) {
-        relayError(commandError_);
-        return false;
-    }
-    command_ = &command;
-    commandRedraw_ = redraw;
-    loop_->wake();
-    // The caller may be lending an ANativeWindow or a stack reference.
-    wake_.wait(lock, [this] { return command_ == nullptr; });
-    if (!result_) relayError(commandError_);
-    return result_;
+    if (channel_.submit(lock, request, [this] { loop_->wake(); })) return true;
+    relayError(request.error.empty() ? terminalError_ : request.error);
+    return false;
 }
 
 bool Compositor::configure(const Scene& scene) {
@@ -57,7 +53,7 @@ bool Compositor::configure(const Scene& scene) {
     // command slot or hold its mutex while calculating displacement maps.
     try {
         auto next = prepareLenses(scene, lenses_, supportsLut_);
-        if (next == lenses_) return true;
+        if (next == lenses_) return ready();
         if (!invoke([&next](Renderer& renderer) {
                 renderer.configure(next);
                 return true;
@@ -74,7 +70,7 @@ void Compositor::signal(const ImageReaderHandle& source) {
     const int64_t arrival = monotonicNs();
     source.timing->reader.record(arrival, arrival);
     std::scoped_lock lock(mutex_);
-    if (stopping_ || !loop_ || source.compositor.load(std::memory_order_acquire) != this) return;
+    if (!channel_.ready() || source.compositor.load(std::memory_order_acquire) != this) return;
     if (!pending_.queue(source.slot, arrival)) {
         source.timing->merged.fetch_add(1, std::memory_order_relaxed);
         if (coalesceDeadline_ > Clock::time_point::min() &&
@@ -84,10 +80,10 @@ void Compositor::signal(const ImageReaderHandle& source) {
         }
         return;  // The first callback already scheduled this input.
     }
-    const bool singlePreview = (previewMask_ & pending_.dirty) != 0;
+    const bool singlePreview = (published_.previewMask() & pending_.dirty) != 0;
     const int64_t coalesceWindowNs = singlePreview
         ? ArrivalCoalescer::kWindowNs
-        : (hasComposite_ ? ArrivalCoalescer::kCompositeWindowNs : ArrivalCoalescer::kBackgroundWindowNs);
+        : (published_.hasComposite() ? ArrivalCoalescer::kCompositeWindowNs : ArrivalCoalescer::kBackgroundWindowNs);
     const int leader = singlePreview ? -1 : publishedLeader_;
     if (const auto waitUntil = coalescer_.deadlineNs(
             pending_.dirty, published_.online, pending_.firstNs, arrival, coalesceWindowNs, leader)) {
@@ -143,8 +139,9 @@ Metrics Compositor::snapshot() {
     Metrics result;
     {
         std::scoped_lock lock(mutex_);
-        static_cast<RenderCounters&>(result) = published_;
-        if (Clock::now() - lastPreview_ > 1s) result.fpsMilli = 0;
+        static_cast<RenderSnapshot&>(result) = published_;
+        if (!(result.readyOutputs & OutputMasks::compositeBit) || Clock::now() - lastPreview_ > 1s)
+            result.fpsMilli = 0;
     }
     // Drain activity need not coincide with a render tick, especially after
     // the last input goes offline. Never take a storage lock on the EGL thread.
@@ -152,7 +149,8 @@ Metrics Compositor::snapshot() {
         result.recording &= !writer_->failed() && !encoder_->failed();
         result.rendered = encoder_->presented();
         result.lateRejected = encoder_->skipped();
-        result.dropped += result.lateRejected;
+        result.ispRejected = encoder_->ispRejected();
+        result.dropped += result.lateRejected + result.ispRejected;
         result.gopRejected = encoder_->gopRejected();
         result.backlogRejected = encoder_->backlogRejected();
         result.gopWaitUs = encoder_->gopWaitUs();
@@ -167,57 +165,53 @@ Metrics Compositor::snapshot() {
 }
 
 void Compositor::requestBitrate(int bitrate) {
-    if (writer_) writer_->requestBitrate(bitrate);
+    if (writer_ && ready()) writer_->requestBitrate(bitrate);
 }
 
 void Compositor::configureNext(SegmentOptions options) {
-    if (writer_) writer_->configureNext(std::move(options));
-}
-
-bool Compositor::usingDirectory(const std::string& directory) const {
-    return writer_ && writer_->usingDirectory(directory);
+    if (writer_ && ready()) writer_->configureNext(std::move(options));
 }
 
 bool Compositor::setComposite(ANativeWindow* window) {
     return invoke([this, window](Renderer& renderer) {
+        const bool bound = renderer.outputs().hasComposite();
         if (!renderer.setComposite(window)) return false;
+        if (bound == (window != nullptr)) return true;
         counters_.composite = counters_.fpsMilli = fpsFrames_ = 0;
         fpsStart_ = {};
         return true;
     }, window != nullptr);
 }
 
-bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas atlas,
-                                SegmentWriter::Finalized finalized) {
+RecordingStage Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas atlas,
+                                           SegmentWriter::Finalized finalized) {
     if (writer_) {
         setError("Already recording");
-        return false;
+        return RecordingStage::Capture;
     }
     fault_ = std::make_shared<RecordingFault>();
     const auto start = monotonicNs();
-    auto writer = SegmentWriter::start(config, std::move(finalized), fault_);
-    if (!writer) return false;
-
+    // The encoder worker borrows the writer, including during startup unwind.
+    std::unique_ptr<SegmentWriter> writer;
     std::unique_ptr<EncoderSurface> encoder;
-    invoke([&encoder, &config](Renderer& renderer) {
-        encoder = renderer.prepareEncoder(config.width, config.height);
-        return encoder != nullptr;
-    });
+    if (!invoke([&encoder, &config](Renderer& renderer) {
+            encoder = renderer.prepareEncoder(config.width, config.height);
+            return encoder != nullptr;
+        })) {
+        fault_->record(RecordingStage::Capture, lastError());
+        return fault_->stage();
+    }
+    writer = SegmentWriter::start(config, std::move(finalized), fault_);
+    if (!writer) return fault_->stage();
     const auto resume = [this] {
         std::scoped_lock lock(mutex_);
+        if (!channel_.ready()) return;
         encoderReady_ = true;
-        if (loop_) loop_->wake();
+        loop_->wake();
     };
     // EGL window creation, codec startup and all joins stay off the preview thread.
-    if (!encoder || !encoder->start(*writer, std::move(atlas), resume)) {
-        fault_->record(encoder ? RecordingStage::Present : RecordingStage::Capture, lastError());
-        if (encoder) encoder->stop();
-        writer->interrupt();
-        writer->stop(2000);
-        relayError(fault_->message());
-        return false;
-    }
-    const bool attached = invoke([this, &writer, &encoder, start](Renderer&) {
+    const bool started = encoder->start(*writer, std::move(atlas), resume);
+    const bool attached = started && invoke([this, &writer, &encoder, start](Renderer&) {
         writer_ = std::move(writer);
         encoder_ = std::move(encoder);
         startNs_ = start;
@@ -226,13 +220,19 @@ bool Compositor::startRecording(const RecordingConfig& config, WatermarkAtlas at
         counters_.recording = true;
         return true;
     });
-    if (attached) {
-        const auto startupMs = (monotonicNs() - start) / 1'000'000;
-        logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d cbr=%d bitrate=%d hint=%d elapsed=%lldms",
-                config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0, config.cbr ? 1 : 0,
-                config.bitrate, config.rateHint, static_cast<long long>(startupMs));
+    if (!attached) {
+        fault_->record(started ? RecordingStage::Capture : RecordingStage::Present, lastError());
+        encoder.reset();
+        writer->interrupt();
+        writer->stop(2000);
+        relayError(fault_->message());
+        return fault_->stage();
     }
-    return attached;
+    const auto startupMs = (monotonicNs() - start) / 1'000'000;
+    logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d cbr=%d bitrate=%d hint=%d elapsed=%lldms",
+            config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0, config.cbr ? 1 : 0,
+            config.bitrate, config.rateHint, static_cast<long long>(startupMs));
+    return RecordingStage::None;
 }
 
 std::string Compositor::recordingError() const {
@@ -244,11 +244,15 @@ std::unique_ptr<RetiringRecording> Compositor::detachRecording() {
     auto retired = std::make_unique<RetiringRecording>();
     retired->stoppedNs = monotonicNs();
     const auto detach = [this, &retired] {
-        counters_.recording = false;
         retired->encoder = std::move(encoder_);
         retired->writer = std::move(writer_);
     };
-    if (!invoke([&detach](Renderer&) { detach(); return true; })) detach();
+    // Once the channel is terminal, no draw can access the generation again.
+    if (!invoke([this, &detach](Renderer&) {
+            counters_.recording = false;
+            detach();
+            return true;
+        })) detach();
     return retired;
 }
 
@@ -284,54 +288,47 @@ void Compositor::run() {
     setpriority(PRIO_PROCESS, 0, -4);  // Android THREAD_PRIORITY_DISPLAY
     RenderLoop loop;
     Renderer renderer;
-    const bool ready = loop.ready() && renderer.initialize();
-    if (!loop.ready()) setError("Cannot initialize native EGL RenderLoop");
-    {
-        std::scoped_lock lock(mutex_);
-        if (ready) {
-            loop_ = &loop;
-            renderer_ = &renderer;
-            supportsLut_ = renderer.supportsLut();
-        } else {
-            commandError_ = lastError();
+    try {
+        if (loop.ready() && renderer.initialize()) {
+            {
+                std::scoped_lock lock(mutex_);
+                loop_ = &loop;
+                renderer_ = &renderer;
+                supportsLut_ = renderer.supportsLut();
+                channel_.start();
+            }
+            while (loop.poll() && dispatch(renderer)) {}
         }
-        initialized_ = true;
-        ready_ = ready;
-        wake_.notify_one();
+    } catch (const std::exception& error) {
+        setError("Native render thread failed: %s", error.what());
+    } catch (...) {
+        setError("Unknown native render thread failure");
     }
-    if (ready) {
-        loop.run([this, &renderer] { return dispatch(renderer); });
-        std::scoped_lock lock(mutex_);
-        loop_ = nullptr;
-        renderer_ = nullptr;
-        if (!stopping_) {
-            setError("Native EGL RenderLoop exited unexpectedly");
-            commandError_ = lastError();
-            result_ = false;
-            command_ = nullptr;
-            wake_.notify_all();
-        }
+
+    std::unique_lock lock(mutex_);
+    loop_ = nullptr;
+    renderer_ = nullptr;
+    if (!channel_.stopping()) {
+        terminalError_ = lastError();
+        published_.terminate();
+        if (writer_) writer_->fault().record(RecordingStage::Capture, terminalError_);
     }
+    // The control owner closes only after joinEncoder and releaseEncoder.
+    // Keep both EGL and the imported inputs alive while it runs those steps.
+    channel_.retire(lock);
 }
 
 bool Compositor::dispatch(Renderer& renderer) {
     std::unique_lock lock(mutex_);
-    if (stopping_) return false;
+    if (channel_.stopping()) return false;
     bool redraw = false;
-    if (const auto* command = command_) {
+    if (const auto* request = channel_.pending()) {
         lock.unlock();
-        const bool result = (*command)(renderer);
-        const bool hasComposite = renderer.hasComposite();
-        const unsigned previewMask = renderer.previewMask();
+        const bool result = request->command(renderer);
         lock.lock();
-        hasComposite_ = hasComposite;
-        previewMask_ = previewMask;
-        command_ = nullptr;
-        result_ = result;
-        if (!result) commandError_ = lastError();
-        redraw = commandRedraw_ && result;
-        published_ = counters_;
-        wake_.notify_one();
+        redraw = request->redraw && result;
+        published_ = {counters_, renderer.outputs()};
+        channel_.complete(result, result ? std::string{} : lastError());
     }
     const auto now = Clock::now();
     const bool readyInputs = pending_.dirty && (redraw || encoderReady_ || now >= coalesceDeadline_);
@@ -350,7 +347,7 @@ bool Compositor::dispatch(Renderer& renderer) {
         }
         if (!counters_.online) coalescer_ = {};
         if (counters_.composite != published_.composite) lastPreview_ = now;
-        published_ = counters_;
+        published_ = {counters_, renderer.outputs()};
         publishedLeader_ = counters_.online ? mosaic_.leader() : -1;
     }
     const bool coalescing = pending_.dirty && coalesceDeadline_ > Clock::time_point::min();
@@ -365,6 +362,8 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
     DrawOutcome outcome;
     MosaicClock::Captures captures{};
     unsigned online = 0, previews = 0;
+    const auto outputs = renderer.outputs();
+    const unsigned previewMask = outputs.previewMask();
     for (int i = 0; i < kCameraCount; ++i) {
         const unsigned bit = 1u << i;
         if (inputs.dirty & bit) {
@@ -382,7 +381,7 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
         const auto deadline = renderer.inputDeadline(i);
         outcome.nextInputDeadline = std::min(outcome.nextInputDeadline, deadline);
         if (deadline != Clock::time_point::max()) online |= bit;
-        if ((captures[i] || redraw || expired) && renderer.hasPreview(i)) previews |= bit;
+        if ((captures[i] || redraw || expired) && (previewMask & bit)) previews |= bit;
     }
     const auto afterLatch = Clock::now();
     const unsigned previousOnline = counters_.online;
@@ -420,7 +419,7 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
         tickStats_.drops += counters_.dropped - dropped;
     }
     const auto beforeComposite = Clock::now();
-    if (renderer.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
+    if (outputs.hasComposite() && (redraw || captureNs || lost) && renderer.renderComposite() &&
         (captureNs || !counters_.composite)) {
         countPreview(now);
     }

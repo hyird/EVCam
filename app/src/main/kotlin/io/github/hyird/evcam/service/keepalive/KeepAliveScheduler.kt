@@ -13,9 +13,9 @@ object KeepAliveScheduler {
 
     internal const val GENERATION = "generation"
 
-    fun schedule(context: Context) {
+    fun schedule(context: Context, generation: Long) {
         val request = PeriodicWorkRequestBuilder<KeepAliveWorker>(15, TimeUnit.MINUTES)
-            .setInputData(workDataOf(GENERATION to ManualExit.generation(context)))
+            .setInputData(workDataOf(GENERATION to generation))
             .build()
         manager(context)?.enqueueUniquePeriodicWork(UNIQUE_WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
     }

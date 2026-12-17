@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <optional>
 #include <set>
@@ -23,6 +25,7 @@ using evcam::cleanupStorage;
 using evcam::deletePlaybackVideo;
 using evcam::lockPlaybackVideo;
 using evcam::scanPlayback;
+using Edit = evcam::PlaybackEditResult;
 
 namespace {
 
@@ -31,6 +34,56 @@ void put(const fs::path& path, const std::string& contents = "media") {
     out << contents;
     out.close();
     assert(out);
+}
+
+evcam::PlaybackIdentity scannedIdentity(const fs::path& path) {
+    const std::vector<std::string> selected{path};
+    const auto files = scanPlayback({path.parent_path()}, false, &selected);
+    assert(files.size() == 1);
+    return files.front().identity;
+}
+
+void testPlaybackIdentity(const fs::path& base) {
+    const auto dir = base / "swap/EVCam_Video/recordings";
+    fs::create_directories(dir);
+    const auto video = dir / "20260228_220000.mp4";
+    const auto marker = video.string() + ".lock";
+    const auto image = dir / "20260228_220000.jpg";
+    const std::vector<std::string> roots{dir};
+    put(video, "first");
+    const auto old = scanPlayback(roots, false).front().identity;
+    const auto modified = fs::last_write_time(video);
+    fs::rename(video, dir / "archived");
+    put(video, "other");
+    fs::last_write_time(video, modified);
+    put(image);
+    assert(deletePlaybackVideo(roots, video, old) == Edit::Stale);
+    assert(lockPlaybackVideo(roots, video, old, true) == Edit::Stale && !fs::exists(marker));
+    const auto current = scannedIdentity(video);
+    assert(lockPlaybackVideo(roots, video, current, true) == Edit::Applied);
+    assert(lockPlaybackVideo(roots, video, old, false) == Edit::Stale && fs::exists(marker));
+    assert(fs::exists(video) && fs::exists(image));
+    assert(deletePlaybackVideo(roots, video, current) == Edit::Locked);
+
+    // Changing only the file revision, without changing inode, also revokes the old selection.
+    fs::last_write_time(video, modified + std::chrono::seconds(1));
+    assert(lockPlaybackVideo(roots, video, current, false) == Edit::Stale && fs::exists(marker));
+    const auto beforeSwap = scannedIdentity(video);
+    const auto detached = dir.parent_path() / "detached";
+    fs::rename(dir, detached);
+    fs::create_directory(dir);
+    put(video, "other");
+    put(marker, "");
+    assert(lockPlaybackVideo(roots, video, beforeSwap, false) == Edit::Stale);
+    assert(fs::exists(marker) && fs::exists(detached / fs::path(marker).filename()));
+    const auto mounted = scannedIdentity(video);
+    auto wrongDirectory = mounted;
+    wrongDirectory.directoryInode = beforeSwap.directoryInode;
+    assert(lockPlaybackVideo(roots, video, wrongDirectory, false) == Edit::Stale);
+    assert(lockPlaybackVideo(roots, video, mounted, false) == Edit::Applied);
+    assert(deletePlaybackVideo(roots, video, wrongDirectory) == Edit::Stale && fs::exists(video));
+    assert(deletePlaybackVideo(roots, video, mounted) == Edit::Applied);
+    assert(lockPlaybackVideo(roots, video, mounted, true) == Edit::Missing && !fs::exists(marker));
 }
 
 void testMultipleRoots(const fs::path& base) {
@@ -49,7 +102,7 @@ void testMultipleRoots(const fs::path& base) {
     for (bool partial : {false, true}) {
         auto files = scanPlayback(dirs, false, partial ? &selected : nullptr);
         assert(files.size() == 2 && files[0].path == first && files[1].path == second);
-        assert(!files[0].locked && files[0].length == 3 && files[1].locked && files[1].length == 6);
+        assert(!files[0].locked && files[0].identity.length == 3 && files[1].locked && files[1].identity.length == 6);
     }
     const std::vector<std::string> onlyUsb{second};
     const auto delta = scanPlayback(dirs, false, &onlyUsb);
@@ -97,8 +150,8 @@ void testPlayback(const fs::path& root, const fs::path& recordings) {
     for (const auto& file : files) {
         paths.insert(file.path);
         if (file.path == video) {
-            assert(file.key == "20240229_235959_003" && file.length == 5);
-            assert(file.thumbnailPath == sidecar && file.thumbnailModified > 0 && file.modified > 0);
+            assert(file.key == "20240229_235959_003" && file.identity.length == 5);
+            assert(file.thumbnailPath == sidecar && file.thumbnailModified > 0 && file.identity.modifiedSeconds > 0);
         }
     }
     assert(files.size() == 2 && paths == std::set<std::string>({video, withoutThumbnail}));
@@ -110,36 +163,48 @@ void testPlayback(const fs::path& root, const fs::path& recordings) {
     const std::vector<std::string> selected{legacy, linked, external, traversal, inProgress, bare, withoutThumbnail};
     const auto validated = scanPlayback(dirs, false, &selected);
     assert(validated.size() == 1 && validated.front().path == withoutThumbnail && validated.front().thumbnailPath.empty());
+    const auto id = scannedIdentity(video);
+    const auto other = validated.front().identity;
     for (const auto& path : {linked, external, traversal, inProgress, bare, snapshot, recordings / "other.mp4",
                              oldRootFile, legacy, composite}) {
-        assert(!deletePlaybackVideo(dirs, path) && fs::exists(path));
-        assert(!lockPlaybackVideo(dirs, path, true));
+        assert(deletePlaybackVideo(dirs, path, id) == Edit::Stale && fs::exists(path));
+        assert(lockPlaybackVideo(dirs, path, id, true) == Edit::Stale);
     }
-    assert(!deletePlaybackVideo({root}, video));
-    assert(!deletePlaybackVideo(dirs, recordings / "20240430_123000.mp4"));
+    assert(deletePlaybackVideo({root}, video, id) == Edit::Stale);
+    assert(deletePlaybackVideo(dirs, recordings / "20240430_123000.mp4", id) == Edit::Stale);
     assert(fs::exists(recordings / "20240430_123000.jpg"));
-    assert(!lockPlaybackVideo({root}, video, true));
-    assert(lockPlaybackVideo(dirs, video, true) && fs::exists(video.string() + ".lock"));
-    assert(!deletePlaybackVideo(dirs, video) && fs::exists(video) && fs::exists(sidecar));
+    assert(lockPlaybackVideo({root}, video, id, true) == Edit::Stale);
+    assert(lockPlaybackVideo(dirs, video, id, true) == Edit::Applied && fs::exists(video.string() + ".lock"));
+    assert(deletePlaybackVideo(dirs, video, id) == Edit::Locked && fs::exists(video) && fs::exists(sidecar));
     const std::vector<std::string> one{video};
     assert(scanPlayback(dirs, false, &one).front().locked);
-    assert(lockPlaybackVideo(dirs, video, false) && !fs::exists(video.string() + ".lock"));
+    assert(lockPlaybackVideo(dirs, video, id, false) == Edit::Applied && !fs::exists(video.string() + ".lock"));
     assert(!scanPlayback(dirs, false, &one).front().locked);
-    assert(deletePlaybackVideo(dirs, video));
+    assert(deletePlaybackVideo(dirs, video, id) == Edit::Applied);
     assert(!fs::exists(video) && !fs::exists(sidecar));
     const auto marker = withoutThumbnail.string() + ".lock";
     fs::create_symlink(external, marker);
-    assert(!lockPlaybackVideo(dirs, withoutThumbnail, false) && fs::is_symlink(marker));
-    assert(!deletePlaybackVideo(dirs, withoutThumbnail));
+    assert(lockPlaybackVideo(dirs, withoutThumbnail, other, false) == Edit::Io && fs::is_symlink(marker));
+    assert(deletePlaybackVideo(dirs, withoutThumbnail, other) == Edit::Locked);
     fs::remove(marker);
     put(marker, "unrelated");
-    assert(!lockPlaybackVideo(dirs, withoutThumbnail, false) && fs::file_size(marker) == 9);
-    assert(!deletePlaybackVideo(dirs, withoutThumbnail));
+    assert(lockPlaybackVideo(dirs, withoutThumbnail, other, false) == Edit::Io && fs::file_size(marker) == 9);
+    assert(deletePlaybackVideo(dirs, withoutThumbnail, other) == Edit::Locked);
     fs::remove(marker);
-    assert(deletePlaybackVideo(dirs, withoutThumbnail));
+    assert(deletePlaybackVideo(dirs, withoutThumbnail, other) == Edit::Applied);
     assert(fs::is_symlink(linkedImage) && fs::exists(external));
-    assert(!deletePlaybackVideo(dirs, video));
+    assert(deletePlaybackVideo(dirs, video, id) == Edit::Missing);
     assert(fs::exists(legacy) && fs::exists(composite));
+}
+
+int64_t freeBytes(const fs::path& path) {
+    return static_cast<int64_t>(fs::space(path).available);
+}
+
+evcam::CleanupResult reclaim(const fs::path& directory, int64_t target, const fs::path& latest = {}) {
+    evcam::CleanupResult result;
+    evcam::writer::prepareSpace(directory, target, 1, latest, [] { return true; }, result);
+    return result;
 }
 
 void testCleanup(const fs::path& root, const fs::path& recordings) {
@@ -162,31 +227,34 @@ void testCleanup(const fs::path& root, const fs::path& recordings) {
     put(newer, std::string(2 * megabyte, 'v'));
     put(later, std::string(2 * megabyte, 'v'));
     put(locked, std::string(3 * megabyte, 'v'));
-    assert(lockPlaybackVideo({recordings}, locked, true));
-    const auto initial = cleanupStorage(recordings, 0);
-    assert(initial.count == 0 && initial.available > 0);
-    assert(cleanupStorage(recordings, 1).count == 0);
+    assert(lockPlaybackVideo({recordings}, locked, scannedIdentity(locked), true) == Edit::Applied);
+    const auto initial = freeBytes(recordings);
+    assert(reclaim(recordings, 1).count == 0);
     constexpr auto high = std::numeric_limits<int64_t>::max();
-    assert(cleanupStorage(root, high).count == 0 && fs::exists(oldRootVideo));
+    assert(reclaim(root, initial + 1, protectedFile).count == 0 && fs::exists(oldRootVideo));
 
     // Counting the locked video toward the budget would destroy the rest in vain.
-    assert(cleanupStorage(recordings, initial.available + 9 * megabyte, protectedFile).count == 0);
+    assert(reclaim(recordings, initial + 9 * megabyte, protectedFile).count == 0);
     assert(fs::exists(oldest) && fs::exists(newer) && fs::exists(later));
     // A mux-side recheck on a stale plan cannot walk or reclaim the library.
-    assert(!evcam::writer::checkSpace(recordings, initial.available + megabyte, false, protectedFile));
+    const auto target = initial + megabyte;
+    assert(!evcam::writer::checkSpace(recordings, target));
+    evcam::CleanupResult disabled;
+    assert(!evcam::writer::prepareSpace(recordings, target, 0, protectedFile, [] { return true; }, disabled));
+    assert(!evcam::writer::prepareSpace(recordings, target, 1, protectedFile, [] { return false; }, disabled));
     assert(fs::exists(oldest) && fs::exists(thumb));
     // Freeing the first eligible video satisfies the actual filesystem reserve.
-    const auto first = cleanupStorage(recordings, initial.available + megabyte, protectedFile);
+    const auto first = reclaim(recordings, target, protectedFile);
     assert(first.count == 1 && first.bytes == 4 * megabyte + 5);
-    assert(first.available >= initial.available + megabyte);
+    assert(first.available >= target);
     assert(!fs::exists(oldest) && !fs::exists(thumb) && fs::exists(newer) && fs::exists(later));
     assert(fs::exists(locked) && fs::exists(locked.string() + ".lock"));
-    assert(cleanupStorage(recordings, high, protectedFile).count == 0);
+    assert(reclaim(recordings, high, protectedFile).count == 0);
     // Cold start: the latest valid video is protected even without a callback path.
-    assert(lockPlaybackVideo({recordings}, protectedFile, true));
-    const auto available = cleanupStorage(recordings, 0).available;
-    assert(cleanupStorage(recordings, available + 3 * megabyte).count == 0);
-    const auto rest = cleanupStorage(recordings, available + megabyte);
+    assert(lockPlaybackVideo({recordings}, protectedFile, scannedIdentity(protectedFile), true) == Edit::Applied);
+    const auto available = freeBytes(recordings);
+    assert(reclaim(recordings, available + 3 * megabyte).count == 0);
+    const auto rest = reclaim(recordings, available + megabyte);
     assert(rest.count == 1 && rest.bytes == 2 * megabyte);
     assert(!fs::exists(newer) && fs::exists(later));
     std::vector<std::string> removed;
@@ -200,9 +268,114 @@ void testCleanup(const fs::path& root, const fs::path& recordings) {
     fs::create_directories(other);
     const auto redirect = other / "recordings";
     fs::create_directory_symlink(recordings, redirect);
-    assert(cleanupStorage(redirect, high).count == 0);
-    assert(!deletePlaybackVideo({redirect}, redirect / protectedFile.filename()));
+    assert(reclaim(redirect, freeBytes(recordings) + megabyte, protectedFile).count == 0);
+    assert(deletePlaybackVideo({redirect}, redirect / protectedFile.filename(), scannedIdentity(protectedFile)) == Edit::Stale);
     assert(fs::exists(protectedFile));
+}
+
+void testCleanupRevocation(const fs::path& base) {
+    constexpr int64_t mb = 1 << 20;
+    const auto directory = base / "mounted/EVCam_Video/recordings";
+    const auto replacement = base / "replacement/EVCam_Video/recordings";
+    fs::create_directories(directory);
+    fs::create_directories(replacement);
+    const auto first = directory / "20240401_000001.mp4";
+    const auto thumb = directory / "20240401_000001.jpg";
+    const auto second = directory / "20240401_000002.mp4";
+    const auto other = replacement / "20240402_000001.mp4";
+    put(first, std::string(2 * mb, 'a'));
+    put(thumb);
+    put(second, std::string(2 * mb, 'b'));
+    put(directory / "20240401_000003.mp4");
+    put(other, std::string(mb, 'c'));
+    put(replacement / "20240402_000002.mp4");
+
+    const auto target = freeBytes(directory) + 7 * mb / 2;
+    const auto probe = evcam::writer::probeSpace(directory, target);
+    assert(probe.status == evcam::writer::SpaceProbe::Shortfall);
+    std::promise<void> committed;
+    std::promise<bool> resume;
+    auto decision = resume.get_future();
+    auto running = std::async(std::launch::async, [&] {
+        evcam::CleanupResult result;
+        const auto active = [&] {
+            if (fs::exists(first)) return true;
+            committed.set_value();
+            return decision.get();
+        };
+        assert(!evcam::writer::prepareSpace(directory, target, 1, {}, active, result));
+        return result;
+    });
+    assert(committed.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    assert(!fs::exists(thumb) && fs::exists(second));
+
+    // Queue a duplicate budget via an alias while the first plan is paused.
+    // A different directory must still progress, even on the same filesystem.
+    const auto nextTarget = freeBytes(directory) + mb / 2;
+    std::promise<void> queued;
+    auto duplicate = std::async(std::launch::async, [&] {
+        const auto alias = directory / "../.." / "EVCam_Video/recordings";
+        bool entered = false;
+        const evcam::CleanupAuthority grant{probe.device, probe.inode, nextTarget, [&] {
+            if (!entered) queued.set_value();
+            entered = true;
+            return true;
+        }};
+        return cleanupStorage(alias, grant);
+    });
+    assert(queued.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    auto next = std::async(std::launch::async, [&] { return reclaim(replacement, nextTarget); });
+    assert(next.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    assert(next.get().count == 1 && !fs::exists(other));
+
+    // The duplicate's budget is now satisfied, but the old probe still has a
+    // shortfall and an eligible second video. Only revocation should stop it.
+    resume.set_value(false);
+    const auto result = running.get();
+    assert(result.count == 1 && result.available < target && fs::exists(second));
+    assert(duplicate.get().count == 0 && fs::exists(second));
+    std::vector<std::string> removed;
+    assert(evcam::takeRemovedVideos(removed) && removed == std::vector<std::string>({first, other}));
+
+    // A replacement at the same path cannot inherit the old grant.
+    put(replacement / "20240402_000003.mp4", std::string(mb, 'd'));
+    fs::rename(directory, base / "retired");
+    fs::rename(replacement, directory);
+    const auto candidate = directory / "20240402_000003.mp4";
+    const auto latest = directory / "20240402_000002.mp4";
+    const evcam::CleanupAuthority stale{probe.device, probe.inode, freeBytes(directory) + mb / 2,
+                                        [] { return true; }};
+    assert(cleanupStorage(directory, stale, latest).count == 0 && fs::exists(candidate));
+    assert(reclaim(directory, stale.target, latest).count == 1 && !fs::exists(candidate));
+    assert(evcam::takeRemovedVideos(removed) && removed == std::vector<std::string>{candidate});
+}
+
+void testRepeatedCleanup(const fs::path& base) {
+    constexpr int64_t mb = 1 << 20;
+    const auto directory = base / "EVCam_Video/recordings";
+    fs::create_directories(directory);
+    const auto oldest = directory / "20240501_000000.mp4";
+    const auto newer = directory / "20240501_000001.mp4";
+    put(oldest, std::string(mb, 'a'));
+    put(newer, std::string(mb, 'b'));
+    put(directory / "20240501_000002.mp4");
+    const auto target = freeBytes(directory) + mb / 2;
+    const auto probe = evcam::writer::probeSpace(directory, target);
+    assert(probe.status == evcam::writer::SpaceProbe::Shortfall);
+    const evcam::CleanupAuthority grant{probe.device, probe.inode, target, [] { return true; }};
+
+    // Delayed space accounting must not expand the deletion plan. A duplicate
+    // plan queued via an alias must observe the first plan's reclaimed bytes.
+    const int playing = open(oldest.c_str(), O_RDONLY);
+    assert(playing >= 0);
+    const auto first = cleanupStorage(directory, grant);
+    assert(first.count == 1 && first.available < target && !fs::exists(oldest) && fs::exists(newer));
+    assert(close(playing) == 0);
+    const auto alias = directory / "../.." / "EVCam_Video/recordings";
+    const auto repeated = cleanupStorage(alias, grant);
+    assert(repeated.count == 0 && repeated.available >= target && fs::exists(newer));
+    std::vector<std::string> removed;
+    assert(evcam::takeRemovedVideos(removed) && removed == std::vector<std::string>{oldest});
 }
 
 std::string word(uint32_t value) {
@@ -387,7 +560,7 @@ void testStaging(const fs::path& scratch) {
     const std::vector<std::string> dirs{root, recordings, alias / "recordings"};
     assert(evcam::activateStaging(target));
     assert(!evcam::activateStaging(target));
-    assert(!lockPlaybackVideo(dirs, target, true));
+    assert(lockPlaybackVideo(dirs, target, {}, true) == Edit::Stale);
     const auto marker = target.string() + ".lock";
     assert(!fs::exists(marker));
     put(marker, "");  // A prior installation protected this unfinished clip.
@@ -402,7 +575,7 @@ void testStaging(const fs::path& scratch) {
         assert(!file.publish(file.source));
     });
     assert(fs::file_size(target) == 3 && fs::file_size(stage) == 6);
-    assert(!lockPlaybackVideo(dirs, target, false) && fs::exists(marker));
+    assert(lockPlaybackVideo(dirs, target, scannedIdentity(target), false) == Edit::Stale && fs::exists(marker));
     evcam::visitStaging(dirs, [](const auto&) { assert(false); });
     fs::remove(target);
     evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) {
@@ -415,8 +588,10 @@ void testStaging(const fs::path& scratch) {
     assert(!fs::exists(target) && fs::file_size(stage) == 7);
     evcam::visitStaging(dirs, [](const evcam::StagedVideo& file) { assert(file.publish(file.source)); });
     assert(fs::file_size(target) == 7 && !fs::exists(stage) && fs::exists(marker));
-    assert(!deletePlaybackVideo(dirs, target) && fs::exists(target));
-    assert(lockPlaybackVideo(dirs, target, false) && deletePlaybackVideo(dirs, target));
+    const auto id = scannedIdentity(target);
+    assert(deletePlaybackVideo(dirs, target, id) == Edit::Locked && fs::exists(target));
+    assert(lockPlaybackVideo(dirs, target, id, false) == Edit::Applied);
+    assert(deletePlaybackVideo(dirs, target, id) == Edit::Applied);
     assert(fs::file_size(unrelated) == 5 && fs::is_symlink(recordings / "20260228_120002.mp4.recording"));
 }
 
@@ -562,8 +737,9 @@ void testInterruptedReservation(const fs::path& scratch) {
     const std::vector<std::string> selected{target, recovered};
     const auto files = scanPlayback(dirs, false, &selected);
     assert(files.size() == 1 && files.front().path == recovered && !files.front().locked);
-    assert(fs::file_size(recovered) == bytes.size() && deletePlaybackVideo(dirs, recovered));
-    assert(!deletePlaybackVideo(dirs, target) && !lockPlaybackVideo(dirs, target, true));
+    const auto id = files.front().identity;
+    assert(fs::file_size(recovered) == bytes.size() && deletePlaybackVideo(dirs, recovered, id) == Edit::Applied);
+    assert(deletePlaybackVideo(dirs, target, id) == Edit::Stale && lockPlaybackVideo(dirs, target, id, true) == Edit::Stale);
 }
 
 void testLockedReservation(const fs::path& scratch) {
@@ -611,8 +787,10 @@ void testLockedReservation(const fs::path& scratch) {
     assert(!fs::exists(repair) && !fs::exists(stage) && fs::file_size(recovered) == bytes.size());
     const auto files = scanPlayback(dirs, false);
     assert(files.size() == 1 && files.front().path == recovered && files.front().locked);
-    assert(!deletePlaybackVideo(dirs, recovered));
-    assert(lockPlaybackVideo(dirs, recovered, false) && deletePlaybackVideo(dirs, recovered));
+    const auto id = files.front().identity;
+    assert(deletePlaybackVideo(dirs, recovered, id) == Edit::Locked);
+    assert(lockPlaybackVideo(dirs, recovered, id, false) == Edit::Applied);
+    assert(deletePlaybackVideo(dirs, recovered, id) == Edit::Applied);
     assert(fs::file_size(target) == 0 && fs::file_size(marker) == 0);
     assert(fs::is_symlink(stem + "_002.mp4") && fs::file_size(stem + "_002.mp4.recording") == 5);
 }
@@ -627,8 +805,11 @@ int main() {
     const auto recordings = root / "recordings";
     fs::create_directories(recordings);
     testPlayback(root, recordings);
+    testPlaybackIdentity(temp);
     testMultipleRoots(temp);
     testCleanup(root, recordings);
+    testCleanupRevocation(fs::path(temp) / "revoke");
+    testRepeatedCleanup(fs::path(temp) / "repeat");
     testContainer(temp);
     testDirectPublishVerification(temp);
     testStaging(fs::path(temp) / "recovery");

@@ -1,0 +1,3 @@
+// In preference order. Codes must match both ImageFormat and AIMAGE_FORMAT_*.
+FORMAT(PRIVATE, 34)
+FORMAT(YUV_420_888, 35)

@@ -12,6 +12,34 @@ namespace evcam {
 
 constexpr int kCameraCount = 4;
 
+// A bit belongs to one window until detach. Surface loss invalidates the
+// presentation, but a bounded recovery may still own the same window.
+struct OutputMasks {
+    static constexpr unsigned compositeBit = 1u;
+    static constexpr unsigned previewBit(int slot, bool secondary) {
+        return 1u << (1 + slot + (secondary ? kCameraCount : 0));
+    }
+
+    unsigned boundOutputs = 0, readyOutputs = 0;
+
+    bool bind(unsigned bit) {
+        if (boundOutputs & bit) return false;
+        boundOutputs |= bit;
+        return true;
+    }
+    void presented(unsigned bit) { readyOutputs |= bit; }
+    void lost(unsigned bit, bool retrying) {
+        readyOutputs &= ~bit;
+        if (!retrying) boundOutputs &= ~bit;
+    }
+
+    bool hasComposite() const { return (boundOutputs & compositeBit) != 0; }
+    unsigned previewMask() const {
+        const unsigned cameras = boundOutputs >> 1;
+        return (cameras | (cameras >> kCameraCount)) & ((1u << kCameraCount) - 1);
+    }
+};
+
 struct Lens {
     bool enabled = false;
     float k1 = 0, k2 = 0, k3 = 0, k4 = 0;
@@ -51,7 +79,7 @@ public:
     std::optional<int64_t> latch(int slot, int64_t arrivalNs);
     int64_t inputTimestamp(int slot) const;
 
-    // Windows are borrowed. Acquire a reference while attached; null detaches.
+    // Windows are borrowed. Detach with null before changing targets.
     bool setPreview(int slot, bool secondary, ANativeWindow* window, PreviewOptions options);
     void setCorrection(int slot, bool secondary, Correction correction);
     bool setComposite(ANativeWindow* window);
@@ -59,9 +87,7 @@ public:
     void capture(CapturedInputs& bank) const;
     bool expireInput(int slot, std::chrono::steady_clock::time_point now);
     std::chrono::steady_clock::time_point inputDeadline(int slot) const;
-    bool hasPreview(int slot) const;
-    unsigned previewMask() const;
-    bool hasComposite() const;
+    OutputMasks outputs() const;
     // Explicit redraws also apply when a camera arrival was coalesced with a command.
     bool renderPreview(int slot, bool redraw);
     bool renderComposite();

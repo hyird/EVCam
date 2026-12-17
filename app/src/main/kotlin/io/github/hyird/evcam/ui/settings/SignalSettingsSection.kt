@@ -10,73 +10,59 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.BlindSpotSettings
-import io.github.hyird.evcam.platform.settings.CustomKeySettings
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.isActive
 
 class SignalSettingsSection(
     private val activity: SettingsActivity,
     private val cards: SettingsCardFactory,
 ) {
-    private val blindSpotFisheye = FisheyeSettingsSection(activity, cards)
-    private val blindSpotCorrection = BlindSpotCorrectionSettingsSection(activity, cards)
-    private val secondaryDisplay = BlindSpotSecondaryDisplaySettingsSection(activity, cards)
+    private val settings = activity.settings
 
-    fun blindSpotCard(): View {
-        val card = propIdSwitchCard(
-            title = "转向补盲",
-            subtitle = "监听 VHAL 转向灯属性；左=${BlindSpotSettings.LEFT_VALUE} 右=${BlindSpotSettings.RIGHT_VALUE} 关=${BlindSpotSettings.OFF_VALUE}；归零后按设定延迟关闭补盲窗口",
-            propId = BlindSpotSettings.turnSignalPropId(activity),
-            defaultPropId = BlindSpotSettings.DEFAULT_TURN_SIGNAL_PROP_ID,
-            checked = BlindSpotSettings.isEnabled(activity),
-            invalidToast = "转向灯属性ID无效",
-            successToast = "补盲设置已生效",
-            logPrefix = "blindSpot",
-            propIdReader = { BlindSpotSettings.turnSignalPropId(activity) },
-            writer = { enabled, nextPropId -> BlindSpotSettings.configureSignal(activity, enabled, nextPropId) },
-        ) {
-            LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(hideDelayRow())
-                addView(blindSpotFisheye.createBlindSpot())
-                addView(blindSpotCorrection.create())
-                addView(secondaryDisplay.create())
-            }
+    fun blindSpotCard(): View = propIdSwitchCard(
+        title = "转向补盲",
+        subtitle = "监听 VHAL 转向灯属性；左=${SettingsSnapshot.LEFT_TURN_VALUE} 右=${SettingsSnapshot.RIGHT_TURN_VALUE} 关=${SettingsSnapshot.OFF_TURN_VALUE}；归零后按设定延迟关闭补盲窗口",
+        state = settings.turnSignal,
+        defaultPropId = SettingsSnapshot.DEFAULT_TURN_SIGNAL_PROP_ID,
+        invalidToast = "转向灯属性ID无效",
+        successToast = "补盲设置已生效",
+        writer = settings::setTurnSignal,
+    ) {
+        LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(hideDelayRow())
+            addView(FisheyeSettingsSection(activity, cards).createBlindSpot())
+            addView(BlindSpotCorrectionSettingsSection(activity, cards).create())
+            addView(BlindSpotSecondaryDisplaySettingsSection(activity, cards).create())
         }
-        return card
     }
 
     fun customKeyCard(): View = propIdSwitchCard(
         title = "定制键调出/隐藏",
         subtitle = "监听 VHAL 按钮属性值变为 4 时切换主界面显示状态",
-        propId = CustomKeySettings.buttonPropId(activity),
-        defaultPropId = CustomKeySettings.DEFAULT_BUTTON_PROP_ID,
-        checked = CustomKeySettings.isEnabled(activity),
+        state = settings.customKey,
+        defaultPropId = SettingsSnapshot.DEFAULT_BUTTON_PROP_ID,
         invalidToast = "属性ID无效",
         successToast = "定制键设置已生效",
-        logPrefix = "customKey",
-        propIdReader = { CustomKeySettings.buttonPropId(activity) },
-        writer = { enabled, nextPropId -> CustomKeySettings.configure(activity, enabled, nextPropId) },
+        writer = settings::setCustomKey,
     )
 
     private fun propIdSwitchCard(
         title: String,
         subtitle: String,
-        propId: Int,
+        state: Flow<Signal>,
         defaultPropId: Int,
-        checked: Boolean,
         invalidToast: String,
         successToast: String,
-        logPrefix: String,
-        propIdReader: () -> Int,
         writer: (Boolean, Int) -> Unit,
-        extraContent: (() -> View)? = null
+        extraContent: (() -> View)? = null,
     ): View {
         val row = cards.cardContainer()
         row.addView(cards.cardTexts(title, subtitle, useWeight = false))
         val propEdit = EditText(activity).apply {
-            setText(propId.toString())
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
             setSingleLine(true)
             textSize = 16f
@@ -86,41 +72,36 @@ class SignalSettingsSection(
             setBackgroundResource(R.drawable.settings_field_bg)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
-        val switch = cards.settingSwitch(checked) { }
-        val controls = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        val scope = activity.homeScope
+        var rendered: Signal? = null
+        fun save(toggle: Boolean? = null, showToast: Boolean) {
+            val current = rendered ?: return
+            if (!scope.isActive) return
+            val id = propEdit.text.toString().trim().toIntOrNull()
+            if (id == null || id <= 0) {
+                Toast.makeText(activity, invalidToast, Toast.LENGTH_SHORT).show()
+                propEdit.setText(current.propId.toString())
+                return
+            }
+            if (toggle != null || current.propId != id) writer(toggle ?: current.enabled, id)
+            if (showToast) Toast.makeText(activity, successToast, Toast.LENGTH_SHORT).show()
         }
+        val switch = cards.settingSwitch(false) { save(toggle = it, showToast = true) }
+        val controls = LinearLayout(activity).apply { gravity = Gravity.CENTER }
         controls.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
         controls.addView(propEdit, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(12) })
         controls.addView(switch)
-
-        fun saveAndRefresh(showToast: Boolean): Boolean {
-            val inputPropId = propEdit.text?.toString()?.trim()?.toIntOrNull()
-            if (inputPropId == null || inputPropId <= 0) {
-                AppLog.w(TAG, "invalid $logPrefix propId input=${propEdit.text}")
-                Toast.makeText(activity, invalidToast, Toast.LENGTH_SHORT).show()
-                propEdit.setText(propIdReader().toString())
-                return false
-            }
-            writer(switch.isChecked, inputPropId)
-            if (showToast) Toast.makeText(activity, successToast, Toast.LENGTH_SHORT).show()
-            return true
-        }
-
         row.addView(controls)
-        val extraView by lazy { extraContent?.invoke()?.also { row.addView(it) } }
-        if (checked) extraView?.visibility = View.VISIBLE
-        switch.setOnClickListener {
-            switch.isChecked = !switch.isChecked
-            if (!saveAndRefresh(true)) {
-                switch.isChecked = !switch.isChecked
-                return@setOnClickListener
-            }
-            extraView?.visibility = if (switch.isChecked) View.VISIBLE else View.GONE
+        propEdit.setOnEditorActionListener { _, _, _ -> save(showToast = true); true }
+        propEdit.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) save(showToast = false) }
+        var extras: View? = null
+        activity.bind(state) { next ->
+            if (rendered?.propId != next.propId) propEdit.setText(next.propId.toString())
+            rendered = next
+            switch.isChecked = next.enabled
+            if (next.enabled && extras == null) extras = extraContent?.invoke()?.also { row.addView(it) }
+            extras?.isVisible = next.enabled
         }
-        propEdit.setOnEditorActionListener { _, _, _ -> saveAndRefresh(true); true }
-        propEdit.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) saveAndRefresh(false) }
         return row
     }
 
@@ -129,41 +110,34 @@ class SignalSettingsSection(
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(12), 0, 0)
         }
-        val current = BlindSpotSettings.hideDelaySeconds(activity)
         val label = TextView(activity).apply {
-            text = "关闭延迟：${current} 秒"
             textSize = 16f
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         }
         container.addView(label)
-        val minDelay = BlindSpotSettings.MIN_HIDE_DELAY_SECONDS
-        val maxDelay = BlindSpotSettings.MAX_HIDE_DELAY_SECONDS
-        val slider = SeekBar(activity).apply {
+        val minDelay = SettingsSnapshot.MIN_HIDE_DELAY_SECONDS
+        val maxDelay = SettingsSnapshot.MAX_HIDE_DELAY_SECONDS
+        val slider = cards.styleSlider(SeekBar(activity).apply {
             max = maxDelay - minDelay
-            progress = current - minDelay
             setPadding(0, dp(8), 0, dp(8))
-        }
-        cards.styleSlider(slider)
+        })
         slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-                val seconds = progress + minDelay
-                label.text = "关闭延迟：${seconds} 秒"
-                if (fromUser) {
-                    BlindSpotSettings.setHideDelaySeconds(activity, seconds)
-                }
+                if (fromUser) settings.setHideDelay(progress + minDelay)
             }
             override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
         })
         label.setOnClickListener {
             activity.showInputDialog("关闭延迟（秒）", (slider.progress + minDelay).toString()) { text ->
-                val v = text.toIntOrNull() ?: return@showInputDialog "请输入整数"
-                val clamped = v.coerceIn(minDelay, maxDelay)
-                slider.progress = clamped - minDelay
-                label.text = "关闭延迟：${clamped} 秒"
-                BlindSpotSettings.setHideDelaySeconds(activity, clamped)
+                val value = text.toIntOrNull() ?: return@showInputDialog "请输入整数"
+                settings.setHideDelay(value)
                 null
             }
+        }
+        activity.bind(settings.hideDelay) { seconds ->
+            label.text = "关闭延迟：${seconds} 秒"
+            slider.progress = seconds - minDelay
         }
         container.addView(slider, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -172,8 +146,4 @@ class SignalSettingsSection(
     }
 
     private fun dp(value: Int): Int = cards.dp(value)
-
-    private companion object {
-        const val TAG = "SettingsActivity"
-    }
 }

@@ -1,11 +1,13 @@
 #include "segment_file.h"
 
 #include "segment_name.h"
+#include "staged_video.h"
 #include "storage.h"
 
 #include <cerrno>
 #include <ctime>
 #include <fcntl.h>
+#include <optional>
 #include <unistd.h>
 #include <utility>
 
@@ -194,22 +196,16 @@ Publication SegmentFile::publish() {
     const auto base = path_.rfind('/') + 1;
     const auto parent = path_.substr(0, base - 1);
     std::string target;
-    Publication result{"close-source", 0};
-    if (close(std::exchange(fd_, -1)) != 0) result.error = errno;
-    else {
-        // 拔盘或换盘时，检查、占位和改名必须落在同一个目录实例。
-        if (!currentDirectory(directoryFd_, parent)) result = {"stat-directory", errno};
-        else {
-            result = publishExclusive(directoryFd_, base, target);
-            if (result) {
-                removeIndex(directoryFd_, base);
-                TEMP_FAILURE_RETRY(fsync(directoryFd_));
-            }
-        }
-    }
+    Publication result{"stat-source", 0};
+    if (fstat(fd_, &identity_) != 0) result.error = errno;
+    else if (identity_.st_size <= 0) result = {"empty-source", EINVAL};
+    if (close(std::exchange(fd_, -1)) != 0 && result) result = {"close-source", errno};
+    // 拔盘或换盘时，检查、占位和改名必须落在同一个目录实例。
+    if (result && !currentDirectory(directoryFd_, parent)) result = {"stat-directory", errno};
+    if (result) result = publishExclusive(directoryFd_, base, target);
     close(std::exchange(directoryFd_, -1));
     retireStaging(path_);
-    if (result) path_ = std::move(target);
+    if (result.installed()) path_ = std::move(target);
     else path_.clear();
     close(std::exchange(indexFd_, -1));
     if (!result) errno = result.error;
@@ -217,15 +213,21 @@ Publication SegmentFile::publish() {
 }
 
 Publication SegmentFile::publishExclusive(int dir, size_t base, std::string& target) {
+    struct stat journal{};
+    if (TEMP_FAILURE_RETRY(fsync(indexFd_)) != 0) return {"fsync-index", errno};
+    if (fstat(indexFd_, &journal) != 0) return {"stat-index", errno};
+    const auto name = path_.substr(base);
     for (int suffix = suffix_; suffix <= storage::kMaxSuffix; ++suffix) {
         const bool moved = suffix != suffix_;
         target = storage::segmentName(stem_, suffix);
+        std::optional<storage::StagingClaim> redirected;
+        if (moved && !redirected.emplace(target)) continue;
         if (!storage::targetAvailable(dir, target.c_str() + base, moved)) {
             if (errno == EEXIST) continue;
             return {"stat-target", errno};
         }
-        const auto result = install(dir, staging_.c_str() + base, target.c_str() + base, identity_);
-        if (result.error != EEXIST) return result;
+        const auto result = install(dir, name, target.c_str() + base, identity_, &journal);
+        if (result.installed() || result.error != EEXIST) return result;
     }
     return {"select-target", EEXIST};
 }

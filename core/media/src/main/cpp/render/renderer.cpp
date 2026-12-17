@@ -249,7 +249,7 @@ bool Renderer::setPreview(int slot, bool secondary, ANativeWindow* window, Previ
     auto& camera = impl_->cameras[slot];
     auto& preview = camera.previews[secondary ? 1 : 0];
     const bool changed = preview.output.window() != window;
-    if (!preview.output.replace(impl_->egl, window)) return false;
+    if (!preview.output.bind(impl_->egl, OutputMasks::previewBit(slot, secondary), window)) return false;
     if (changed || !window || !options.useBlindSpotFisheye) preview.correction = {};
     preview.options = options;
     if (window) {
@@ -269,7 +269,7 @@ void Renderer::setCorrection(int slot, bool secondary, Correction correction) {
 }
 
 bool Renderer::setComposite(ANativeWindow* window) {
-    return impl_->composite.replace(impl_->egl, window);
+    return impl_->composite.bind(impl_->egl, OutputMasks::compositeBit, window);
 }
 
 std::unique_ptr<EncoderSurface> Renderer::prepareEncoder(int width, int height) {
@@ -307,20 +307,7 @@ InputHealth::Time Renderer::inputDeadline(int slot) const {
     return impl_->cameras[slot].input.deadline();
 }
 
-bool Renderer::hasPreview(int slot) const {
-    const auto& targets = impl_->cameras[slot].previews;
-    return targets[0].output.window() || targets[1].output.window();
-}
-
-unsigned Renderer::previewMask() const {
-    unsigned mask = 0;
-    for (int i = 0; i < kCameraCount; ++i) {
-        if (hasPreview(i)) mask |= 1u << i;
-    }
-    return mask;
-}
-
-bool Renderer::hasComposite() const { return impl_->composite.window() != nullptr; }
+OutputMasks Renderer::outputs() const { return impl_->egl.outputs(); }
 
 bool Renderer::renderPreview(int slot, bool redraw) {
     ScopedTrace trace("EVCamRender::renderPreview");

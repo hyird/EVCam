@@ -108,7 +108,7 @@ std::unique_ptr<SegmentWriter> SegmentWriter::start(const RecordingConfig& confi
     if (config.width <= 0 || config.height <= 0 || config.bitrate <= 0 || config.rateHint <= 0 ||
         config.segmentDurationMs <= 0 || config.startWallMs < 0 || config.reservedBytes < 0) {
         setError("Invalid recording configuration");
-        fault->record(Stage::Codec, lastError());
+        fault->record(Stage::Configuration, lastError());
         return nullptr;
     }
     auto impl = std::make_unique<Impl>(config, std::move(finalized), fault);
@@ -154,7 +154,6 @@ WriterProgress SegmentWriter::progress() const {
 void SegmentWriter::interrupt() { impl_->drain.interrupt(); }
 void SegmentWriter::requestBitrate(int bitrate) { impl_->drain.requestBitrate(bitrate); }
 void SegmentWriter::configureNext(SegmentOptions options) { impl_->muxer.configureNext(std::move(options)); }
-bool SegmentWriter::usingDirectory(const std::string& directory) const { return impl_->muxer.usingDirectory(directory); }
 bool SegmentWriter::stop(int64_t timeoutMs) { return impl_->stop(timeoutMs); }
 
 }  // namespace evcam

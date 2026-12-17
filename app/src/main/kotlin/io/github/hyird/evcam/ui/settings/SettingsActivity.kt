@@ -8,32 +8,35 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withStarted
 import io.github.hyird.evcam.R
+import io.github.hyird.evcam.domain.camera.CameraCommand.Side
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.VehicleModelSettings
 import io.github.hyird.evcam.service.CameraServiceCommands
+import io.github.hyird.evcam.ui.padForSystemBars
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
-import kotlinx.coroutines.withContext
 
 class SettingsActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private val cards by lazy { SettingsCardFactory(this) }
-    private val recordingSection by lazy { RecordingSettingsSection(this, cards) }
-    private val storageSection by lazy { StorageSettingsSection(this, cards) }
-    private val avoidanceSection by lazy { AvoidanceSettingsSection(this, cards) }
-    private val fisheyeSection by lazy { FisheyeSettingsSection(this, cards) }
-    private val signalSection by lazy { SignalSettingsSection(this, cards) }
+    internal val settings by viewModels<SettingsViewModel>()
     private val generalSection by lazy { GeneralSettingsSection(this, cards) }
     private var showingPermissionPage = false
+    private var fisheyeRequested = false
+    private var blindSpotRequested = false
+    private lateinit var pageScope: CoroutineScope
     internal lateinit var homeScope: CoroutineScope
         private set
 
@@ -41,44 +44,77 @@ class SettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         AppLog.init(this)
         root = FrameLayout(this).apply {
+            padForSystemBars()
             setBackgroundColor(ContextCompat.getColor(this@SettingsActivity, R.color.settings_page_background))
         }
         setContentView(root)
-        showHomePage()
+        showPage(permissions = savedInstanceState?.getBoolean(PERMISSIONS) == true)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (showingPermissionPage) showHomePage() else closeSettings()
+                if (showingPermissionPage) showPage(permissions = false) else closeSettings()
             }
         })
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(PERMISSIONS, showingPermissionPage)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
-        CameraServiceCommands.hideFisheyePreview(this)
-        CameraServiceCommands.hideBlindSpotPreview(this)
+        leavePage()
         super.onDestroy()
     }
 
+    /** A binding belongs to this page, even if another page replaces it while still STARTED. */
+    internal fun <T> bind(states: Flow<T>, render: suspend (T) -> Unit) {
+        pageScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { states.collect { render(it) } }
+        }
+    }
+
+    internal fun previewCamera(index: Int) {
+        fisheyeRequested = true
+        CameraServiceCommands.showFisheyePreview(this, index)
+    }
+
+    internal fun previewBlindSpot(side: Side) {
+        blindSpotRequested = true
+        CameraServiceCommands.showBlindSpotPreview(this, side.position)
+    }
+
+    private fun leavePage() {
+        if (::pageScope.isInitialized) pageScope.cancel()
+        // The system small window can itself stop this Activity. Release on page exit, not onStop.
+        if (fisheyeRequested) CameraServiceCommands.hideFisheyePreview(this)
+        if (blindSpotRequested) CameraServiceCommands.hideBlindSpotPreview(this)
+        fisheyeRequested = false
+        blindSpotRequested = false
+    }
+
     private fun closeSettings() {
-        homeScope.cancel()
+        leavePage()
         finish()
     }
 
-    private fun showHomePage() {
-        showingPermissionPage = false
-        homeScope = lifecycleScope + SupervisorJob(lifecycleScope.coroutineContext.job)
+    private fun showPage(permissions: Boolean) {
+        leavePage()
         root.removeAllViews()
-        root.addView(createPage("设置", ::closeSettings, createHomeContent()), cards.fullScreenParams())
-    }
-
-    private fun showPermissionPage() {
-        homeScope.cancel()
-        showingPermissionPage = true
-        root.removeAllViews()
-        root.addView(
-            createPage("权限设置", { showHomePage() }, PermissionSettingsSection(this, cards).create()),
-            cards.fullScreenParams()
-        )
+        showingPermissionPage = permissions
+        pageScope = lifecycleScope + SupervisorJob(lifecycleScope.coroutineContext.job)
+        if (!permissions) homeScope = pageScope
+        pageScope.launch {
+            settings.awaitReady()
+            lifecycle.withStarted {
+                val page = if (permissions) {
+                    createPage("权限设置", { showPage(permissions = false) }, PermissionSettingsSection(this@SettingsActivity, cards).create())
+                } else {
+                    createPage("设置", ::closeSettings, createHomeContent())
+                }
+                root.addView(page, cards.fullScreenParams())
+            }
+        }
     }
 
     private fun createPage(title: String, onBackClick: () -> Unit, contentView: View): View {
@@ -115,42 +151,31 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun createHomeContent(): View {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        homeScope.launch {
-            // The first read of the shared settings store may wait for disk.
-            val modelId = withContext(Dispatchers.IO) { VehicleModelSettings.getModelId(applicationContext) }
-            bindHomeContent(content, modelId)
-        }
-        return content
-    }
-
-    private fun bindHomeContent(content: LinearLayout, modelId: String) {
         content.addView(generalSection.versionCard())
         content.addView(generalSection.keepAliveStatusCard())
-        val recordingCard = cards.cardContainer()
-        content.addView(generalSection.vehicleModelCard(modelId) { recordingSection.bind(recordingCard) })
+        content.addView(generalSection.vehicleModelCard())
         content.addView(cards.entryCard(
             title = "权限设置",
             subtitle = "ADB 一键获取、系统白名单、电池优化、悬浮窗、无障碍等",
             buttonText = "进入 →",
-            onClick = { showPermissionPage() }
+            onClick = { showPage(permissions = true) }
         ))
         content.addView(generalSection.logExportCard())
         content.addView(generalSection.startupSwitchCard())
         content.addView(generalSection.recordingSwitchCard())
-        recordingSection.bind(recordingCard)
-        content.addView(recordingCard)
-        content.addView(storageCleanupCard())
+        val signalSection = SignalSettingsSection(this, cards)
+        content.addView(RecordingSettingsSection(this, cards).create())
+        content.addView(StorageSettingsSection(this, cards).create())
         content.addView(signalSection.customKeyCard())
-        content.addView(avoidanceBehaviorCard())
-        content.addView(fisheyeSwitchCard())
+        content.addView(AvoidanceSettingsSection(this, cards).create())
+        content.addView(FisheyeSettingsSection(this, cards).create())
         content.addView(signalSection.blindSpotCard())
+        return content
     }
 
-    private fun storageCleanupCard(): View = storageSection.create()
-
-    private fun avoidanceBehaviorCard(): View = avoidanceSection.create()
-
-    private fun fisheyeSwitchCard(): View = fisheyeSection.create()
+    private companion object {
+        const val PERMISSIONS = "settings.permissions"
+    }
 
     private fun dp(value: Int): Int = cards.dp(value)
 

@@ -5,7 +5,6 @@ import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.camera.CameraEngine
 import io.github.hyird.evcam.platform.settings.SettingsRepository
 import io.github.hyird.evcam.service.avoidance.AvoidanceController
-import io.github.hyird.evcam.service.keepalive.KeepAliveOrchestrator
 import io.github.hyird.evcam.service.preview.BlindSpotController
 import io.github.hyird.evcam.vehicle.VehicleSignals
 import kotlinx.coroutines.CoroutineScope
@@ -19,7 +18,6 @@ internal class SettingsRuntimeCoordinator(
     private val blindSpot: BlindSpotController,
     private val signals: VehicleSignals,
     private val avoidance: AvoidanceController,
-    private val keepAlive: KeepAliveOrchestrator,
     private val onAutoOptimizeG2dEnabled: () -> Unit = {},
     private val onAutoRecordingChanged: (Boolean) -> Unit,
 ) {
@@ -47,7 +45,6 @@ internal class SettingsRuntimeCoordinator(
         if (old === next) return
         if (old.startup != next.startup) {
             onAutoRecordingChanged(next.startup.autoStartRecording)
-            keepAlive.refresh()
             if (!old.startup.autoOptimizeG2d && next.startup.autoOptimizeG2d) {
                 onAutoOptimizeG2dEnabled()
             }

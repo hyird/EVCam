@@ -4,6 +4,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
+import android.widget.CheckedTextView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -24,29 +25,35 @@ class AvoidanceSettingsSection(
             0,
             useWeight = false
         ))
-        row.addView(targetsRow())
-        row.addView(behaviorsRow())
-        return row
-    }
-
-    private fun targetsRow(): View = labeledHorizontalOptionsRow("App/窗口") {
-        AvoidanceSettings.defaultTargets.forEach { target ->
-            addView(cards.styleCheckBox(CheckBox(activity).apply {
-                text = targetLabel(target)
-                isChecked = AvoidanceSettings.isTargetEnabled(activity, target)
-                setOnCheckedChangeListener { _, enabled ->
-                    AvoidanceSettings.setTargetEnabled(activity, target, enabled)
-                }
-            }), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = cards.dp(26)
+        val settings = activity.settings
+        val targets = AvoidanceSettings.defaultTargets.associateWith { target ->
+            cards.styleCheckBox(CheckBox(activity).apply {
+                text = target.label
+                setOnClickListener { settings.setTarget(target, isChecked) }
             })
         }
-    }
-
-    private fun behaviorsRow(): View = labeledHorizontalOptionsRow("避让行为") {
-        addView(compactSwitch("退出前台", AvoidanceBehaviors.EXIT_FOREGROUND))
-        addView(compactSwitch("停止录制", AvoidanceBehaviors.STOP_RECORDING))
-        addView(compactSwitch("补盲避让", AvoidanceBehaviors.HIDE_BLIND_SPOT))
+        row.addView(labeledHorizontalOptionsRow("App/窗口") {
+            targets.values.forEach { checkbox ->
+                addView(checkbox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = cards.dp(26)
+                })
+            }
+        })
+        val exit = cards.settingSwitch(false) { settings.setBehavior(AvoidanceBehaviors.EXIT_FOREGROUND, it) }
+        val stop = cards.settingSwitch(false) { settings.setBehavior(AvoidanceBehaviors.STOP_RECORDING, it) }
+        val hide = cards.settingSwitch(false) { settings.setBehavior(AvoidanceBehaviors.HIDE_BLIND_SPOT, it) }
+        row.addView(labeledHorizontalOptionsRow("避让行为") {
+            addView(compactSwitch("退出前台", exit))
+            addView(compactSwitch("停止录制", stop))
+            addView(compactSwitch("补盲避让", hide))
+        })
+        activity.bind(settings.avoidance) { state ->
+            targets.forEach { (target, checkbox) -> checkbox.isChecked = target.value in state.targets }
+            exit.isChecked = state.exitForeground
+            stop.isChecked = state.stopRecording
+            hide.isChecked = state.hideBlindSpot
+        }
+        return row
     }
 
     private fun labeledHorizontalOptionsRow(label: String, buildOptions: LinearLayout.() -> Unit): View {
@@ -76,7 +83,7 @@ class AvoidanceSettingsSection(
         return line
     }
 
-    private fun compactSwitch(label: String, behavior: Int): View {
+    private fun compactSwitch(label: String, switch: CheckedTextView): View {
         val option = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -90,18 +97,7 @@ class AvoidanceSettingsSection(
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             rightMargin = cards.dp(12)
         })
-        val switch = cards.settingSwitch(AvoidanceSettings.isBehaviorEnabled(activity, behavior)) { enabled ->
-            AvoidanceSettings.setBehaviorEnabled(activity, behavior, enabled)
-        }
         option.addView(switch)
         return option
-    }
-
-    private fun targetLabel(target: AvoidanceSettings.AvoidanceTarget): String = when (target.label) {
-        "全景全屏" -> "全景全屏"
-        "全景小窗" -> "全景小窗"
-        "泊车窗口" -> "泊车窗口"
-        "记忆泊车" -> "记忆泊车"
-        else -> target.label
     }
 }

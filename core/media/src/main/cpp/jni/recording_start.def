@@ -1,0 +1,10 @@
+// One signed 64-bit word per numeric field. Paths, codec name and listener stay JNI references.
+VERSION(1)
+FIELD(width, profile.width.toLong())
+FIELD(height, profile.height.toLong())
+FIELD(bitrate, profile.bitrate.toLong())
+FIELD(rateHint, profile.rateHint.toLong())
+FIELD(segmentDurationMs, durationMs)
+FIELD(startWallMs, wallMs)
+FIELD(reservedBytes, reserveBytes)
+FIELD(mode, EncoderMode.of(profile).code.toLong())

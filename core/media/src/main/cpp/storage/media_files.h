@@ -1,5 +1,7 @@
 #pragma once
 
+#include "storage.h"
+
 #include <dirent.h>
 #include <memory>
 #include <string>
@@ -22,7 +24,7 @@ bool readable(int fd, const char* name, struct stat& info);
 bool protectedVideo(int fd, const char* name);
 
 // Mutations revalidate the file under the same per-directory, per-name lock as cleanup.
-bool deleteVideo(int fd, const char* name);
-bool setLocked(int fd, const char* name, bool locked);
+PlaybackEditResult deleteVideo(const std::string& root, const char* name, const PlaybackIdentity& expected);
+PlaybackEditResult setLocked(const std::string& root, const char* name, const PlaybackIdentity& expected, bool locked);
 
 }  // namespace evcam::storage

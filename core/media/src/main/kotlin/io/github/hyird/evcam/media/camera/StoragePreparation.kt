@@ -10,8 +10,10 @@ import io.github.hyird.evcam.platform.storage.StoragePathHelper.RecordingTarget
 import io.github.hyird.evcam.platform.storage.StoragePathHelper.StorageLocation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.function.BooleanSupplier
 
 /** Snapshot inputs only. Never borrow the compositor or read a changing session on the I/O lane. */
 internal class StoragePreparation(
@@ -22,11 +24,6 @@ internal class StoragePreparation(
     val publication: Boolean?,
 ) {
     companion object {
-        // A removed drive can leave an uninterruptible system call behind. It
-        // must not hold the only permit needed to prepare internal storage.
-        private val removable = Dispatchers.IO.limitedParallelism(1)
-        private val local = Dispatchers.IO.limitedParallelism(1)
-
         suspend fun prepare(
             context: Context,
             location: StorageLocation,
@@ -38,9 +35,9 @@ internal class StoragePreparation(
             reserve: Long,
             stats: RecordingMetrics?,
             latest: File?,
-        ): StoragePreparation = withContext(
-            if (location == StorageLocation.USB || current?.location == StorageLocation.USB) removable else local,
-        ) {
+        ): StoragePreparation = withContext(Dispatchers.IO) {
+            // Native serializes budgets by the opened directory, not by the preferred
+            // route. A stalled USB call cannot occupy the lane of a replacement disk.
             val startedMs = SystemClock.elapsedRealtime()
             val candidate = StoragePathHelper.recordingTarget(context, location)
             val target = if (candidate.location == StorageLocation.USB && candidate.directory == excludedUsb) {
@@ -54,11 +51,16 @@ internal class StoragePreparation(
                 GlesNative.probePublication(target.directory.absolutePath)
             } else null
             ensureActive()
-            val ready = if (publication == false) false else if (current != null && stats == null) true else {
+            val ready = if (!writable || publication == false) false else if (current != null && stats == null) true else {
                 val remaining = if (current == target) stats?.remainingMs ?: 0L else 0L
                 val latestPath = latest?.takeIf { it.parentFile == target.directory }?.absolutePath
+                // Cancellation reaches this Job while the synchronous JNI call is
+                // still running. Completion handlers would run too late to revoke it.
+                val owner = coroutineContext.job
+                val cleanup = if (reserve > 0) BooleanSupplier { owner.isActive } else null
                 GlesNative.prepareStorage(target.directory.absolutePath, bitrate, durationMs, reserve,
-                    stats?.observedBytesPerSecond ?: 0L, remaining, latestPath).also {
+                    stats?.observedBytesPerSecond ?: 0L, remaining, latestPath, cleanup).also {
+                    ensureActive()
                     if (!it) AppLog.w("RecordingStorage", GlesNative.getLastError())
                 }
             }

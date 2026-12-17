@@ -9,9 +9,9 @@ namespace evcam {
 
 // Stable JNI codes. The active mux operation is not itself a failure.
 enum class RecordingStage : int64_t {
-    None = 0, Capture = 1, Present = 2, Codec = 3, Keyframe = 4,
-    Prepare = 5, Write = 6, Index = 7, Sync = 8, Publish = 9, Drain = 10,
-    PreviousDestination = 11,  // Retired file failed after switching directories.
+#define STAGE(name, kotlin, code, storage) name = code,
+#include "jni/recording_stage.def"
+#undef STAGE
 };
 
 // 只有封装线程改变操作和等待状态。等样本时仍可处于等 IDR 状态。
@@ -64,6 +64,8 @@ struct WriterProgress {
     int64_t ioUs = 0, syncUs = 0, rotationUs = 0;
     int64_t remainingMs = -1, observedBytesPerSecond = 0;
     int64_t lastWrittenPtsUs = -1;
+    // The attempt may fault before the first sync sample commits its destination.
+    int64_t destinationId = -1, attemptId = 0;
 };
 
 }  // namespace evcam

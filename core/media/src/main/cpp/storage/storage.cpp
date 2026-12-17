@@ -1,5 +1,6 @@
 #include "storage.h"
 
+#include "cleanup_authority.h"
 #include "media_files.h"
 #include "recovery_gate.h"
 #include "segment_name.h"
@@ -74,30 +75,54 @@ bool removalsOverflowed = false;
 bool createMarker(int fd, const char* marker, struct stat* created = nullptr) {
     const int file = openat(fd, marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (file < 0) return false;
-    const bool flushed = (!created || fstat(file, created) == 0) && TEMP_FAILURE_RETRY(fsync(file)) == 0;
+    struct stat opened{};
+    const bool identified = fstat(file, &opened) == 0;
+    if (identified && created) *created = opened;
+    const bool flushed = identified && TEMP_FAILURE_RETRY(fsync(file)) == 0;
     const int error = errno;
     if (close(file) != 0 || !flushed) {
         if (!flushed) errno = error;
         return false;
     }
-    // Directory fsync is not supported by every emulated/FAT mount.
-    TEMP_FAILURE_RETRY(fsync(fd));
-    return true;
+    return writer::syncDirectory(fd) != writer::DirectorySync::Failed && writer::matches(fd, marker, opened);
 }
 
 bool changeMarker(int fd, const char* name, bool locked) {
     const auto marker = std::string(name) + ".lock";
-    struct stat existing;
-    if (regular(fd, marker.c_str(), existing)) {
-        if (existing.st_size != 0) return false;
-        if (locked) return true;
-        if (unlinkat(fd, marker.c_str(), 0) != 0) return false;
-    } else {
-        if (!absent(fd, marker.c_str())) return false;
-        return !locked || createMarker(fd, marker.c_str());
+    struct stat existing{};
+    if (fstatat(fd, marker.c_str(), &existing, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) return false;
+        if (locked) return createMarker(fd, marker.c_str());
+        return writer::syncDirectory(fd) != writer::DirectorySync::Failed && absent(fd, marker.c_str());
     }
-    TEMP_FAILURE_RETRY(fsync(fd));
-    return true;
+    if (!S_ISREG(existing.st_mode) || existing.st_nlink != 1 || existing.st_size != 0) {
+        errno = EEXIST;
+        return false;
+    }
+    if (locked) {
+        // 上次创建可能在文件或目录屏障处失败，不能仅凭名字存在就确认成功。
+        const int file = openat(fd, marker.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (file < 0) return false;
+        struct stat opened{};
+        int error = 0;
+        if (fstat(file, &opened) != 0) error = errno;
+        else if (!writer::unchanged(existing, opened) || opened.st_nlink != 1) error = ESTALE;
+        else if (TEMP_FAILURE_RETRY(fsync(file)) != 0) error = errno;
+        if (close(file) != 0 && !error) error = errno;
+        if (error) {
+            errno = error;
+            return false;
+        }
+        return writer::syncDirectory(fd) != writer::DirectorySync::Failed &&
+               writer::matches(fd, marker.c_str(), existing);
+    }
+    if (!writer::matches(fd, marker.c_str(), existing) || unlinkat(fd, marker.c_str(), 0) != 0) return false;
+    if (writer::syncDirectory(fd) != writer::DirectorySync::Failed) return absent(fd, marker.c_str());
+    // 未确认的解锁不能把录像交给循环清理。只尝试排他恢复，不替换新标记。
+    const int error = errno;
+    createMarker(fd, marker.c_str());
+    errno = error;
+    return false;
 }
 
 int64_t availableBytes(int fd) {
@@ -111,11 +136,16 @@ int64_t availableBytes(int fd) {
 }
 
 // Remove sidecars only after unlinking their video, and never follow a link.
-int64_t removeVideo(int fd, const char* name, const struct stat& info, View protectedName = {}) {
-    if (protectedVideo(fd, name) || unlinkat(fd, name, 0) != 0) return 0;
-    int64_t bytes = info.st_size;
+int64_t removeVideo(int fd, const char* name, const struct stat& info, View protectedName = {},
+                    const CleanupAuthority* authority = nullptr) {
     std::string sidecar(name, View(name).rfind('.'));
     sidecar += ".jpg";
+    if (protectedVideo(fd, name)) return 0;
+    // Admission is the last step after all potentially blocking checks. Once
+    // committed, finish the same video's sidecar and index even on cancellation.
+    if (authority && !authority->active()) return 0;
+    if (unlinkat(fd, name, 0) != 0) return 0;
+    int64_t bytes = info.st_size;
     struct stat image;
     if (sidecar != protectedName && regular(fd, sidecar.c_str(), image) &&
         unlinkat(fd, sidecar.c_str(), 0) == 0) bytes += image.st_size;
@@ -152,25 +182,20 @@ writer::Publication StagedVideo::publish(int output, const char* replacement) co
     if (recovery::Pause::active()) return {"recording-active", ECANCELED};
     if (fstat(output, &ready) != 0) return {"stat-output", errno};
     if (ready.st_size <= 0) return {"empty-output", EINVAL};
-    const auto matches = [&](const char* path, const struct stat& expected) {
-        struct stat current;
-        if (fstatat(directory, path, &current, AT_SYMLINK_NOFOLLOW) != 0) return false;
-        if (S_ISREG(current.st_mode) && current.st_nlink == 1 && writer::unchanged(expected, current)) return true;
-        errno = ESTALE;
-        return false;
-    };
+    if (pending) {
+        if (replacement || !writer::unchanged(ready, pending->ready)) return {"stat-installed", ESTALE};
+        FileMutation mutation(directory, pending->target);
+        if (!mutation) return {"stat-directory", errno};
+        if (recovery::Pause::active()) return {"recording-active", ECANCELED};
+        return writer::finishInstall(directory, name, *pending, journal);
+    }
     const auto install = [&](const char* target) -> writer::Publication {
-        if (placeholder && !matches(name.c_str(), *placeholder)) return {"stat-placeholder", errno};
-        if (!matches(staging.c_str(), original)) return {"stat-staging", errno};
-        if (replacement && !matches(replacement, ready)) return {"stat-repair", errno};
+        if (placeholder && !writer::matches(directory, name.c_str(), *placeholder)) return {"stat-placeholder", errno};
+        if (!writer::matches(directory, staging.c_str(), original)) return {"stat-staging", errno};
+        if (!replacement && !writer::unchanged(original, ready)) return {"stat-output", ESTALE};
         // Once installation starts, finish the transaction even if a writer arrives.
         if (recovery::Pause::active()) return {"recording-active", ECANCELED};
-        const auto result = writer::install(directory, replacement ? replacement : staging.c_str(), target, ready);
-        if (result) {
-            if (replacement && matches(staging.c_str(), original)) unlinkat(directory, staging.c_str(), 0);
-            TEMP_FAILURE_RETRY(fsync(directory));
-        }
-        return result;
+        return writer::install(directory, name, target, ready, journal, replacement, replacement ? &original : nullptr);
     };
     if (!placeholder) {
         FileMutation mutation(directory, name);
@@ -199,7 +224,7 @@ writer::Publication StagedVideo::publish(int output, const char* replacement) co
         struct stat created{}, current;
         const auto result = createMarker(directory, marker.c_str(), &created)
             ? install(target.c_str()) : writer::Publication{"create-lock", errno};
-        if (!result && created.st_nlink == 1 && regular(directory, marker.c_str(), current) &&
+        if (!result.installed() && created.st_nlink == 1 && regular(directory, marker.c_str(), current) &&
             writer::unchanged(created, current))
             unlinkat(directory, marker.c_str(), 0);
         return result;
@@ -207,17 +232,58 @@ writer::Publication StagedVideo::publish(int output, const char* replacement) co
     return {"select-target", EEXIST};
 }
 
-bool storage::deleteVideo(int fd, const char* name) {
-    FileMutation mutation(fd, name);
-    struct stat info;
-    return mutation && readable(fd, name, info) && removeVideo(fd, name, info) > 0;
+namespace {
+
+using EditResult = PlaybackEditResult;
+
+EditResult lookupFailure(int error) {
+    if (error == ENOENT) return EditResult::Missing;
+    if (error == ESTALE || error == ENOTDIR || error == ELOOP) return EditResult::Stale;
+    return EditResult::Io;
 }
 
-bool storage::setLocked(int fd, const char* name, bool locked) {
+template<class Apply>
+EditResult mutateScannedVideo(const std::string& root, const char* name,
+                              const PlaybackIdentity& expected, Apply apply) {
+    auto dir = storage::openDirectory(root);
+    if (!dir) return lookupFailure(errno);
+    const int fd = dirfd(dir.get());
     FileMutation mutation(fd, name);
-    struct stat info;
-    return mutation && readable(fd, name, info) && absent(fd, (std::string(name) + ".recording").c_str()) &&
-           changeMarker(fd, name, locked);
+    if (!mutation) return lookupFailure(errno);
+
+    // A mount may have changed while waiting for cleanup or publication.
+    // Validate both the locked directory descriptor and the live root name.
+    struct stat directory, current, file;
+    if (fstat(fd, &directory) != 0) return lookupFailure(errno);
+    if (static_cast<int64_t>(directory.st_dev) != expected.directoryDevice ||
+        static_cast<int64_t>(directory.st_ino) != expected.directoryInode) return EditResult::Stale;
+    auto live = storage::openDirectory(root);
+    if (!live || fstat(dirfd(live.get()), &current) != 0) return lookupFailure(errno);
+    if (current.st_dev != directory.st_dev || current.st_ino != directory.st_ino) return EditResult::Stale;
+    if (fstatat(fd, name, &file, AT_SYMLINK_NOFOLLOW) != 0) return lookupFailure(errno);
+    if (!S_ISREG(file.st_mode) || file.st_nlink != 1 || file.st_size <= 0 ||
+        storage::identityOf(directory, file) != expected) return EditResult::Stale;
+    if (faccessat(fd, name, R_OK, 0) != 0) return lookupFailure(errno);
+    if (!absent(fd, (std::string(name) + ".recording").c_str()))
+        return errno == EEXIST ? EditResult::Stale : lookupFailure(errno);
+    return apply(fd, file);
+}
+
+}  // namespace
+
+PlaybackEditResult storage::deleteVideo(const std::string& root, const char* name,
+                                        const PlaybackIdentity& expected) {
+    return mutateScannedVideo(root, name, expected, [name](int fd, const struct stat& file) {
+        if (removeVideo(fd, name, file) > 0) return EditResult::Applied;
+        return errno == EEXIST ? EditResult::Locked : lookupFailure(errno);
+    });
+}
+
+PlaybackEditResult storage::setLocked(const std::string& root, const char* name,
+                                      const PlaybackIdentity& expected, bool locked) {
+    return mutateScannedVideo(root, name, expected, [name, locked](int fd, const struct stat&) {
+        return changeMarker(fd, name, locked) ? EditResult::Applied : EditResult::Io;
+    });
 }
 
 bool takeRemovedVideos(std::vector<std::string>& paths) {
@@ -227,19 +293,36 @@ bool takeRemovedVideos(std::vector<std::string>& paths) {
     return !std::exchange(removalsOverflowed, false);
 }
 
-CleanupResult cleanupStorage(const std::string& directory, int64_t reservedBytes,
+CleanupResult cleanupStorage(const std::string& directory, const CleanupAuthority& authority,
                              const std::string& protectedPath) {
     CleanupResult result;
-    if (!directory.ends_with(storage::kRecordingDirectory)) return result;
+    if (!directory.ends_with(storage::kRecordingDirectory) || !authority.active()) return result;
     auto dir = storage::openDirectory(directory);
     if (!dir) return result;
     const int fd = dirfd(dir.get());
-    result.available = availableBytes(fd);
-    if (reservedBytes <= 0 || result.available < 0 || result.available >= reservedBytes) return result;
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || !authority.matches(opened)) return result;
 
+    // Empty names cannot be files. This reserves the budget for (device, inode)
+    // across aliases, without holding the registry mutex during I/O or callbacks.
+    FileMutation budget(fd, {});
+    if (!budget || !authority.active()) return result;
+    result.available = availableBytes(fd);
+    if (result.available < 0 || result.available >= authority.target) return result;
+
+    // Yield a cancelled budget during long walks without crossing JNI for
+    // every directory entry. This does not replace admission at unlink.
+    constexpr unsigned batch = 64;
+    unsigned remaining = batch;
+    const auto continueWalk = [&] {
+        if (--remaining) return true;
+        remaining = batch;
+        return authority.active();
+    };
     const View protectedName = View(protectedPath).substr(protectedPath.rfind('/') + 1);
     std::vector<std::string> names;
     while (true) {
+        if (!continueWalk()) return result;
         errno = 0;
         const auto* item = readdir(dir.get());
         if (!item) {
@@ -255,17 +338,26 @@ CleanupResult cleanupStorage(const std::string& directory, int64_t reservedBytes
         // At cold start there is no last-published path yet. Keep the newest
         // actual video, not a zero-byte placeholder or a link sorting after it.
         while (!names.empty()) {
+            if (!continueWalk()) return result;
             const bool final = readable(fd, names.back().c_str(), info);
             names.pop_back();
             if (final) break;
         }
     }
 
-    // Never empty the loop library trying to reach an impossible reserve.
-    // Count allocated blocks, not apparent sizes of sparse or linked files.
-    int64_t needed = reservedBytes - result.available;
+    // Plan a bounded prefix, using allocated blocks rather than apparent sizes.
+    // If space is impossible to reclaim, don't sacrifice any video. If space is
+    // slow to become visible (e.g. a playback fd remains open), never go past it.
+    struct Candidate {
+        const std::string& name;
+        struct stat snapshot;
+    };
+    std::vector<Candidate> plan;
+    int64_t needed = authority.target - result.available;
     for (const auto& name : names) {
+        if (!continueWalk()) return result;
         if (!regular(fd, name.c_str(), info) || info.st_size <= 0 || protectedVideo(fd, name.c_str())) continue;
+        plan.push_back({name, info});
         needed -= info.st_blocks * 512;
         if (needed <= 0) break;
         const auto sidecar = name.substr(0, name.rfind('.')) + ".jpg";
@@ -273,21 +365,26 @@ CleanupResult cleanupStorage(const std::string& directory, int64_t reservedBytes
         if (needed <= 0) break;
     }
     if (needed > 0) return result;
-    for (const auto& name : names) {
-        result.available = availableBytes(fd);
-        if (result.available < 0 || result.available >= reservedBytes) break;
+
+    for (const auto& [name, snapshot] : plan) {
+        if (!authority.active()) break;
         FileMutation mutation(fd, name);
-        if (!mutation || !regular(fd, name.c_str(), info) || info.st_size <= 0) continue;
-        const auto removed = removeVideo(fd, name.c_str(), info, protectedName);
-        if (removed > 0) {
-            ++result.count;
-            result.bytes += removed;
-            std::lock_guard lock(mutationGuard);
-            if (pendingRemovals.size() < kMaxPendingRemovals)
-                pendingRemovals.push_back(directory + '/' + name);
-            else
-                removalsOverflowed = true;
-        }
+        if (!mutation) break;
+        result.available = availableBytes(fd);
+        if (result.available < 0 || result.available >= authority.target) break;
+        struct stat current;
+        if (lstat(directory.c_str(), &current) != 0 || !authority.matches(current) ||
+            !regular(fd, name.c_str(), info) || !writer::unchanged(snapshot, info)) break;
+        auto path = directory + '/' + name;
+        const auto removed = removeVideo(fd, name.c_str(), info, protectedName, &authority);
+        if (removed <= 0) break;
+        ++result.count;
+        result.bytes += removed;
+        std::lock_guard lock(mutationGuard);
+        if (pendingRemovals.size() < kMaxPendingRemovals)
+            pendingRemovals.push_back(std::move(path));
+        else
+            removalsOverflowed = true;
     }
     if (result.count) result.available = availableBytes(fd);
     return result;

@@ -6,6 +6,7 @@ import android.content.Context
 import android.text.InputType
 import android.widget.Toast
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import io.github.hyird.evcam.media.camera.RecordingAccess
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
@@ -26,7 +27,6 @@ internal class StorageDebugDialogController(
         StoragePathHelper.clearCache()
         val usbDir = StoragePathHelper.availableUsbMount(context)
         currentCoroutineContext().ensureActive()
-        val fallback = usbDir == null && StoragePathHelper.preferredLocation(context) == StoragePathHelper.StorageLocation.USB
         return buildString {
             append("=== 存储权限状态 ===\n")
             append("所有文件访问权限: ")
@@ -35,14 +35,14 @@ internal class StorageDebugDialogController(
             append(if (PermissionStatusChecker.hasMediaPermissions(context)) "已授权 ✓\n" else "未授权 ✗\n")
             append("\n=== 当前检测 ===\n")
             append(if (usbDir != null) "已检测到U盘 ✓\n" else "未检测到U盘 ✗\n")
-            append("U盘写入目录: ${usbDir?.absolutePath ?: "不可用"}\n")
-            append("是否回退内部存储: ${if (fallback) "是" else "否"}\n")
+            append("U盘候选目录: ${usbDir?.absolutePath ?: "不可用"}\n")
+            appendLine(destinationSummary(RecordingAccess.destination.value))
             append("\n")
             StoragePathHelper.storageDebugInfo(context).forEach { append(it).append('\n') }
         }
     }
 
-    suspend fun show(onPathChanged: () -> Unit) {
+    suspend fun show() {
         pathCheck?.cancel()
         val info = withContext(Dispatchers.IO) { detectionInfo(activity.applicationContext) }
         if (activity.isFinishing) return
@@ -55,11 +55,11 @@ internal class StorageDebugDialogController(
                 clipboard.setPrimaryClip(ClipData.newPlainText("存储检测信息", info))
                 Toast.makeText(activity, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("手动设置路径") { _, _ -> showManualUsbPathDialog(onPathChanged) }
+            .setNegativeButton("手动设置路径") { _, _ -> showManualUsbPathDialog() }
             .show()
     }
 
-    private fun showManualUsbPathDialog(onPathChanged: () -> Unit) {
+    private fun showManualUsbPathDialog() {
         activity.showInputDialog(
             title = "手动设置U盘路径",
             value = StorageLocationSettings.customUsbPath(activity).orEmpty(),
@@ -69,8 +69,6 @@ internal class StorageDebugDialogController(
             confirmText = "保存",
         ) { path ->
             StorageLocationSettings.setCustomUsbPath(activity, path)
-            StoragePathHelper.clearCache()
-            onPathChanged()
             if (path.isBlank()) {
                 Toast.makeText(activity, "已清除自定义路径", Toast.LENGTH_SHORT).show()
             } else {

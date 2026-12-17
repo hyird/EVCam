@@ -17,9 +17,10 @@
 ## 模块与目录
 
 - `:core:domain` 是纯 Kotlin/JVM。只放跨模块的值、约束和确定性规则；不得引入 Android、JNI、文件系统或设备时钟。输入边界拒绝非法命令，不用默认值把未知操作变成有效操作。
-- `:core:platform` 依赖 domain，负责单一版本化设置存储、存储路径、日志和共享并发限流。配置快照、默认值与重置范围只有一处定义，不在配置层访问 Camera2 HAL。不要恢复已弃用的 `SharedPreferences`、索引或旧命令别名。
+- `:core:platform` 负责日志和共享并发限流。`:core:settings` 负责单一版本化设置存储、迁移和提交确认；`:core:storage` 负责存储目录与卷检测。配置快照、默认值与重置范围只有一处定义，不在配置层访问 Camera2 HAL。不要恢复已弃用的 `SharedPreferences`、索引或旧命令别名。
+- `:core:media-api` 只放纯 Kotlin 媒体契约。`:core:runtime` 消费这些契约，负责可在 JVM 验证的服务策略和状态交付，不依赖 Android 组件。`:core:update` 负责更新校验与安装流程，安装前的录像互斥与系统操作由应用注入。
 - `:core:vehicle` 依赖 domain 和 platform，负责车机本机 VHAL gRPC 流订阅与无状态 Protobuf Wire 解码，不引入闭源 native 解码库或进程级可变全局锁。
-- `:core:media` 依赖 domain 和 platform，拥有相机、渲染、录制与回放。JNI 只在模块内使用；接口按 `camera`、`recording`、`playback` 和 `jni` 划分。C++ 实现放 `src/main/cpp/` 对应职责目录，共享头最小自包含，平台头优先留在实现文件。CMake 显式列出源文件，不用递归 glob。
+- `:core:media` 实现媒体契约，拥有相机、渲染、录制与回放。JNI 只在模块内使用；接口按 `camera`、`recording`、`playback` 和 `jni` 划分。C++ 实现放 `src/main/cpp/` 对应职责目录，共享头最小自包含，平台头优先留在实现文件。CMake 按职责显式列出源文件，链接为一个 `evcam_media` 动态库，不用递归 glob。
 - `:app` 是装配入口，负责 Android 组件、系统集成、服务策略和 UI。Activity 只负责视图与生命周期；UI 通过窄 Binder 接口或显式命令操作服务，不读写 native 句柄，不从日志文字推断录制状态。
 - 同一业务只留一条路径。按依赖集、生命周期或可独立验证的职责拆分，不按行数拆分。不要引入代次前后缀、空转发类、全局可变注册表和只服务于假想扩展的工厂。移动接口时同步迁移调用方、测试、布局、混淆规则和构建清单，删除旧入口。外部协议规定的名称不属于可随意重命名的内部符号。
 
@@ -73,7 +74,9 @@
 按改动选择最小覆盖范围。新增测试断言可观察的行为、错误和资源归还，不测试源码文本、转发次数或偶然默认值。跨模块变更从仓库根执行：
 
 ```sh
-./gradlew :core:domain:test :core:platform:testDebugUnitTest :core:vehicle:testDebugUnitTest :core:media:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
+./gradlew :core:domain:test :core:runtime:test :core:platform:testDebugUnitTest \
+  :core:settings:testDebugUnitTest :core:storage:testDebugUnitTest :core:vehicle:testDebugUnitTest \
+  :core:media:testDebugUnitTest :core:update:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
 ```
 
 C++ 可移植逻辑使用主机测试，Android NDK 链接由 Gradle 负责：

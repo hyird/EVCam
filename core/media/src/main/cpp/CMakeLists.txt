@@ -15,13 +15,13 @@ set(STORAGE_SOURCES
     playback/playback_files.cpp
 )
 
+add_library(storage_objects OBJECT ${STORAGE_SOURCES})
+target_include_directories(storage_objects PRIVATE .)
+
 if(ANDROID)
-    add_library(evcam_media SHARED
+    target_sources(storage_objects PRIVATE playback/recovery.cpp)
+    add_library(render_objects OBJECT
         camera/capture.cpp
-        diagnostics/log.cpp
-        jni/diagnostics_jni.cpp
-        jni/render_jni.cpp
-        jni/storage_jni.cpp
         render/compositor.cpp
         render/render_loop.cpp
         render/encoder_egl_context.cpp
@@ -33,18 +33,27 @@ if(ANDROID)
         render/renderer.cpp
         render/scene.cpp
         render/watermark.cpp
+    )
+    add_library(recording_objects OBJECT
         recording/codec_lane.cpp
         recording/codec_drain.cpp
         recording/mux_input.cpp
         recording/recovery_journal.cpp
         recording/segment_muxer.cpp
         recording/segment_writer.cpp
-        playback/recovery.cpp
-        ${STORAGE_SOURCES}
     )
-    target_include_directories(evcam_media PRIVATE .)
-    target_compile_options(evcam_media PRIVATE -fvisibility=hidden)
-    target_link_libraries(evcam_media PRIVATE android camera2ndk EGL GLESv3 jnigraphics log mediandk)
+    add_library(evcam_media SHARED
+        diagnostics/log.cpp
+        jni/diagnostics_jni.cpp
+        jni/render_jni.cpp
+        jni/storage_jni.cpp
+    )
+    foreach(target IN ITEMS storage_objects render_objects recording_objects evcam_media)
+        target_include_directories(${target} PRIVATE .)
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+    endforeach()
+    target_link_libraries(evcam_media PRIVATE render_objects recording_objects storage_objects
+        android camera2ndk EGL GLESv3 jnigraphics log mediandk)
 else()
     enable_testing()
     foreach(test IN ITEMS frame_handoff renderer_geometry gop_order mux_queue segment_writer storage log_channel metrics)
@@ -53,8 +62,6 @@ else()
         target_compile_options(${test}_test PRIVATE -UNDEBUG)
         add_test(NAME ${test} COMMAND ${test}_test)
     endforeach()
-    add_library(storage_objects OBJECT ${STORAGE_SOURCES})
-    target_include_directories(storage_objects PRIVATE .)
     target_link_libraries(storage_test PRIVATE storage_objects)
     target_link_libraries(segment_writer_test PRIVATE storage_objects)
     find_package(Threads REQUIRED)

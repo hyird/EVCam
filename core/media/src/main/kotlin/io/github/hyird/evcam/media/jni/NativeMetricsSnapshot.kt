@@ -17,7 +17,12 @@ internal class NativeMetricsSnapshot {
     val compositeFrames: Long get() = values[MetricLayout.COMPOSITE_FRAMES]
     val compositeFpsMilli: Long get() = values[MetricLayout.COMPOSITE_FPS_MILLI]
     val active: Boolean get() = values[MetricLayout.ACTIVE] != 0L
-    val fault: RecordingStage get() = RecordingStage.entries[values[MetricLayout.FAULT].toInt()]
+    val terminal: Boolean get() = values[MetricLayout.TERMINAL] != 0L
+    val boundOutputs: Long get() = values[MetricLayout.BOUND_OUTPUTS]
+    val readyOutputs: Long get() = values[MetricLayout.READY_OUTPUTS]
+    val destinationId: Long get() = values[MetricLayout.DESTINATION_ID]
+    val attemptId: Long get() = values[MetricLayout.ATTEMPT_ID]
+    val fault: RecordingStage get() = RecordingStage.fromCode(values[MetricLayout.FAULT].toInt())
     val onlineMask: Int get() = values[MetricLayout.ONLINE_MASK].toInt()
     fun online(index: Int): Boolean = onlineMask and (1 shl index) != 0
     fun latched(index: Int): Long = values[slot(index) + MetricLayout.LATCHED]
@@ -33,10 +38,11 @@ internal class NativeMetricsSnapshot {
         bytesWritten = values[MetricLayout.BYTES],
         bitrate = values[MetricLayout.BITRATE].toInt(),
         dequeuedSamples = values[MetricLayout.DEQUEUED],
-        muxStage = RecordingStage.entries[values[MetricLayout.MUX_STAGE].toInt()],
+        muxStage = RecordingStage.fromCode(values[MetricLayout.MUX_STAGE].toInt()),
         gopRejected = values[MetricLayout.GOP_REJECTED],
         lateRejected = values[MetricLayout.LATE_REJECTED],
         backlogRejected = values[MetricLayout.BACKLOG_REJECTED],
+        ispRejected = values[MetricLayout.ISP_REJECTED],
         ioUs = values[MetricLayout.IO_US],
         syncUs = values[MetricLayout.SYNC_US],
         rotationUs = values[MetricLayout.ROTATION_US],

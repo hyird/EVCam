@@ -2,6 +2,7 @@ package io.github.hyird.evcam.ui.blindspot
 
 import android.view.Window
 import io.github.hyird.evcam.platform.log.AppLog
+import io.github.hyird.evcam.service.preview.BlindSpotSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -10,7 +11,7 @@ import kotlinx.coroutines.launch
 internal class BlindSpotSmallWindowRevealController(
     private val window: Window,
     private val isClosed: () -> Boolean,
-    private val currentTarget: () -> BlindSpotSmallWindowTarget,
+    private val currentTarget: () -> BlindSpotSession?,
     private val afterReveal: (String) -> Unit,
 ) {
     var revealed: Boolean = false
@@ -33,7 +34,7 @@ internal class BlindSpotSmallWindowRevealController(
         window.attributes = window.attributes.apply { alpha = 0f }
     }
 
-    fun markFrameLost() {
+    private fun markFrameLost() {
         fallback?.cancel()
         fallback = null
         revealed = false
@@ -41,12 +42,12 @@ internal class BlindSpotSmallWindowRevealController(
 
     fun reveal(reason: String) {
         if (isClosed() || (revealed && window.attributes.alpha == 1f)) return
+        val target = currentTarget() ?: return
         fallback?.cancel()
         fallback = null
         revealed = true
         window.attributes = window.attributes.apply { alpha = 1f }
         afterReveal(reason)
-        val target = currentTarget()
         AppLog.i(TAG, "reveal small window reason=$reason side=${target.side} index=${target.cameraIndex}")
     }
 

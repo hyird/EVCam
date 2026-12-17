@@ -32,6 +32,7 @@ public:
     bool failed() const { return failed_.load(); }
     int64_t presented() const { return presented_.load(); }
     int64_t skipped() const { return skipped_.load(); }
+    int64_t ispRejected() const { return ispRejected_.load(); }
     int64_t gopRejected() const { return gopRejected_.load(); }
     int64_t backlogRejected() const { return backlogRejected_.load(); }
     int64_t gopWaitUs() const { return gopWaitUs_.load(); }
@@ -66,7 +67,7 @@ private:
     DeferredRead<CapturedInputs, GpuFence> deferredRead_;
     CodecBacklog backlog_;
     int extraFrames_ = 0;
-    std::atomic<int64_t> presented_{0}, skipped_{0};
+    std::atomic<int64_t> presented_{0}, skipped_{0}, ispRejected_{0};
     std::atomic<int64_t> gopRejected_{0}, backlogRejected_{0}, gopWaitUs_{0};
     int64_t blockedSinceNs_ = -1;
     TimingWindow presentTiming_;

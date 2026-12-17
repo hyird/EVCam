@@ -76,8 +76,6 @@ class CameraForegroundService : Service() {
                 tempScope.cancel()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelfResult(startId)
-            } else if (ManualExit.isActive(this)) {
-                shutdown()
             }
             return if (runtime != null && ManualExit.canRestart(this)) START_STICKY else START_NOT_STICKY
         }

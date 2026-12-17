@@ -1,176 +1,82 @@
 package io.github.hyird.evcam.service.preview
 
 import android.content.Context
-import android.util.Size
 import android.view.Surface
-import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import io.github.hyird.evcam.media.camera.CameraEngine
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.SettingsRepository
-import io.github.hyird.evcam.ui.blindspot.BlindSpotSecondaryDisplayOverlay
+import io.github.hyird.evcam.service.status.UiVisibilityOrchestrator
 import kotlinx.coroutines.CoroutineScope
 
 internal class BlindSpotController(
     context: Context,
     scope: CoroutineScope,
-    isDisplayPowerOn: () -> Boolean,
-    isUiVisible: () -> Boolean,
-    shouldAvoidWindow: () -> Boolean,
-    avoidanceTarget: () -> String?,
-    previewIndexForSide: (String) -> Int?,
-    previewDescription: (Int) -> String,
-    attachPreview: (Int, Surface, BlindSpotCorrection) -> Unit,
-    updatePrimaryCorrection: (Int, BlindSpotCorrection) -> Unit,
-    detachPreview: (Int, Surface) -> Unit,
-    previewInputSize: (Int) -> Size?,
-    renderedFrames: (Int) -> Long,
-    hideFisheyePreview: () -> Unit,
-    hideUi: () -> Unit,
+    private val engine: CameraEngine,
+    private val leases: PreviewLeaseManager<Surface>,
+    private val ui: UiVisibilityOrchestrator,
+    private val fisheye: FisheyePreviewController,
+    private val isDisplayPowerOn: () -> Boolean,
+    private val shouldAvoidWindow: () -> Boolean,
+    private val avoidanceTarget: () -> String?,
     showToast: (String) -> Unit,
-    private val attachSecondaryPreview: (Int, Surface, Int, BlindSpotCorrection) -> Boolean,
-    private val detachSecondaryPreview: (Int) -> Boolean,
-    private val setSecondaryPreviewCorrection: (Int, BlindSpotCorrection) -> Boolean,
 ) {
-    var config: SettingsSnapshot.BlindSpot = SettingsRepository.blindSpotConfig(context)
-        private set
-    private val secondaryOverlay = BlindSpotSecondaryDisplayOverlay(context.applicationContext)
-    private var secondaryCameraIndex: Int = -1
-    private var displayedSide: String? = null
-    private var appliedSecondaryCorrection: BlindSpotCorrection? = null
-    private val windowCoordinator = BlindSpotWindowCoordinator(
-        context = context,
-        scope = scope,
-        isDisplayPowerOn = isDisplayPowerOn,
-        isUiVisible = isUiVisible,
-        shouldAvoidWindow = shouldAvoidWindow,
-        avoidanceTarget = avoidanceTarget,
-        windowMode = { config.windowMode },
-        correctionForSide = { side -> config.previewCorrectionFor(side) },
-        previewIndexForSide = previewIndexForSide,
-        previewDescription = previewDescription,
-        attachPreview = attachPreview,
-        updatePrimaryCorrection = updatePrimaryCorrection,
-        detachPreview = detachPreview,
-        previewInputSize = previewInputSize,
-        renderedFrames = renderedFrames,
-        hideFisheyePreview = hideFisheyePreview,
-        hideUi = hideUi,
-        showToast = showToast,
-        onSecondaryTargetChanged = ::syncSecondaryDisplay,
-        hideDelayMs = { config.hideDelayMs },
-    )
+    private var config = SettingsRepository.blindSpotConfig(context)
+    private val requests = BlindSpotRequests(scope, ::display)
+    private val windows = BlindSpotWindowCoordinator(context, scope, engine, leases, requests::hide, showToast)
 
-    val activeCameraIndex: Int
-        get() = maxOf(windowCoordinator.activeCameraIndex, secondaryCameraIndex)
-
-    fun onTurnSignal(side: String, on: Boolean) = windowCoordinator.handleTurnSignal(side, on)
+    fun onTurnSignal(side: String, on: Boolean) {
+        if (!on) return requests.turnOff(side, config.hideDelayMs)
+        if (!config.enabled || !canShow()) return
+        val waitForUi = ui.isVisible
+        if (waitForUi) ui.hideForAvoidance()
+        requests.turnOn(side, waitForUi)
+    }
 
     fun updateConfig(next: SettingsSnapshot.BlindSpot) {
         val old = config
         config = next
-        if ((old.enabled && !next.enabled) || old.turnSignalPropId != next.turnSignalPropId) {
-            hide()
-            return
-        }
-        val side = displayedSide ?: windowCoordinator.currentSide ?: return
-        val correction = next.previewCorrectionFor(side)
-        windowCoordinator.updateWindow(side, correction)
-        val index = windowCoordinator.activeCameraIndex.takeIf { it >= 0 } ?: secondaryCameraIndex
-        if (index >= 0) {
-            syncSecondaryDisplay(side, index)
-        }
+        if ((old.enabled && !next.enabled) || old.turnSignalPropId != next.turnSignalPropId) return hide()
+        val current = leases.session ?: return
+        display(current.side, refresh = old.windowMode != next.windowMode)
     }
 
-    fun showPreview(side: String) {
-        windowCoordinator.showPreview(side)
+    fun showPreview(side: String) = requests.preview(side)
+    fun hidePreview() = requests.hidePreview()
+    fun hide() = requests.hide()
+
+    fun openSmallWindow(request: BlindSpotWindowRequest): BlindSpotWindow<Surface>? =
+        leases.openPrimary(request, floating = false, dismiss = requests::hide)
+
+    private fun canShow(): Boolean {
+        if (!isDisplayPowerOn()) return false
+        if (!shouldAvoidWindow()) return true
+        AppLog.i(TAG, "blind spot blocked by avoidance target=${avoidanceTarget()}")
+        return false
     }
 
-    fun dismissSession(sessionId: Long) {
-        windowCoordinator.dismissSession(sessionId)
-    }
-
-    fun hide() {
-        windowCoordinator.hide()
-    }
-
-    private fun syncSecondaryDisplay(side: String?, cameraIndex: Int) {
-        if (side == null || cameraIndex < 0) {
-            hideSecondaryDisplay()
-            return
-        }
-        val sd = config.secondaryDisplay
-        displayedSide = side
-        if (!sd.enabled || sd.displayId < 0) {
-            hideSecondaryDisplay()
-            return
-        }
-        val correction = config.previewCorrectionFor(side)
-        // Hot-switch camera slot and layout in place without destroying the secondary SurfaceView.
-        if (secondaryOverlay.updateLayout(sd)) {
-            val activeSurface = secondaryOverlay.currentSurface
-            if (activeSurface != null && activeSurface.isValid) {
-                if (secondaryCameraIndex != cameraIndex) {
-                    if (secondaryCameraIndex >= 0 && !detachSecondaryPreview(secondaryCameraIndex)) {
-                        AppLog.w(TAG, "secondary preview detach failed index=$secondaryCameraIndex")
-                    }
-                    if (attachSecondaryPreview(cameraIndex, activeSurface, sd.rotation, correction)) {
-                        secondaryCameraIndex = cameraIndex
-                        appliedSecondaryCorrection = correction
-                    } else {
-                        secondaryCameraIndex = -1
-                        appliedSecondaryCorrection = null
-                    }
-                } else {
-                    applySecondaryCorrection(cameraIndex, correction)
-                }
-            }
-            return
-        }
-
-        secondaryOverlay.show(
-            config = sd,
-            onSurfaceReady = { surface, rotation ->
-                val activeSide = displayedSide ?: side
-                val currentCorrection = config.previewCorrectionFor(activeSide)
-                if (secondaryCameraIndex >= 0 && secondaryCameraIndex != cameraIndex &&
-                    !detachSecondaryPreview(secondaryCameraIndex)
-                ) {
-                    AppLog.w(TAG, "secondary preview detach failed index=$secondaryCameraIndex")
-                }
-                if (attachSecondaryPreview(cameraIndex, surface, rotation, currentCorrection)) {
-                    secondaryCameraIndex = cameraIndex
-                    appliedSecondaryCorrection = currentCorrection
-                } else {
-                    AppLog.w(TAG, "secondary preview attach failed index=$cameraIndex rotation=$rotation")
-                }
-            },
-            onSurfaceDestroyed = {
-                if (secondaryCameraIndex >= 0) {
-                    if (!detachSecondaryPreview(secondaryCameraIndex)) {
-                        AppLog.w(TAG, "secondary preview detach failed index=$secondaryCameraIndex")
-                    }
-                    secondaryCameraIndex = -1
-                    appliedSecondaryCorrection = null
-                }
-            },
+    private fun display(side: String?, refresh: Boolean = true) {
+        if (side == null) return windows.render(null)
+        if (!canShow()) return hide()
+        val index = engine.previewIndexForPosition(side) ?: return hide()
+        val previous = leases.session
+        val sessionId = if (refresh || previous == null) nextBlindSpotId() else previous.sessionId
+        val floating = config.windowMode == SettingsSnapshot.WINDOW_MODE_FLOATING_OVERLAY
+        val session = BlindSpotSession(
+            windowId = if (previous?.floating == floating) previous.windowId else sessionId,
+            sessionId = sessionId,
+            side = side,
+            cameraIndex = index,
+            correction = config.previewCorrectionFor(side),
+            floating = floating,
+            secondary = config.secondaryDisplay.takeIf { it.enabled && it.displayId >= 0 },
         )
-    }
-
-    private fun hideSecondaryDisplay() {
-        displayedSide = null
-        secondaryOverlay.hide()
-    }
-
-    private fun applySecondaryCorrection(index: Int, correction: BlindSpotCorrection) {
-        if (appliedSecondaryCorrection == correction) return
-        if (setSecondaryPreviewCorrection(index, correction)) {
-            appliedSecondaryCorrection = correction
-        } else {
-            AppLog.w(TAG, "secondary preview correction failed index=$index")
-        }
+        if (session == previous) return
+        if (previous == null) fisheye.hide()
+        windows.render(session)
     }
 
     private companion object {
-        private const val TAG = "CameraService"
+        const val TAG = "CameraService"
     }
 }
