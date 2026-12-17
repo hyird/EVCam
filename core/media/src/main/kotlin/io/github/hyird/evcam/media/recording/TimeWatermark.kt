@@ -2,6 +2,7 @@ package io.github.hyird.evcam.media.recording
 
 import android.graphics.Color
 import android.graphics.Typeface
+import android.os.Build
 import android.text.TextPaint
 import android.util.TypedValue
 import android.view.Gravity
@@ -40,6 +41,9 @@ object TimeWatermark {
             view.setSingleLine(true)
             view.setHorizontallyScrolling(false)
             view.includeFontPadding = true
+            // Match the atlas's primary font metrics even when 年月日 use a fallback font.
+            view.setFallbackLineSpacing(false)
+            if (Build.VERSION.SDK_INT >= 35) view.setLocalePreferredLineHeightForMinimumUsed(false)
             view.gravity = Gravity.START or Gravity.CENTER_VERTICAL
             view.setPadding(0, 0, 0, 0)
             view.setTextColor(paint.color)
