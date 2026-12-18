@@ -6,10 +6,12 @@ import android.media.MediaMetadataRetriever
 import android.system.Os
 import io.github.hyird.evcam.domain.storage.PlaybackEdit
 import io.github.hyird.evcam.domain.storage.PlaybackEditResult
+import io.github.hyird.evcam.domain.storage.PlaybackIdentity
+import io.github.hyird.evcam.domain.storage.PlaybackListEntry
 import io.github.hyird.evcam.media.jni.NativePlayback
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -20,66 +22,51 @@ import java.nio.file.Path
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
-object PlaybackImages {
+internal object PlaybackImages {
     private val timestamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.US)
     private const val WIDTH = 320
     private const val HEIGHT = 180
     private const val QUALITY = 82
     private val frameTimesUs = longArrayOf(2_000_000L, 4_000_000L, 1_000_000L, 0L)
-    private val generating = ConcurrentHashMap<File, CompletableDeferred<Boolean>>()
 
-    // A sidecar is a read-through optimization. Image workers must never replace a
-    // list entry with stale lock metadata or resurrect a concurrently deleted video.
-    suspend fun ensureThumbnail(context: Context, video: File): File? {
+    fun video(context: Context, path: String): PlaybackListEntry? {
         if (!NativePlayback.isLoaded) return null
-        val root = video.parent ?: return null
+        val root = File(path).parent ?: return null
         if (root !in PlaybackListCache.videoRoots(context)) return null
-        val roots = arrayOf(root)
-        val paths = arrayOf(video.absolutePath)
-        val entry = NativePlayback.scan(roots, photos = false, selection = paths).singleOrNull() ?: return null
-        entry.thumbnailPath?.let { return File(it) }
-        if (!generateOnce(video)) return null
-        return NativePlayback.scan(roots, photos = false, selection = paths).singleOrNull()?.thumbnailPath?.let(::File)
+        return NativePlayback.scan(arrayOf(root), photos = false, selection = arrayOf(path)).singleOrNull()
     }
 
-    // The segment callback and a visible row can request the same JPEG at once.
-    // Only that file shares a result; unrelated retrievers run on the shared decoder budget.
-    private suspend fun generateOnce(video: File): Boolean {
-        val result = CompletableDeferred<Boolean>()
-        generating.putIfAbsent(video, result)?.let { return it.await() }
-        var success = false
-        try {
-            success = generateThumbnail(video)
-            return success
-        } finally {
-            result.complete(success)
-            generating.remove(video)
-        }
-    }
-
-    internal fun saveCapturedThumbnail(context: Context, video: File, rgba: ByteArray): Boolean {
-        if (rgba.size != WIDTH * HEIGHT * 4) return false
-        val root = video.parent ?: return false
-        if (root !in PlaybackListCache.videoRoots(context)) return false
+    fun generateThumbnail(expected: PlaybackIdentity, rgba: ByteArray? = null): Boolean {
+        val video = File(expected.path)
         return withImageIo(video) {
             val target = File(video.parentFile, video.nameWithoutExtension + ".jpg").toPath()
             if (Files.exists(target, NOFOLLOW_LINKS)) {
                 return@withImageIo Files.isRegularFile(target, NOFOLLOW_LINKS) && Files.size(target) > 0
             }
-            val frame = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
-            frame.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-            saveJpeg(frame, target, QUALITY, video)
+            val pixels = rgba?.takeIf { it.size == WIDTH * HEIGHT * 4 }
+            val frame = if (pixels != null) {
+                Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+            } else {
+                FileInputStream(video).use { input ->
+                    if (!input.matches(expected)) return@withImageIo false
+                    extract(input) ?: return@withImageIo false
+                }
+            }
+            try {
+                if (pixels != null) frame.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
+                saveJpeg(frame, target, QUALITY, expected)
+            } finally {
+                frame.recycle()
+            }
         }
     }
 
-    internal fun generateThumbnail(video: File): Boolean = withImageIo(video) {
-        val target = File(video.parentFile, video.nameWithoutExtension + ".jpg").toPath()
-        if (Files.exists(target, NOFOLLOW_LINKS)) {
-            return@withImageIo Files.isRegularFile(target, NOFOLLOW_LINKS) && Files.size(target) > 0
-        }
-        saveJpeg(extract(video) ?: return@withImageIo false, target, QUALITY, video)
+    private fun FileInputStream.matches(expected: PlaybackIdentity): Boolean {
+        val file = Os.fstat(fd)
+        return file.st_dev == expected.device && file.st_ino == expected.inode && file.st_size == expected.length &&
+            file.st_mtim.tv_sec == expected.modifiedSeconds && file.st_mtim.tv_nsec == expected.modifiedNanos &&
+            file.st_ctim.tv_sec == expected.changedSeconds && file.st_ctim.tv_nsec == expected.changedNanos
     }
 
     // The ordered edit queue owns snapshot naming and serialization with video deletion.
@@ -92,11 +79,7 @@ object PlaybackImages {
         val saved = withImageIo(video) {
             FileInputStream(video).use { input ->
                 // A replacement between the scan and open must not supply the snapshot.
-                val file = Os.fstat(input.fd)
-                if (file.st_dev != expected.device || file.st_ino != expected.inode || file.st_size != expected.length ||
-                    file.st_mtim.tv_sec != expected.modifiedSeconds || file.st_mtim.tv_nsec != expected.modifiedNanos ||
-                    file.st_ctim.tv_sec != expected.changedSeconds || file.st_ctim.tv_nsec != expected.changedNanos
-                ) return PlaybackEditResult.STALE
+                if (!input.matches(expected)) return PlaybackEditResult.STALE
                 saveFrame(context, input, edit.positionMs)
             }
         }
@@ -119,11 +102,18 @@ object PlaybackImages {
         } finally {
             retriever.release()
         }
-        return saveJpeg(frame ?: return false, target, 95)
+        if (frame == null) return false
+        return try {
+            saveJpeg(frame, target, 95)
+        } finally {
+            frame.recycle()
+        }
     }
 
     private inline fun withImageIo(video: File, action: () -> Boolean): Boolean = try {
         action()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (error: IOException) {
         AppLog.w("PlaybackImages", "Cannot save image for ${video.name}", error)
         false
@@ -132,29 +122,31 @@ object PlaybackImages {
         false
     }
 
-    private fun saveJpeg(frame: Bitmap, target: Path, quality: Int, thumbnailOf: File? = null): Boolean {
+    private fun saveJpeg(frame: Bitmap, target: Path, quality: Int, thumbnailOf: PlaybackIdentity? = null): Boolean {
+        val temp = Files.createTempFile(target.parent, ".evcam-", ".tmp")
         try {
-            val temp = Files.createTempFile(target.parent, ".evcam-", ".tmp")
-            try {
-                val written = Files.newOutputStream(temp).use {
-                    frame.compress(Bitmap.CompressFormat.JPEG, quality, it)
-                }
-                if (!written) return false
-                if (thumbnailOf != null && !Files.isRegularFile(thumbnailOf.toPath(), NOFOLLOW_LINKS)) return false
-                Files.move(temp, target)
-                return true
-            } finally {
-                Files.deleteIfExists(temp)
+            val written = Files.newOutputStream(temp).use {
+                frame.compress(Bitmap.CompressFormat.JPEG, quality, it)
             }
+            if (!written) return false
+            if (thumbnailOf != null) {
+                // Decode and compression can span a delete, remount or filename reuse. Revalidate
+                // the directory and the complete video identity immediately before publication.
+                val roots = arrayOf(target.parent.toString())
+                val current = NativePlayback.scan(roots, false, arrayOf(thumbnailOf.path)).singleOrNull()
+                if (current?.identity != thumbnailOf) return false
+            }
+            Files.move(temp, target)
+            return true
         } finally {
-            frame.recycle()
+            Files.deleteIfExists(temp)
         }
     }
 
-    private fun extract(video: File): Bitmap? {
+    private fun extract(input: FileInputStream): Bitmap? {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(video.absolutePath)
+            retriever.setDataSource(input.fd)
             for (timeUs in frameTimesUs) {
                 // Decode a single sync frame rather than dozens of intermediate P-frames.
                 val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC

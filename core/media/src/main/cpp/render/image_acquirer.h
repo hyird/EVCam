@@ -39,12 +39,12 @@ public:
     ~ImageAcquirer();
     void bind(std::shared_ptr<ImageReaderHandle> input);
     bool detach(const ImageReaderHandle* expected);
-    std::optional<int64_t> latch(ImageImportContext& context, int64_t arrivalNs);
+    std::optional<MappedNs> latch(ImageImportContext& context, MonotonicNs arrivalNs);
     bool expire(InputHealth::Time now);
     InputHealth::Time deadline() const { return health_.deadline(); }
     const std::shared_ptr<HardwareFrame>& frame() const { return currentFrame_; }
     // The compositor may read this timestamp outside the render thread.
-    int64_t sensorTimestamp() const { return lastSensorNs_.load(std::memory_order_acquire); }
+    SensorNs sensorTimestamp() const { return lastSensorNs_.load(std::memory_order_acquire); }
 
 private:
     struct PendingImage;
@@ -63,7 +63,7 @@ private:
     std::shared_ptr<HardwareFrame> currentFrame_;
     FrameClock clock_;
     InputHealth health_;
-    std::atomic<int64_t> lastSensorNs_{0};
+    std::atomic<SensorNs> lastSensorNs_{};
     WarningGate fenceWarnings_, acquireWarnings_;
     int64_t lastLatchNs_ = 0;
     InputWindow perf_;

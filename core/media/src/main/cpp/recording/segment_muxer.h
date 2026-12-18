@@ -21,15 +21,16 @@ struct QueuePeaks;
 // the complete old track, including its index and thumbnail, changes owners.
 class SegmentMuxer {
 public:
-    SegmentMuxer(const RecordingConfig& config, SegmentWriter::Finalized finalized, MuxActivity& activity);
+    SegmentMuxer(const RecordingConfig& config, SegmentWriter::Finalized finalized,
+                 MuxActivity& activity, RecordingFault& fault);
     ~SegmentMuxer();
 
     void requireSync() { timeline_.requireSync(); }
-    SegmentTimeline::Sample next(int64_t ptsUs, bool idr);
+    SegmentTimeline::Sample next(RecordingPtsUs ptsUs, bool idr);
     bool active() const { return current_ != nullptr; }
     bool checkFinalization();
-    bool begin(int64_t wallMs, int64_t rawPtsUs, const TrackFormat& format, int bitrate, const QueuePeaks& peaks);
-    bool write(const SegmentTimeline::Sample& sample, int64_t rawPtsUs, bool idr,
+    bool begin(WallMs wallMs, RecordingPtsUs rawPtsUs, const TrackFormat& format, int bitrate, const QueuePeaks& peaks);
+    bool write(const SegmentTimeline::Sample& sample, RecordingPtsUs rawPtsUs, bool idr,
                std::span<const uint8_t> payload, RecoveryDigest digest);
     bool flush();
     bool finish(const QueuePeaks& peaks);
@@ -42,26 +43,31 @@ public:
 
 private:
     struct Segment;
-    bool prepare(int64_t rawPtsUs, int bitrate, const QueuePeaks& peaks);
+    bool prepare(RecordingPtsUs rawPtsUs, int bitrate, const QueuePeaks& peaks);
     std::unique_ptr<Segment> takeSegment(const QueuePeaks& peaks, bool rotating);
-    bool checkpoint(int64_t presentationUs);
+    bool checkpoint(SegmentPtsUs presentationUs);
 
     MuxActivity& activity_;
     const int initialBitrate_;
+    const int64_t sessionId_;
+    int64_t nextSegmentId_ = 0;
+    std::optional<SegmentTransaction> opening_;
     mutable std::mutex optionsMutex_;
     SegmentOptions options_;
     std::optional<SegmentOptions> pending_;
     std::atomic<bool> wantThumbnail_{true};
     std::mutex thumbnailMutex_;
     std::vector<uint8_t> thumbnail_;
-    std::atomic<int64_t> written_{0}, bytes_{0}, lastWrittenPtsUs_{-1};
+    std::atomic<int64_t> written_{0}, bytes_{0};
+    std::atomic<RecordingPtsUs> lastWrittenPtsUs_{RecordingPtsUs{-1}};
     // Only rotation and reporting need to agree on the segment/destination pair.
-    int segment_ = 0;
+    int64_t segment_ = 0;
     int64_t destinationId_ = -1;
     std::atomic<int64_t> syncUs_{0}, remainingMs_{-1}, observedBytesPerSecond_{0};
 
     SegmentTimeline timeline_;
-    int64_t hintedBytes_ = 0, checkpointUs_ = 0, nextEstimateUs_ = 0;
+    int64_t hintedBytes_ = 0;
+    SegmentPtsUs checkpointUs_{}, nextEstimateUs_{};
     WarningGate slowIoWarn_;
     std::unique_ptr<Segment> current_;
     SegmentFinalizer<Segment> finalizer_;

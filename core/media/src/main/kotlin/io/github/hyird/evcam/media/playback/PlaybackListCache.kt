@@ -18,11 +18,19 @@ import java.io.IOException
 /** The index lane alone consumes native removal deltas, edits files and publishes immutable lists. */
 internal class PlaybackListCache(
     private val onScan: () -> Unit,
-    private val onIndexRead: (Context) -> Unit,
+    private val onIndexRead: () -> Unit,
 ) {
     private val newestFirst = compareByDescending<PlaybackListEntry> { it.key }.thenByDescending { it.path }
     private class Snapshot(val roots: Array<String>, val entries: List<PlaybackListEntry>)
     @Volatile private var current: Snapshot? = null
+    private var needsScan = false
+
+    // A failed scan may already have consumed a removal delta. Don't trust the old
+    // snapshot or the persisted path hint when the volume next becomes readable.
+    fun invalidate() {
+        current = null
+        needsScan = true
+    }
 
     // UI delivery is the only cross-thread read. Never wait for a scan or a disk write here.
     fun isCurrent(entries: List<PlaybackListEntry>): Boolean = (current?.entries ?: emptyList()) === entries
@@ -36,7 +44,7 @@ internal class PlaybackListCache(
             if (removed.isEmpty()) return previous.entries
             return reconcile(context, roots, previous.entries, removed.toHashSet())
         }
-        if (!refresh && previous == null && removed != null) {
+        if (!refresh && !needsScan && previous == null && removed != null) {
             val paths = readIndex(context)
             if (paths != null) {
                 val files = NativePlayback.scan(roots, photos = false, selection = paths)
@@ -44,7 +52,7 @@ internal class PlaybackListCache(
                     val entries = files.ordered()
                     current = Snapshot(roots, entries)
                     // Valid paths do not prove the index covers the currently mounted library.
-                    onIndexRead(context)
+                    onIndexRead()
                     return entries
                 }
             }
@@ -61,7 +69,7 @@ internal class PlaybackListCache(
     fun refresh(context: Context): Boolean {
         val previous = current
         videos(context, refresh = true)
-        return previous != null && previous !== current
+        return previous !== current
     }
 
     fun edit(context: Context, edit: PlaybackEdit): PlaybackEditResult {
@@ -79,7 +87,7 @@ internal class PlaybackListCache(
             try {
                 reconcile(context, roots, previous.entries, setOf(edit.target.path))
             } catch (error: IOException) {
-                current = null
+                invalidate()
                 AppLog.w(TAG, "Cannot refresh edited recording", error)
             }
         } else {
@@ -135,6 +143,7 @@ internal class PlaybackListCache(
         if (elapsedMs >= 50L) {
             AppLog.perf(TAG, "scanVideos", elapsedMs, "count=${result.size} roots=${roots.size} rescan=${removed == null}")
         }
+        needsScan = false
         onScan()
         return result
     }

@@ -3,8 +3,9 @@ package io.github.hyird.evcam.ui.playback
 import android.content.Context
 import io.github.hyird.evcam.domain.storage.PlaybackEdit
 import io.github.hyird.evcam.domain.storage.PlaybackEditResult
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.media.playback.PlaybackChange
+import io.github.hyird.evcam.media.playback.PlaybackListing
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -18,15 +19,15 @@ internal class PlaybackContentLoader(
     private val scope: CoroutineScope,
     private val screen: PlaybackScreen,
 ) {
-    private val app = context.applicationContext
+    private val playback = context.evcam.media.playback
     private val loads = PlaybackLoads(::loadRows)
     private var read: Job? = null
-    private var listing: PlaybackCacheMaintainer.Listing? = null
+    private var listing: PlaybackListing? = null
     private var changes: Job? = null
 
     fun start() {
         changes = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            PlaybackCacheMaintainer.changes.collect { change ->
+            playback.changes.collect { change ->
                 val mode = screen.state.value.mode
                 if ((change == PlaybackChange.PHOTOS) == (mode == PlaybackMode.PHOTO) && listing?.isCurrent != true) {
                     loads.request(mode, refresh = false)
@@ -61,7 +62,7 @@ internal class PlaybackContentLoader(
         val photos = request.mode == PlaybackMode.PHOTO
         val previous = screen.state.value.rows?.takeUnless { request.refresh }
         read = scope.launch {
-            val result = PlaybackCacheMaintainer.load(app, photos, request.refresh)
+            val result = playback.load(photos, request.refresh)
             val rows = when {
                 result == null || !result.isCurrent -> null
                 previous?.entries === result.entries -> previous
@@ -81,7 +82,7 @@ internal class PlaybackContentLoader(
         if (edit == null || !scope.isActive) return
         // Accepted writes belong to the process. Only the result belongs to this screen.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val result = PlaybackCacheMaintainer.edit(app, edit)
+            val result = playback.edit(edit)
             screen.finished(edit, result)
             if (changes == null) return@launch
             val mode = screen.state.value.mode

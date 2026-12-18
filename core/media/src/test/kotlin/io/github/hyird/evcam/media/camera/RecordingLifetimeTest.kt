@@ -4,6 +4,8 @@ import io.github.hyird.evcam.media.recording.RecordingStage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -13,6 +15,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecordingLifetimeTest {
+    @Test fun replacementCannotProbeBeforeProtectionCommitsAndFailedStartIsNotAnOldDrainFailure() = runTest {
+        val lifetime = RecordingLifetime {}
+        assertTrue(lifetime.begin())
+        lifetime.retire(this, { release ->
+            release()
+            RecordingStage.PUBLISH
+        }) {
+            assertFalse(lifetime.available)
+            assertFalse(lifetime.begin())
+        }.await()
+        assertTrue(lifetime.begin())
+        val install = async(start = CoroutineStart.UNDISPATCHED) { lifetime.pauseForInstall() }
+        // The new writer never started. The previous session's failure does not belong to this install.
+        lifetime.end()
+        requireNotNull(install.await()).use { assertFalse(lifetime.begin()) }
+        assertTrue(lifetime.available)
+    }
+
     @Test fun commandsContinueWhileEncoderRetiresAndEglCanCloseBeforeTheFile() = runTest {
         val events = mutableListOf<String>()
         val lifetime = RecordingLifetime { events.add(if (it) "busy" else "idle") }

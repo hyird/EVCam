@@ -10,9 +10,9 @@
 | --- | --- | --- |
 | 启动、录制命令、屏幕和避让 | `CameraCommand`、`CameraServiceRuntime`、对应 `service/` 策略 | `CameraCommandTest`；实机测休眠、唤醒、手动停止与自动恢复交错 |
 | 车型、鱼眼、补盲和存储设置 | `domain/settings`、`platform/settings/SettingsStore.kt`、`SettingsRuntimeCoordinator` | `PreferencesTest`；分别重置单镜头、单侧和整组 |
-| 四路输入、主预览、补盲副屏 | `CameraEngine`、`CameraSlot`、`PreviewLeaseManager`、`cpp/render/` | `CaptureRateTest`、`renderer_geometry_test`；车机测 Surface 重建、横竖屏、主副屏同时显示 |
-| 录制和分段 | `CameraRecordingController`、`cpp/render/`、`cpp/recording/` | `frame_handoff_test`、`segment_writer_test`；实机检查慢编码下预览、跨段首帧、末段可播放、低空间与拔盘 |
-| 扫描、删除、缩略图和清理 | `media/playback`、`cpp/playback/` | `storage_test`；实机验证内部、公共目录和 USB |
+| 四路输入、主预览、补盲副屏 | `CameraEngine`、`PipelineConfig`、`CameraSlot`、`PreviewLeaseManager`、`cpp/render/` | `PipelineConfigTest`、`CameraMailboxTest`、`CaptureRateTest`、`NativeDiagnosticsTest`、`renderer_geometry_test`；车机测 Surface 重建、横竖屏、主副屏同时显示 |
+| 录制和分段 | `RecordingStateMachine`、`CameraRecordingController`、`cpp/media_time.h`、`cpp/render/`、`cpp/recording/` | `RecordingStateMachineTest`、`RecordingLifetimeTest`、`RecordingRotationTest`、`frame_handoff_test`、`segment_writer_test`；实机检查慢编码下预览、跨段首帧、末段可播放、低空间与拔盘 |
+| 扫描、删除、缩略图和清理 | `PlaybackRepository`、`media/playback`、`cpp/playback/` | `ThumbnailSchedulerTest`、`PlaybackMaintenanceTest`、`storage_test`；实机验证内部、公共目录和 USB |
 
 ## 模块与目录
 
@@ -21,7 +21,7 @@
 - `:core:media-api` 只放纯 Kotlin 媒体契约。`:core:runtime` 消费这些契约，负责可在 JVM 验证的服务策略和状态交付，不依赖 Android 组件。`:core:update` 负责更新校验与安装流程，安装前的录像互斥与系统操作由应用注入。
 - `:core:vehicle` 依赖 domain 和 platform，负责车机本机 VHAL gRPC 流订阅与无状态 Protobuf Wire 解码，不引入闭源 native 解码库或进程级可变全局锁。
 - `:core:media` 实现媒体契约，拥有相机、渲染、录制与回放。JNI 只在模块内使用；接口按 `camera`、`recording`、`playback` 和 `jni` 划分。C++ 实现放 `src/main/cpp/` 对应职责目录，共享头最小自包含，平台头优先留在实现文件。CMake 按职责显式列出源文件，链接为一个 `evcam_media` 动态库，不用递归 glob。
-- `:app` 是装配入口，负责 Android 组件、系统集成、服务策略和 UI。Activity 只负责视图与生命周期；UI 通过窄 Binder 接口或显式命令操作服务，不读写 native 句柄，不从日志文字推断录制状态。
+- `:app` 是装配入口，负责 Android 组件、系统集成、服务策略和 UI。设置、媒体资源（含回放仓库）和更新协调器由 `EVCamApplication` 持有，服务重建不得复制设备许可或录制互斥状态。Activity 只负责视图与生命周期；UI 通过窄 Binder 接口或显式命令操作服务，不读写 native 句柄，不从日志文字推断录制状态。
 - 同一业务只留一条路径。按依赖集、生命周期或可独立验证的职责拆分，不按行数拆分。不要引入代次前后缀、空转发类、全局可变注册表和只服务于假想扩展的工厂。移动接口时同步迁移调用方、测试、布局、混淆规则和构建清单，删除旧入口。外部协议规定的名称不属于可随意重命名的内部符号。
 
 ## 所有权和并发
@@ -31,7 +31,8 @@
 3. 各相机按当前分辨率请求可用的最高帧率，同上限优先固定档。预览由真实到帧触发，不能由录制定时器驱动。录制帧率和目标码率自动调整；编码器的 `frame-rate` 仅为码控提示。保留采集时间差，不补帧、不追赶、不提供手动速率档位。
 4. 逐帧链路只用四个 Native 所有者。`EVCamRender` 用原生 `ALooper` 独占 `AImageReader` / `AHardwareBuffer` 到帧、预览与主副屏统一 GL 矫正；`EVCamEncode` 用独立 EGL 上下文通过共享 `EGLImageKHR` 零拷贝采样原始帧、绘制预烘焙字形图集水印、交接 GPU 读围栏并交换编码面；`EVCamDrain` 独占运行中编码器的控制和排空，按 GOP 顺序交接压缩样本和格式；`EVCamMux` 独占分段、封装和写盘。前三者全程不附着 JVM。硬件帧交接有界，所有消费者的读围栏均须保护缓冲生命周期。存储拥塞在编码前限流，不丢已编码的依赖帧；预览不等编码、磁盘或 GPU 围栏。停止先断开生产者、回收编码面，再发 EOS，消费已接收的样本后结束封装。分段预备与旧段收尾各至多一个任务，不参与逐帧调度。
 5. Kotlin 使用结构化协程与共享调度器，不为业务新建线程、线程池、`HandlerThread` 或非受控 `MainScope()`。控制协程串行拥有媒体句柄；独立相机查询和开关、缩略图解码按 `MediaParallelism` 限制并发，不固定 CPU 亲和性。进程内状态同步统一走响应式 `Flow` / `StateFlow`，不用静态 Activity `WeakReference`、轮询或同进程系统广播；高频设置内存合并防抖落盘，不吞掉卸载或租约变更；资源获取和取消竞争时仍须归还句柄。锁只保护交接状态，不持锁跨 JNI 回调、文件 I/O、EGL 交换或 join。
-6. C++20 默认按值或 RAII 独占资源；非拥有参数使用引用或明确可空的指针。`JNIEnv*`、局部引用和借用的像素缓冲不得逃出有效期。系统调用失败立即保留原因；异常不得越过 C、JNI 或线程边界。媒体时间戳与超时用单调时钟，文件名和水印用墙钟。
+6. C++20 默认按值或 RAII 独占资源；非拥有参数使用引用或明确可空的指针。`JNIEnv*`、局部引用和借用的像素缓冲不得逃出有效期。系统调用失败立即保留原因；异常不得越过 C、JNI 或线程边界。媒体时间点按 `media_time.h` 区分时钟域，只有持续时间可以跨域传递；文件名和水印用墙钟。相机超时按 uptime 计算，存储和录制健康按 elapsedRealtime 计算。
+7. 相机配置从单份快照规划，异步查询返回后须复核目标。原生通知只唤醒控制协程重读状态，不携带句柄、不逐帧通知。录制决策只消费事件和显式时间；异步结果须匹配原请求或会话，释放录制许可前先移交末段保护和故障目录。分段结果由会话、段号、目的地共同标识，不能根据当前目录推断上一段的发布结果。
 
 ## 录像与发布边界
 

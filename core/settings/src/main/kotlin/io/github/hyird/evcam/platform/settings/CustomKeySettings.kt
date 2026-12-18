@@ -8,7 +8,7 @@ object CustomKeySettings {
     const val DEFAULT_BUTTON_PROP_ID = SettingsSnapshot.DEFAULT_BUTTON_PROP_ID
 
     fun configure(context: Context, enabled: Boolean, propId: Int) {
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(customKey = SettingsSnapshot.CustomKey(enabled = enabled, buttonPropId = propId))
         }
         AppLog.i("CustomKeySettings", "enabled=$enabled buttonPropId=$propId")

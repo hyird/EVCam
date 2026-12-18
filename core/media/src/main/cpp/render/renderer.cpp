@@ -228,7 +228,7 @@ bool Renderer::destroyInput(int slot, const ImageReaderHandle* expected) {
     return true;
 }
 
-std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
+std::optional<MappedNs> Renderer::latch(int slot, MonotonicNs arrivalNs) {
     ScopedTrace trace("EVCamRender::latch");
     if (!validSlot(slot)) return std::nullopt;
     auto& r = *impl_;
@@ -239,8 +239,8 @@ std::optional<int64_t> Renderer::latch(int slot, int64_t arrivalNs) {
     return timestamp;
 }
 
-int64_t Renderer::inputTimestamp(int slot) const {
-    if (!validSlot(slot) || !impl_) return 0;
+SensorNs Renderer::inputTimestamp(int slot) const {
+    if (!validSlot(slot) || !impl_) return {};
     return impl_->cameras[slot].input.sensorTimestamp();
 }
 

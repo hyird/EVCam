@@ -4,7 +4,52 @@
 
 using namespace evcam;
 
+static void controlEdgesAreCoalescedAndDoNotTrackFrameRate() {
+    RenderSnapshot snapshot;
+    RenderCounters frames;
+    OutputMasks windows;
+    frames.online = 1;
+    assert(snapshot.update(frames, windows));
+    for (int i = 0; i < 10000; ++i) {
+        ++frames.latched[0];
+        assert(!snapshot.update(frames, windows));
+    }
+    assert(snapshot.latched[0] == 10000);
+    windows.bind(OutputMasks::compositeBit);
+    assert(snapshot.update(frames, windows));
+    windows.presented(OutputMasks::compositeBit);
+    assert(snapshot.update(frames, windows));
+    windows.lost(OutputMasks::compositeBit, true);
+    assert(snapshot.update(frames, windows));
+    frames.online = 0;
+    assert(snapshot.update(frames, windows));
+
+    auto events = std::make_shared<ControlEvents>();
+    const int fd = events->subscribe();
+    assert(fd >= 0);
+    RecordingFault fault(events);
+    MuxActivity mux(fault.events());
+    events.reset();
+    uint64_t count = 0;
+    mux.segmentStarted();
+    mux.segmentStarted();
+    assert(read(fd, &count, sizeof(count)) == sizeof(count) && count == 2);
+    assert(read(fd, &count, sizeof(count)) == -1 && errno == EAGAIN);
+    fault.record(RecordingStage::Write, "disk");
+    fault.record(RecordingStage::Codec, "late");
+    assert(read(fd, &count, sizeof(count)) == sizeof(count) && count == 1);
+    assert(fault.stage() == RecordingStage::Write && fault.message() == "disk");
+    close(fd);
+    // A retired writer cannot signal a newly opened pipeline.
+    ControlEvents replacement;
+    const int next = replacement.subscribe();
+    mux.segmentStarted();
+    assert(read(next, &count, sizeof(count)) == -1 && errno == EAGAIN);
+    close(next);
+}
+
 int main() {
+    controlEdgesAreCoalescedAndDoNotTrackFrameRate();
     using namespace metrics;
     assert(compatible(version, size));
     assert(!compatible(1, size));  // Old clients cannot see a terminal render loop.

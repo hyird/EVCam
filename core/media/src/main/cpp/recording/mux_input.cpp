@@ -62,18 +62,19 @@ bool MuxInput::consume(const MuxQueue<Format>::Event& event, CodecDrain& drain) 
     const auto& entry = event.entry;
     // Dual output IDRs were already verified against the submitted GOP ledger.
     const bool idr = (entry.flags & kSyncSample) && (dual_ || startsWithIdr(entry.payload, format_.hevc));
-    const auto sample = muxer_.next(entry.ptsUs, idr);
+    const RecordingPtsUs pts{entry.ptsUs};
+    const auto sample = muxer_.next(pts, idr);
     if (!dual_ && sample.requestSync) drain.requestSync();
     if (sample.action == SegmentTimeline::Action::Skip) return true;
     ScopedTrace trace("EVCamMux::writeSample");
     if (sample.action == SegmentTimeline::Action::Start) {
         const bool rotating = muxer_.active();
         const auto started = Clock::now();
-        if (!muxer_.begin(sample.wallMs, entry.ptsUs, format_, event.bitrate, peaks_)) return false;
+        if (!muxer_.begin(sample.wallMs, pts, format_, event.bitrate, peaks_)) return false;
         if (rotating) rotationUs_.store(elapsedUsSince(started), std::memory_order_relaxed);
         peaks_ = {};
     }
-    if (!muxer_.write(sample, entry.ptsUs, idr, entry.payload, event.digest)) return false;
+    if (!muxer_.write(sample, pts, idr, entry.payload, event.digest)) return false;
     if (!dual_ && sample.syncOverdue) {
         activity_.enter(Stage::Keyframe);
         setError("Single encoder did not emit an IDR keyframe for segment rotation");

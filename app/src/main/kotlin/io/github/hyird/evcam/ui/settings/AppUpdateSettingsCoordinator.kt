@@ -19,7 +19,7 @@ import androidx.lifecycle.withResumed
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.github.hyird.evcam.R
-import io.github.hyird.evcam.media.camera.RecordingAccess
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.permissions.AdbUpdateInstaller
 import io.github.hyird.evcam.update.InstallMethod
 import io.github.hyird.evcam.update.UpdateState
@@ -39,10 +39,11 @@ internal class AppUpdateSettingsCoordinator(
 ) {
     private val updates = VersionUpdateManager(
         context = activity,
+        coordinator = activity.evcam.updates,
         scope = activity.lifecycleScope,
         acquireRecording = {
             requireForeground()
-            RecordingAccess.acquire()
+            activity.evcam.media.recording.acquire()
         },
         installByAdb = AdbUpdateInstaller(activity)::install,
         installManually = ::openInstaller,

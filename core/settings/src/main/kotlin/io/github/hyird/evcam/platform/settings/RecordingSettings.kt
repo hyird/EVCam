@@ -23,20 +23,20 @@ object RecordingSettings {
     }
 
     fun setResolution(context: Context, size: Size) {
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(recording = it.recording.copy(resolutionWidth = size.width, resolutionHeight = size.height))
         }
     }
 
     fun setCodec(context: Context, codec: RecordingCodec) {
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(recording = it.recording.copy(codec = codec))
         }
     }
 
     fun setSegmentMinutes(context: Context, value: Int) {
         require(value in segmentMinuteOptions)
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(recording = it.recording.copy(segmentMinutes = value))
         }
     }

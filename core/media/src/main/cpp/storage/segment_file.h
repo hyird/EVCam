@@ -1,9 +1,11 @@
 #pragma once
 
 #include "file_publication.h"
+#include "storage.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace evcam::writer {
@@ -38,6 +40,7 @@ public:
     // The muxer is stopped, flushed and independently validated by the caller.
     // An installed but unconfirmed target keeps its path and journal for recovery.
     Publication publish();
+    const PlaybackIdentity* publishedIdentity() const { return published_ ? &*published_ : nullptr; }
 
 private:
     Publication publishExclusive(int dir, size_t base, std::string& target);
@@ -49,6 +52,7 @@ private:
     bool preallocated_ = false;
     off_t flushedEnd_ = 0, hintedEnd_ = 0;
     struct stat identity_{};
+    std::optional<PlaybackIdentity> published_;
     std::string stem_, staging_, index_, path_;
 };
 

@@ -5,89 +5,115 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.util.Size
+import io.github.hyird.evcam.domain.camera.CameraSpec
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.platform.concurrent.MediaParallelism
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.RecordingConfig
-import io.github.hyird.evcam.platform.settings.RecordingSettings
-import io.github.hyird.evcam.platform.settings.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-object CameraDeviceCapabilities {
-    private const val TAG = "CameraCapabilities"
+private const val TAG = "CameraCapabilities"
 
-    suspend fun resolveRecordingConfig(
-        context: Context,
-        settings: SettingsSnapshot.Recording = SettingsRepository.recordingSettings(context),
-        available: List<Size>? = null,
-    ): RecordingConfig {
-        val sizes = when {
-            settings.hasExplicitResolution -> emptyList()
-            available != null -> available
-            else -> loadSupportedSizes(context)
-        }
-        return RecordingSettings.resolveConfig(settings, sizes)
+internal class CameraLayout(
+    val specs: List<CameraSpec>,
+    val sources: Map<String, CameraSource>,
+    val supportedSizes: List<Size>?,
+)
+
+object CameraDeviceCapabilities {
+    /** The settings screen can query without starting or borrowing a service pipeline. */
+    suspend fun loadSupportedSizes(context: Context, vehicle: SettingsSnapshot.Vehicle): List<Size> {
+        val manager = requireNotNull(context.applicationContext.getSystemService(CameraManager::class.java))
+        return layout(manager, vehicle, automatic = true).supportedSizes.orEmpty()
     }
 
-    suspend fun loadSupportedSizes(
-        context: Context,
-        vehicle: SettingsSnapshot.Vehicle = SettingsRepository.vehicleConfig(context),
-    ): List<Size> = withContext(MediaParallelism.cameraIo) {
-        val app = context.applicationContext
-        val manager = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val available = runCatching { manager.cameraIdList }.getOrElse {
-            AppLog.e(TAG, "read cameraIdList failed", it)
-            return@withContext emptyList()
+    internal suspend fun layout(
+        manager: CameraManager,
+        vehicle: SettingsSnapshot.Vehicle,
+        automatic: Boolean,
+        previous: CameraLayout? = null,
+    ): CameraLayout = withContext(MediaParallelism.cameraIo) {
+        // The layout and the automatic-size vote must see exactly the same list of devices.
+        val ids = if (automatic || vehicle.detectFourCameraLayout) cameraIds(manager) else emptyArray()
+        val specs = cameraSpecs(vehicle.mappingFor(ids))
+        val sources = buildMap {
+            for (spec in specs) getOrPut(spec.cameraId) {
+                previous?.sources?.get(spec.cameraId) ?: CameraSource(spec.cameraId)
+            }
         }
-        val mapping = vehicle.mappingFor(available)
-        val ids = with(mapping) { setOf(front, back, left, right).intersect(available.asList()) }
-        val support = mutableMapOf<Size, Int>()
-        val outputsById = ids.map { id -> async { sizesForCamera(manager, id) } }.awaitAll()
-        for (outputs in outputsById) {
-            for (size in outputs) {
+        val sizes = if (automatic) {
+            val votes = sources.mapNotNull { (id, source) ->
+                if (id in ids) async { source.sizes(manager) } else null
+            }.awaitAll()
+            val support = mutableMapOf<Size, Int>()
+            for (outputs in votes) for (size in outputs) {
                 if (size.width > 0 && size.height > 0) support[size] = (support[size] ?: 0) + 1
             }
-        }
-        support.keys.sortedWith(
-            compareByDescending<Size> { support.getValue(it) }
-                .thenByDescending { it.width.toLong() * it.height }
-                .thenByDescending { it.width },
-        )
+            support.keys.sortedWith(
+                compareByDescending<Size> { support.getValue(it) }
+                    .thenByDescending { it.width.toLong() * it.height }
+                    .thenByDescending { it.width },
+            )
+        } else null
+        CameraLayout(specs, sources, sizes)
     }
 
-    internal fun inputs(
-        manager: CameraManager, cameraId: String, size: Size, timedOut: CaptureFormat?,
-    ): List<CapturePlan> {
-        val camera = manager.getCameraCharacteristics(cameraId)
-        val map = camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+    private fun cameraIds(manager: CameraManager): Array<out String> = try {
+        manager.cameraIdList
+    } catch (error: CameraAccessException) {
+        AppLog.e(TAG, "read cameraIdList failed", error)
+        emptyArray()
+    } catch (error: RuntimeException) {
+        AppLog.e(TAG, "read cameraIdList failed", error)
+        emptyArray()
+    }
+}
+
+/** One successful characteristics query per physical ID, shared by size selection and input opens.
+ * Explicit resolutions skip discovery and load on first open. A failed query is retryable. */
+internal class CameraSource(private val id: String) {
+    private val query = Mutex()
+    private var cached: Streams? = null
+
+    private class Streams(camera: CameraCharacteristics) {
+        val map = camera.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val ranges = camera.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        return capturePlans(cameraId, size.width, size.height, ranges, { it.lower }, { it.upper }, timedOut) { format ->
-            if (map.getOutputSizes(format.code)?.contains(size) != true) return@capturePlans null
-            try {
-                map.getOutputMinFrameDuration(format.code, size)
-            } catch (error: IllegalArgumentException) {
-                AppLog.w(TAG, "No frame duration for camera=$cameraId size=$size format=$format", error)
-                0L
-            }
-        }
+        val outputs = CaptureFormat.entries.map { map?.getOutputSizes(it.code) }
     }
 
-    private fun sizesForCamera(manager: CameraManager, id: String): Set<Size> = try {
-        val map = manager.getCameraCharacteristics(id)
-            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+    private suspend fun streams(manager: CameraManager) = query.withLock {
+        cached ?: Streams(manager.getCameraCharacteristics(id)).also { cached = it }
+    }
+
+    suspend fun sizes(manager: CameraManager): Set<Size> = try {
+        val streams = streams(manager)
         // A size advertised in both formats counts once for this camera.
-        buildSet {
-            if (map != null) for (format in CaptureFormat.entries) {
-                map.getOutputSizes(format.code)?.let { addAll(it) }
-            }
-        }
+        buildSet { for (sizes in streams.outputs) if (sizes != null) addAll(sizes) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (error: CameraAccessException) {
         AppLog.e(TAG, "read supported sizes failed camera=$id", error)
         emptySet()
     } catch (error: RuntimeException) {
         AppLog.e(TAG, "read supported sizes failed camera=$id", error)
         emptySet()
+    }
+
+    suspend fun inputs(manager: CameraManager, size: Size, timedOut: CaptureFormat?): List<CapturePlan> {
+        val streams = streams(manager)
+        val map = streams.map ?: return emptyList()
+        return capturePlans(id, size.width, size.height, streams.ranges, { it.lower }, { it.upper }, timedOut) { format ->
+            if (streams.outputs[format.ordinal]?.contains(size) != true) return@capturePlans null
+            try {
+                map.getOutputMinFrameDuration(format.code, size)
+            } catch (error: IllegalArgumentException) {
+                AppLog.w(TAG, "No frame duration for camera=$id size=$size format=$format", error)
+                0L
+            }
+        }
     }
 }

@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,9 +31,26 @@ sealed interface UpdateState {
 
 enum class InstallMethod { ADB, MANUAL }
 
+/** One application can have overlapping settings activities, even while a cancelled worker unwinds. */
+class UpdateCoordinator {
+    // Downloads and verification can target the same APK across pages.
+    internal val io = Dispatchers.IO.limitedParallelism(1)
+    private val installation = Semaphore(1)
+
+    internal inline fun tryInstall(install: () -> UpdateState): UpdateState {
+        if (!installation.tryAcquire()) return UpdateState.Notice("已有更新正在安装")
+        return try {
+            install()
+        } finally {
+            installation.release()
+        }
+    }
+}
+
 /** Main-thread owner. Dialog actions carry the offer they were rendered from, never an arbitrary file. */
 class VersionUpdateManager internal constructor(
     private val operations: UpdateOperations,
+    private val coordinator: UpdateCoordinator,
     private val scope: CoroutineScope,
     private val acquireRecording: suspend () -> AutoCloseable?,
     private val installByAdb: suspend (File, AppRelease, (String) -> Unit) -> Boolean,
@@ -41,11 +59,12 @@ class VersionUpdateManager internal constructor(
     /** installManually must suspend until the installer returns, not just until launch. */
     constructor(
         context: Context,
+        coordinator: UpdateCoordinator,
         scope: CoroutineScope,
         acquireRecording: suspend () -> AutoCloseable?,
         installByAdb: suspend (File, AppRelease, (String) -> Unit) -> Boolean,
         installManually: suspend (File) -> Unit,
-    ) : this(AndroidUpdateOperations(context), scope, acquireRecording, installByAdb, installManually)
+    ) : this(AndroidUpdateOperations(context, coordinator.io), coordinator, scope, acquireRecording, installByAdb, installManually)
 
     val versionName: String get() = operations.versionName
     private val current = MutableStateFlow<UpdateState>(UpdateState.Idle)
@@ -90,11 +109,10 @@ class VersionUpdateManager internal constructor(
     fun install(ready: UpdateState.Ready, method: InstallMethod) {
         if (current.value !== ready) return
         submit(UpdateState.Preparing) {
-            if (!installation.tryAcquire()) return@submit UpdateState.Notice("已有更新正在安装")
-            try {
+            coordinator.tryInstall {
                 operations.verify(ready.apk, ready.release)
                 ensureActive()
-                val lease = acquireRecording() ?: return@submit UpdateState.Notice("录像收尾失败，已中止安装")
+                val lease = acquireRecording() ?: return@tryInstall UpdateState.Notice("录像收尾失败，已中止安装")
                 lease.use {
                     ensureActive()
                     when (method) {
@@ -106,8 +124,6 @@ class VersionUpdateManager internal constructor(
                         }
                     }
                 }
-            } finally {
-                installation.release()
             }
         }
     }
@@ -155,10 +171,5 @@ class VersionUpdateManager internal constructor(
         active = task
         current.value = initial
         task.start()
-    }
-
-    private companion object {
-        // Different settings activities can overlap, including while an old ADB worker unwinds.
-        val installation = Semaphore(1)
     }
 }

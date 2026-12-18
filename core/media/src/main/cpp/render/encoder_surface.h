@@ -38,7 +38,8 @@ public:
     int64_t gopWaitUs() const { return gopWaitUs_.load(); }
 
     // Producer only. Pure pointer handoff: zero GL calls, zero waits, zero allocations.
-    bool offer(const Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer, int64_t& dropped);
+    bool offer(const Renderer& renderer, std::optional<RecordingPtsNs> ptsNs, const SegmentWriter& writer,
+               int64_t& dropped);
 
 private:
     using Frames = FrameHandoff<CapturedInputs>;
@@ -69,7 +70,7 @@ private:
     int extraFrames_ = 0;
     std::atomic<int64_t> presented_{0}, skipped_{0}, ispRejected_{0};
     std::atomic<int64_t> gopRejected_{0}, backlogRejected_{0}, gopWaitUs_{0};
-    int64_t blockedSinceNs_ = -1;
+    RecordingPtsNs blockedSinceNs_{-1};
     TimingWindow presentTiming_;
     GpuTiming gpuTiming_;
     int64_t swapMaxUs_ = 0, fenceMaxUs_ = 0, cpuSyncWaits_ = 0;

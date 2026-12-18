@@ -1,5 +1,6 @@
 package io.github.hyird.evcam.platform.settings
 
+import android.app.Application
 import android.content.Context
 import android.system.ErrnoException
 import android.system.Os
@@ -9,10 +10,10 @@ import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.platform.log.AppLog
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -20,64 +21,72 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
-/** One process, one cold read and one disk owner. All edits publish immediately in memory. */
-object SettingsStore {
-    private const val TAG = "SettingsStore"
-    private const val FILE_NAME = "evcam-settings.bin"
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var loading: Deferred<SettingsWriter>? = null
-    @Volatile private var instance: SettingsWriter? = null
+interface SettingsOwner {
+    val settings: SettingsStore
+}
 
-    @Synchronized
-    private fun load(context: Context): Deferred<SettingsWriter> {
-        loading?.let { return it }
-        val app = context.applicationContext
-        return scope.async {
-            val atomic by lazy(LazyThreadSafetyMode.NONE) { AtomicFile(File(app.filesDir, FILE_NAME)) }
-            val initial = SettingsCodec.load {
-                val file = atomic.baseFile
-                if (file.parentFile?.isDirectory != true) throw IOException("Settings directory unavailable")
-                // exists() also reports false on access errors. Let AtomicFile recover its backup.
-                if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                    Files.notExists(File(file.path + ".bak").toPath(), LinkOption.NOFOLLOW_LINKS)
-                ) null else atomic.openRead().buffered()
-            }
-            val writer = SettingsWriter(scope, initial) { record -> persist(atomic, record) }
-            scope.launch {
-                writer.persistence.collect { status ->
-                    status.failure?.let { AppLog.e(TAG, "Automatic restart blocked: ${it.message}", it) }
-                }
-            }
-            instance = writer
-            writer
-        }.also { loading = it }
+val Context.settingsStore: SettingsStore
+    get() = (applicationContext as SettingsOwner).settings
+
+/** Construction starts one cold read. No component or UI waiter owns the read or the disk writer. */
+class SettingsStore internal constructor(
+    scope: CoroutineScope,
+    open: () -> InputStream?,
+    persist: suspend (SettingsRecord) -> Unit,
+    reportFailure: (SettingsFailure) -> Unit,
+) {
+    constructor(app: Application) : this(SettingsFile(app))
+
+    private constructor(file: SettingsFile) : this(
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        open = file::open,
+        persist = file::persist,
+        reportFailure = { AppLog.e("SettingsStore", "Automatic restart blocked: ${it.message}", it) },
+    )
+
+    @Volatile private var loaded: SettingsWriter? = null
+    private val loading = scope.async {
+        val writer = SettingsWriter(scope, SettingsCodec.load(open), persist)
+        scope.launch {
+            writer.persistence.collect { status -> status.failure?.let(reportFailure) }
+        }
+        loaded = writer
+        writer
     }
 
-    suspend fun initialize(context: Context) {
-        load(context).await()
+    suspend fun initialize() {
+        loading.await()
     }
 
-    // Synchronous component callbacks must not see provisional defaults before the cold read.
-    private fun writer(context: Context): SettingsWriter =
-        instance ?: runBlocking { load(context).await() }
+    // Synchronous Android callbacks racing startup must wait for the same read, never use provisional defaults.
+    private val writer: SettingsWriter
+        get() = loaded ?: runBlocking { loading.await() }
 
-    fun flow(context: Context): StateFlow<SettingsSnapshot.All> = writer(context).flow
+    val flow: StateFlow<SettingsSnapshot.All> get() = writer.flow
+    val current: SettingsSnapshot.All get() = flow.value
+    val persistence: StateFlow<SettingsPersistence> get() = writer.persistence
 
-    fun current(context: Context): SettingsSnapshot.All = flow(context).value
+    fun update(transform: (SettingsSnapshot.All) -> SettingsSnapshot.All): SettingsSnapshot.All =
+        writer.update(transform)
 
-    fun persistence(context: Context): StateFlow<SettingsPersistence> = writer(context).persistence
+    fun commit(transform: (SettingsSnapshot.All) -> SettingsSnapshot.All): SettingsCommit =
+        writer.commit(transform)
+}
 
-    fun update(
-        context: Context,
-        transform: (SettingsSnapshot.All) -> SettingsSnapshot.All,
-    ): SettingsSnapshot.All = writer(context).update(transform)
+private class SettingsFile(app: Application) {
+    // Resolve filesDir on the reader's IO thread, within SettingsCodec's protected read.
+    private val atomic by lazy(LazyThreadSafetyMode.NONE) { AtomicFile(File(app.filesDir, "evcam-settings.bin")) }
 
-    fun commit(
-        context: Context,
-        transform: (SettingsSnapshot.All) -> SettingsSnapshot.All,
-    ): SettingsCommit = writer(context).commit(transform)
+    fun open(): InputStream? {
+        val file = atomic.baseFile
+        if (file.parentFile?.isDirectory != true) throw IOException("Settings directory unavailable")
+        // exists() also reports false on access errors. Let AtomicFile recover its backup.
+        return if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            Files.notExists(File(file.path + ".bak").toPath(), LinkOption.NOFOLLOW_LINKS)
+        ) null else atomic.openRead().buffered()
+    }
 
-    private fun persist(atomic: AtomicFile, record: SettingsRecord) {
+    fun persist(record: SettingsRecord) {
         val stream = atomic.startWrite()
         var finished = false
         try {

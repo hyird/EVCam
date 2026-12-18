@@ -22,7 +22,7 @@ object BlindSpotSettings {
     const val MAX_CORRECTION_ROTATION = 360.0f
 
     fun configureSignal(context: Context, enabled: Boolean, propId: Int) {
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(blindSpot = it.blindSpot.copy(enabled = enabled, turnSignalPropId = propId))
         }
         AppLog.i("BlindSpotSettings", "enabled=$enabled turnSignalPropId=$propId")
@@ -30,21 +30,21 @@ object BlindSpotSettings {
 
     fun setWindowMode(context: Context, mode: String) {
         val normalized = if (mode == WINDOW_MODE_FLOATING_OVERLAY) mode else WINDOW_MODE_SYSTEM_SMALL_WINDOW
-        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(windowMode = normalized)) }
+        context.settingsStore.update { it.copy(blindSpot = it.blindSpot.copy(windowMode = normalized)) }
         AppLog.i("BlindSpotSettings", "windowMode=$normalized")
     }
 
     fun setCorrectionEnabled(context: Context, enabled: Boolean) {
-        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(correctionEnabled = enabled)) }
+        context.settingsStore.update { it.copy(blindSpot = it.blindSpot.copy(correctionEnabled = enabled)) }
     }
 
     fun setOverlayBounds(context: Context, side: String, x: Int, y: Int, width: Int, height: Int) {
         val bounds = SettingsSnapshot.BlindSpotOverlay(x, y, width, height)
-        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.withOverlay(side, bounds)) }
+        context.settingsStore.update { it.copy(blindSpot = it.blindSpot.withOverlay(side, bounds)) }
     }
 
     fun updateCorrection(context: Context, side: String, transform: (BlindSpotCorrection) -> BlindSpotCorrection) {
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             val next = sanitize(transform(it.blindSpot.correctionFor(side)))
             it.copy(blindSpot = it.blindSpot.withCorrection(side, next))
         }
@@ -63,18 +63,18 @@ object BlindSpotSettings {
 
     fun setHideDelaySeconds(context: Context, seconds: Int) {
         val clamped = seconds.coerceIn(MIN_HIDE_DELAY_SECONDS, MAX_HIDE_DELAY_SECONDS)
-        SettingsStore.update(context) { it.copy(blindSpot = it.blindSpot.copy(hideDelaySeconds = clamped)) }
+        context.settingsStore.update { it.copy(blindSpot = it.blindSpot.copy(hideDelaySeconds = clamped)) }
     }
 
     fun setSecondaryDisplayRotation(context: Context, rotation: Int) {
         val normalized = Math.floorMod(rotation, 360)
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = it.blindSpot.secondaryDisplay.copy(rotation = normalized)))
         }
     }
 
     fun setSecondaryDisplayBorderEnabled(context: Context, enabled: Boolean) {
-        SettingsStore.update(context) {
+        context.settingsStore.update {
             it.copy(blindSpot = it.blindSpot.copy(secondaryDisplay = it.blindSpot.secondaryDisplay.copy(showBorder = enabled)))
         }
     }

@@ -1,8 +1,8 @@
 package io.github.hyird.evcam.service.keepalive
 
 import android.content.Context
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.platform.settings.SettingsFailure
-import io.github.hyird.evcam.platform.settings.SettingsStore
 import io.github.hyird.evcam.service.CameraForegroundService
 import java.time.Instant
 import java.time.ZoneId
@@ -55,7 +55,7 @@ object KeepAliveStatus {
         fun time(ms: Long): String =
             if (ms == 0L) "无" else format.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
 
-        val issue = when (SettingsStore.persistence(context).value.failure) {
+        val issue = when (context.evcam.settings.persistence.value.failure) {
             is SettingsFailure.Corrupt -> "设置已损坏，已保留原文件"
             is SettingsFailure.NewerVersion -> "设置来自更高版本，已保留原文件"
             is SettingsFailure.Read -> "设置读取失败，已保留原文件"

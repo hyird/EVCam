@@ -3,7 +3,6 @@ package io.github.hyird.evcam.ui.settings
 import android.app.Application
 import android.util.Size
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import io.github.hyird.evcam.domain.camera.CameraCommand.Side
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.RecordingCodec
@@ -14,14 +13,12 @@ import io.github.hyird.evcam.platform.settings.BlindSpotSettings
 import io.github.hyird.evcam.platform.settings.CustomKeySettings
 import io.github.hyird.evcam.platform.settings.RecordingConfig
 import io.github.hyird.evcam.platform.settings.RecordingSettings
-import io.github.hyird.evcam.platform.settings.SettingsRepository
-import io.github.hyird.evcam.platform.settings.SettingsStore
 import io.github.hyird.evcam.platform.settings.StartupSettings
 import io.github.hyird.evcam.platform.settings.StorageCleanupSettings
 import io.github.hyird.evcam.platform.settings.VehicleModelSettings
+import io.github.hyird.evcam.platform.settings.settingsStore
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -34,20 +31,17 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 
 internal class SettingsViewModel(private val app: Application) : AndroidViewModel(app) {
-    // A cold store read may touch disk. Only the store owns mutable settings, including during rotation.
-    private val store = viewModelScope.async {
-        SettingsStore.initialize(app)
-        SettingsRepository.flow(app)
+    private val store = app.settingsStore
+    private val snapshots = flow {
+        awaitReady()
+        emitAll(store.flow)
     }
-    private val snapshots = flow { emitAll(store.await()) }
     val persistence = flow {
         awaitReady()
-        emitAll(SettingsStore.persistence(app))
+        emitAll(store.persistence)
     }
 
-    suspend fun awaitReady() {
-        store.await()
-    }
+    suspend fun awaitReady() = store.initialize()
 
     private fun <T> section(read: (SettingsSnapshot.All) -> T) = snapshots.map { read(it) }.distinctUntilChanged()
 
@@ -103,7 +97,7 @@ internal class SettingsViewModel(private val app: Application) : AndroidViewMode
     }
 
     fun resetCorrection(side: Side? = null) {
-        SettingsStore.update(app) {
+        store.update {
             val next = if (side == null) it.blindSpot.resetAllCorrections() else it.blindSpot.resetCorrection(side.position)
             it.copy(blindSpot = next)
         }

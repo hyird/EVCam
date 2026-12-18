@@ -1,6 +1,6 @@
 #pragma once
 
-#include "recording_health.h"
+#include "segment_transaction.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +19,7 @@ struct RecordingConfig {
     int64_t segmentDurationMs, startWallMs, reservedBytes;
     std::string codecName;
     bool hevc, dual, cbr = false;
+    int64_t sessionId = 0;
 };
 
 struct SegmentOptions {
@@ -33,7 +34,7 @@ public:
     static constexpr int kThumbnailWidth = 320;
     static constexpr int kThumbnailHeight = 180;
     static constexpr std::size_t kThumbnailBytes = kThumbnailWidth * kThumbnailHeight * 4;
-    using Finalized = std::function<void(const std::string&, const std::vector<uint8_t>&)>;
+    using Finalized = std::function<void(const SegmentTransaction&, const PublishedSegment*)>;
 
     static std::unique_ptr<SegmentWriter> start(const RecordingConfig& config, Finalized finalized,
                                                 const std::shared_ptr<RecordingFault>& fault);

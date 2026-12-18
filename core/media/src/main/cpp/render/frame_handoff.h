@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media_time.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -12,8 +14,9 @@ namespace evcam {
 // progresses. Allow probes for codecs that buffer or discard inputs internally.
 class CodecBacklog {
 public:
-    bool admit(int64_t ptsNs, int64_t presented, int64_t dequeued, int extraFrames = 0) {
-        if (presented - dequeued >= 3 + extraFrames && dequeued == lastDequeued_ && ptsNs - lastNs_ < 250'000'000)
+    bool admit(RecordingPtsNs ptsNs, int64_t presented, int64_t dequeued, int extraFrames = 0) {
+        if (presented - dequeued >= 3 + extraFrames && dequeued == lastDequeued_ &&
+            ptsNs - lastNs_ < std::chrono::milliseconds{250})
             return false;
         lastDequeued_ = dequeued;
         lastNs_ = ptsNs;
@@ -21,7 +24,8 @@ public:
     }
 
 private:
-    int64_t lastDequeued_ = 0, lastNs_ = 0;
+    int64_t lastDequeued_ = 0;
+    RecordingPtsNs lastNs_{};
 };
 
 // Bounds fallback CPU fence retention to at most one in-flight draw so TBDR
@@ -59,7 +63,7 @@ template<class Image>
 class FrameHandoff {
 public:
     struct Frame {
-        int64_t ptsNs = 0;
+        RecordingPtsNs ptsNs{};
         Image image{};
     };
     struct Selection {
@@ -69,7 +73,7 @@ public:
 
     // Producer only. If completion races the wake request, either Encode
     // observes kDeferred or our CAS observes the free slot. No lost wakeups.
-    Selection select(std::optional<int64_t> inputNs) {
+    Selection select(std::optional<RecordingPtsNs> inputNs) {
         const bool replaced = inputNs && pending_;
         if (inputNs) pending_ = inputNs;
         if (!pending_) return {};
@@ -77,7 +81,7 @@ public:
         if (state == kBusy && state_.compare_exchange_strong(state, kBusy | kDeferred))
             return {nullptr, replaced};
         if (state != 0) return {nullptr, replaced};
-        frame_.ptsNs = std::max(lastNs_ + 1000, *pending_);
+        frame_.ptsNs = std::max(lastNs_ + kMinStep, *pending_);
         pending_.reset();
         return {&frame_, replaced};
     }
@@ -120,8 +124,9 @@ private:
     static_assert(std::atomic<int>::is_always_lock_free);
     std::atomic<int> state_{0};
     Frame frame_;
-    int64_t lastNs_ = -1000;
-    std::optional<int64_t> pending_;
+    static constexpr std::chrono::microseconds kMinStep{1};
+    RecordingPtsNs lastNs_{-kMinStep};
+    std::optional<RecordingPtsNs> pending_;
 };
 
 }  // namespace evcam

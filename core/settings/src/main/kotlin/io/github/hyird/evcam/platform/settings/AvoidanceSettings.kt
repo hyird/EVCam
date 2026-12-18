@@ -15,7 +15,7 @@ object AvoidanceSettings {
     data class AvoidanceTarget(val value: String, val label: String)
 
     fun setBehaviorEnabled(context: Context, behavior: Int, enabled: Boolean) {
-        SettingsStore.update(context) { current ->
+        context.settingsStore.update { current ->
             val oldMask = current.avoidance.behaviorMask
             val nextMask = if (enabled) oldMask or behavior else oldMask and behavior.inv()
             current.copy(avoidance = current.avoidance.copy(behaviorMask = nextMask))
@@ -24,7 +24,7 @@ object AvoidanceSettings {
     }
 
     fun setTargetEnabled(context: Context, target: AvoidanceTarget, enabled: Boolean) {
-        SettingsStore.update(context) { current ->
+        context.settingsStore.update { current ->
             val oldSet = current.avoidance.targets.toSet()
             val nextTargets = defaultTargets.mapNotNull { candidate ->
                 val keep = if (candidate.value == target.value) enabled else candidate.value in oldSet

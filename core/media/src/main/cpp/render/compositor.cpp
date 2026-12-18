@@ -67,8 +67,9 @@ bool Compositor::configure(const Scene& scene) {
 }
 
 void Compositor::signal(const ImageReaderHandle& source) {
-    const int64_t arrival = monotonicNs();
-    source.timing->reader.record(arrival, arrival);
+    const MonotonicNs arrival = Clock::now();
+    const auto ticks = arrival.time_since_epoch().count();
+    source.timing->reader.record(ticks, ticks);
     std::scoped_lock lock(mutex_);
     if (!channel_.ready() || source.compositor.load(std::memory_order_acquire) != this) return;
     if (!pending_.queue(source.slot, arrival)) {
@@ -81,13 +82,13 @@ void Compositor::signal(const ImageReaderHandle& source) {
         return;  // The first callback already scheduled this input.
     }
     const bool singlePreview = (published_.previewMask() & pending_.dirty) != 0;
-    const int64_t coalesceWindowNs = singlePreview
+    const auto coalesceWindowNs = singlePreview
         ? ArrivalCoalescer::kWindowNs
         : (published_.hasComposite() ? ArrivalCoalescer::kCompositeWindowNs : ArrivalCoalescer::kBackgroundWindowNs);
     const int leader = singlePreview ? -1 : publishedLeader_;
     if (const auto waitUntil = coalescer_.deadlineNs(
             pending_.dirty, published_.online, pending_.firstNs, arrival, coalesceWindowNs, leader)) {
-        coalesceDeadline_ = Clock::time_point(std::chrono::nanoseconds(*waitUntil));
+        coalesceDeadline_ = *waitUntil;
         loop_->arm(std::min(inputDeadline_, coalesceDeadline_), true);
         return;
     }
@@ -134,7 +135,7 @@ void Compositor::destroyInput(int slot, const ImageReaderHandle* expected) {
 int64_t Compositor::inputTimestamp(int slot) {
     if (slot < 0 || slot >= kCameraCount) return 0;
     std::scoped_lock lock(mutex_);
-    return renderer_ ? renderer_->inputTimestamp(slot) : 0;
+    return renderer_ ? renderer_->inputTimestamp(slot).count() : 0;
 }
 
 Metrics Compositor::snapshot() {
@@ -159,10 +160,12 @@ Metrics Compositor::snapshot() {
         result.writer = writer_->progress();
         if (result.writer.lastWrittenPtsUs >= 0) {
             // Compare the same capture clock. A silent camera must not accumulate lag.
-            result.writeLagMs = std::max<int64_t>(0, result.captureUs - result.writer.lastWrittenPtsUs) / 1000;
+            const auto lag = RecordingPtsUs{result.captureUs} - RecordingPtsUs{result.writer.lastWrittenPtsUs};
+            result.writeLagMs = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(lag).count());
         }
     }
     if (fault_) result.fault = fault_->stage();
+    if (result.fault != RecordingStage::None) result.recording = false;
     return result;
 }
 
@@ -191,8 +194,8 @@ RecordingStage Compositor::startRecording(const RecordingConfig& config, Waterma
         setError("Already recording");
         return RecordingStage::Capture;
     }
-    fault_ = std::make_shared<RecordingFault>();
-    const auto start = monotonicNs();
+    fault_ = std::make_shared<RecordingFault>(events_);
+    const MonotonicNs start = Clock::now();
     // The encoder worker borrows the writer, including during startup unwind.
     std::unique_ptr<SegmentWriter> writer;
     std::unique_ptr<EncoderSurface> encoder;
@@ -230,7 +233,7 @@ RecordingStage Compositor::startRecording(const RecordingConfig& config, Waterma
         relayError(fault_->message());
         return fault_->stage();
     }
-    const auto startupMs = (monotonicNs() - start) / 1'000'000;
+    const auto startupMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
     logInfo("Recording pipeline started: %dx%d hevc=%d dual=%d cbr=%d bitrate=%d hint=%d elapsed=%lldms",
             config.width, config.height, config.hevc ? 1 : 0, config.dual ? 1 : 0, config.cbr ? 1 : 0,
             config.bitrate, config.rateHint, static_cast<long long>(startupMs));
@@ -313,6 +316,7 @@ void Compositor::run() {
     if (!channel_.stopping()) {
         terminalError_ = lastError();
         published_.terminate();
+        events_->notify();
         if (writer_) writer_->fault().record(RecordingStage::Capture, terminalError_);
     }
     // The control owner closes only after joinEncoder and releaseEncoder.
@@ -329,7 +333,7 @@ bool Compositor::dispatch(Renderer& renderer) {
         const bool result = request->command(renderer);
         lock.lock();
         redraw = request->redraw && result;
-        published_ = {counters_, renderer.outputs()};
+        if (published_.update(counters_, renderer.outputs())) events_->notify();
         channel_.complete(result, result ? std::string{} : lastError());
     }
     const auto now = Clock::now();
@@ -349,7 +353,7 @@ bool Compositor::dispatch(Renderer& renderer) {
         }
         if (!counters_.online) coalescer_ = {};
         if (counters_.composite != published_.composite) lastPreview_ = now;
-        published_ = {counters_, renderer.outputs()};
+        if (published_.update(counters_, renderer.outputs())) events_->notify();
         publishedLeader_ = counters_.online ? mosaic_.leader() : -1;
     }
     const bool coalescing = pending_.dirty && coalesceDeadline_ > Clock::time_point::min();
@@ -406,13 +410,13 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
     if (counters_.recording && (writer_->failed() || encoder_->failed())) counters_.recording = false;
     if (counters_.recording && online) {
         ScopedTrace offerTrace("EVCamRender::offer");
-        std::optional<int64_t> input;
+        std::optional<RecordingPtsNs> input;
         if (captureNs) {
             const int slot = mosaic_.leader();
             input = recordingClock_.advance(slot, renderer.inputTimestamp(slot), *captureNs);
         }
         if (input) {
-            counters_.captureUs = *input / 1000;
+            counters_.captureUs = recordingUs(*input).count();
             ++counters_.requested;
             ++tickStats_.requests;
         }

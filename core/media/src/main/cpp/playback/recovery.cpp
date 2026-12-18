@@ -66,10 +66,10 @@ struct Remux {
         return track >= 0 && AMediaMuxer_start(muxer.get()) == AMEDIA_OK;
     }
 
-    bool write(const uint8_t* bytes, size_t size, int64_t ptsUs, bool sync) {
+    bool write(const uint8_t* bytes, size_t size, SegmentPtsUs ptsUs, bool sync) {
         AMediaCodecBufferInfo info{};
         info.size = static_cast<int32_t>(size);
-        info.presentationTimeUs = clock.next(ptsUs);
+        info.presentationTimeUs = clock.next(ptsUs).count();
         info.flags = sync ? kSync : 0;
         return AMediaMuxer_writeSampleData(muxer.get(), track, bytes, &info) == AMEDIA_OK;
     }
@@ -102,13 +102,13 @@ std::optional<Extracted> extract(int source, off_t size, uint32_t expected, int 
     if (Pause::active() || !videoFormat(format.get()) || (output >= 0 && !remux.start(output, format.get()))) return {};
     recovery::SampleBuffer buffer;
     Extracted result;
-    int64_t latestUs = -1;
+    SegmentPtsUs latestUs{-1};
     while (result.count < expected) {
         if (Pause::active()) return {};
         const auto bytes = AMediaExtractor_getSampleSize(reader.get());
-        const auto pts = AMediaExtractor_getSampleTime(reader.get());
+        const SegmentPtsUs pts{AMediaExtractor_getSampleTime(reader.get())};
         const auto flags = AMediaExtractor_getSampleFlags(reader.get());
-        if (bytes <= 0 || pts < 0 || flags == UINT32_MAX) return {};
+        if (bytes <= 0 || pts < SegmentPtsUs{} || flags == UINT32_MAX) return {};
         const bool sync = flags & kSync;
         if (latestUs - pts > writer::kMuxAdjustmentUs || (!result.count && !sync) ||
             (flags & AMEDIAEXTRACTOR_SAMPLE_FLAG_ENCRYPTED)) break;
@@ -146,7 +146,7 @@ uint32_t replayIndex(const StagedVideo& file, const mp4::Layout& layout, int ind
     const auto count = recovery::replaySamples(file.source, layout, index,
         [&](const uint8_t* bytes, const writer::RecoverySample& sample) {
             if (!remux.muxer && !remux.start(output, format.get())) return false;
-            return remux.write(bytes, sample.size, sample.ptsUs, sample.sync);
+            return remux.write(bytes, sample.size, SegmentPtsUs{sample.ptsUs}, sample.sync);
         });
     return count && remux.finish() ? count : 0;
 }

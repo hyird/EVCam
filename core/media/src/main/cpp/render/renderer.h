@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media_time.h"
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -76,8 +78,8 @@ public:
     void configure(const std::shared_ptr<const LensPlan>& lenses);
     bool bindInput(int slot, std::shared_ptr<ImageReaderHandle> input);
     bool destroyInput(int slot, const ImageReaderHandle* expected = nullptr);
-    std::optional<int64_t> latch(int slot, int64_t arrivalNs);
-    int64_t inputTimestamp(int slot) const;
+    std::optional<MappedNs> latch(int slot, MonotonicNs arrivalNs);
+    SensorNs inputTimestamp(int slot) const;
 
     // Windows are borrowed. Detach with null before changing targets.
     bool setPreview(int slot, bool secondary, ANativeWindow* window, PreviewOptions options);

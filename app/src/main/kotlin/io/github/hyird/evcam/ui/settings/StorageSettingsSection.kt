@@ -9,7 +9,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.hyird.evcam.R
 import io.github.hyird.evcam.domain.storage.formatStorageBytes
-import io.github.hyird.evcam.media.camera.RecordingAccess
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.media.camera.RecordingDestinationState
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.settings.StorageCleanupSettings
@@ -46,7 +46,8 @@ class StorageSettingsSection(
         row.addView(locationDropdown())
         row.addView(usbDetectionRow { activity.homeScope.launch { debugDialogs.show() } })
         row.addView(reservedSpaceRow())
-        activity.bind(RecordingAccess.destination) { state ->
+        val destination = activity.evcam.media.recording.destination
+        activity.bind(destination) { state ->
             header.subtitleView.text = storageSubtitle(destinationSummary(state))
         }
         val capacity = TextView(activity).apply {
@@ -54,14 +55,14 @@ class StorageSettingsSection(
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         }
         row.addView(capacity)
-        activity.bind(RecordingAccess.destination.map { it?.active }.distinctUntilChanged()) { path ->
+        activity.bind(destination.map { it?.active }.distinctUntilChanged()) { path ->
             capacity.text = ""
             if (path != null) {
                 val summary = withContext(Dispatchers.IO) {
                     val dir = File(path)
                     "写入目录可用/总空间：${formatStorageBytes(dir.usableSpace)} / ${formatStorageBytes(dir.totalSpace)}"
                 }
-                if (RecordingAccess.destination.value?.active == path) capacity.text = summary
+                if (destination.value?.active == path) capacity.text = summary
             }
         }
         return row

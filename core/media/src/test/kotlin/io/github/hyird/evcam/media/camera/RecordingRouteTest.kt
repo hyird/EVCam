@@ -9,11 +9,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecordingRouteTest {
+    private val safety = RecordingSafety()
     private val internal = RecordingTarget(INTERNAL, File("/data/recordings"))
     private val usb = RecordingTarget(USB, File("/storage/USB1/Android/data/app/recordings"))
 
     @Test fun ejectOnlyInterruptsTheAffectedWriterAndMountClearsBackoff() {
-        val route = RecordingRoute(USB)
+        val route = RecordingRoute(USB, safety)
         assertFalse(route.eject("/storage/USB", usb, usb, 1))
         assertEquals(USB, route.target(2))
         assertTrue(route.eject("/storage/USB1/", usb, internal, 100))
@@ -23,30 +24,30 @@ class RecordingRouteTest {
     }
 
     @Test fun publishFailureSurvivesSettingsRefreshAndDefersSameDriveBeyondNextSegment() {
-        val route = RecordingRoute(USB)
+        val route = RecordingRoute(USB, safety)
         route.publicationFailed(usb, 100)
         assertEquals(INTERNAL, route.target(300_100))
         route.refresh(USB)
-        assertEquals(usb.directory, route.excludedDirectory(300_101))
+        assertEquals(setOf(usb.directory), safety.excludedDirectories(300_101))
         val other = RecordingTarget(USB, File("/storage/USB2/Android/data/app/recordings"))
-        assertFalse(route.publicationVerified(other))
-        assertEquals(usb.directory, route.excludedDirectory(599_999))
-        assertEquals(null, route.excludedDirectory(600_100))
+        assertFalse(safety.publicationVerified(other))
+        assertEquals(setOf(usb.directory), safety.excludedDirectories(599_999))
+        assertTrue(safety.excludedDirectories(600_100).isEmpty())
         assertEquals(USB, route.target(600_100))
-        assertTrue(route.publicationVerified(usb))
-        assertFalse(route.publicationVerified(usb))
+        assertTrue(safety.publicationVerified(usb))
+        assertFalse(safety.publicationVerified(usb))
     }
 
     @Test fun delayedPublishFailureExcludesOnlyThePreviousDrive() {
-        val route = RecordingRoute(USB)
-        route.publicationFailed(usb, 100, previous = true)
+        val route = RecordingRoute(USB, safety)
+        route.publicationFailed(usb, 100, blockUsb = false)
         assertEquals(USB, route.target(101))
-        assertEquals(usb.directory, route.excludedDirectory(101))
-        assertEquals(null, route.excludedDirectory(600_100))
+        assertEquals(setOf(usb.directory), safety.excludedDirectories(101))
+        assertTrue(safety.excludedDirectories(600_100).isEmpty())
     }
 
     @Test fun repeatedProbeFailureRenewsCooldownWithoutBlockingNonUsbDestinations() {
-        val route = RecordingRoute(USB)
+        val route = RecordingRoute(USB, safety)
         route.publicationFailed(usb, 0)
         assertEquals(USB, route.target(600_000))
         route.publicationFailed(usb, 600_001)
@@ -54,11 +55,11 @@ class RecordingRouteTest {
         route.refresh(PUBLIC_DCIM)
         assertEquals(PUBLIC_DCIM, route.target(900_001))
         route.refresh(USB)
-        assertEquals(usb.directory, route.excludedDirectory(900_002))
+        assertEquals(setOf(usb.directory), safety.excludedDirectories(900_002))
     }
 
     @Test fun ejectCancelsPendingSwitchWithoutInterruptingTheInternalSegment() {
-        val route = RecordingRoute(USB)
+        val route = RecordingRoute(USB, safety)
         assertFalse(route.eject("/storage/USB1", internal, usb, 500))
         assertEquals(INTERNAL, route.target(30_499))
         assertEquals(USB, route.target(30_500))

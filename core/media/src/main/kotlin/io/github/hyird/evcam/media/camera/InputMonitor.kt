@@ -31,6 +31,12 @@ internal class InputMonitor {
     var fps = 0.0
         private set
 
+    val deadlineMs: Long get() = when {
+        live -> Long.MAX_VALUE // Native owns the input expiration timer.
+        confirming -> expiredAt + CONFIRM_MS
+        else -> openedAt + FIRST_FRAME_TIMEOUT_MS
+    }
+
     fun mayOpen(now: Long) = now >= retryAt
 
     fun opened(now: Long, latched: Long) {
@@ -68,11 +74,11 @@ internal class InputMonitor {
             if (confirming) {
                 // Use the first part of the existing reopen backoff for confirmation.
                 // Mailbox wakeups can deliver several polls in the same millisecond.
-                if (now - expiredAt < CONFIRM_MS) return null
+                if (now < deadlineMs) return null
                 failed(expiredAt)
                 return InputChange.Reconnect
             }
-            if (now - openedAt < FIRST_FRAME_TIMEOUT_MS) return null
+            if (now < deadlineMs) return null
             failed(now)
             return InputChange.FirstFrameTimeout
         }

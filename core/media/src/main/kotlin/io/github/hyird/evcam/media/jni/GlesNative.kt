@@ -1,7 +1,7 @@
 package io.github.hyird.evcam.media.jni
 
 import android.view.Surface
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.playback.SegmentListener
 import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.RecordingStage
 import io.github.hyird.evcam.platform.log.AppLog
@@ -23,6 +23,7 @@ internal object GlesNative {
 
     private external fun openLogReader(): Int
     external fun create(): Long
+    external fun subscribe(handle: Long): Int
     external fun release(handle: Long)
     external fun configure(handle: Long, version: Int, main: Boolean, blindSpot: Boolean, profiles: FloatArray): Boolean
     external fun openCameraInput(
@@ -42,12 +43,12 @@ internal object GlesNative {
     ): Boolean
     private external fun startRecordingNative(
         handle: Long, directory: String, codecName: String, version: Int, config: LongArray,
-        listener: PlaybackCacheMaintainer.SegmentListener,
+        listener: SegmentListener,
     ): Int
 
     fun startRecording(
         handle: Long, directory: String, profile: EncodingProfile, durationMs: Long, wallMs: Long, reserveBytes: Long,
-        listener: PlaybackCacheMaintainer.SegmentListener,
+        listener: SegmentListener,
     ): RecordingStage = RecordingStage.fromCode(
         startRecordingNative(
             handle, directory, profile.codecName, RecordingStart.VERSION,

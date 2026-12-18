@@ -25,6 +25,7 @@ import java.security.MessageDigest
 @OptIn(ExperimentalCoroutinesApi::class)
 class VersionUpdateManagerTest {
     @get:Rule val dir = TemporaryFolder()
+    private val coordinator = UpdateCoordinator()
     private val content = byteArrayOf(10, 20, 30)
     private val digest = MessageDigest.getInstance("SHA-256").digest(content).toHexString()
     private val release = AppRelease.parse(
@@ -52,7 +53,7 @@ class VersionUpdateManagerTest {
         }
     }
 
-    private inner class Session(scope: TestScope) {
+    private inner class Session(scope: TestScope, owner: UpdateCoordinator = coordinator) {
         val downloads = Downloads()
         val lifetime = SupervisorJob(scope.backgroundScope.coroutineContext.job)
         val returned = CompletableDeferred<Unit>()
@@ -64,6 +65,7 @@ class VersionUpdateManagerTest {
         val launched = mutableListOf<InstallMethod>()
         val updates = VersionUpdateManager(
             operations = downloads,
+            coordinator = owner,
             scope = scope.backgroundScope + lifetime,
             acquireRecording = {
                 // Simulate recording finishing concurrently with destruction of the activity.
@@ -227,6 +229,41 @@ class VersionUpdateManagerTest {
         other.returned.complete(Unit)
         runCurrent()
         assertEquals(1, other.resumes)
+    }
+
+    @Test fun cancellationKeepsOtherPagesOutUntilTheOldRecordingLeaseIsReleased() = runTest {
+        val old = Session(this)
+        val replacement = Session(this)
+        val independent = Session(this, UpdateCoordinator())
+        old.updates.install(download(old), InstallMethod.ADB)
+        runCurrent()
+        old.lifetime.cancel()
+        replacement.pauseFinished.complete(Unit)
+        replacement.updates.install(download(replacement), InstallMethod.MANUAL)
+        runCurrent()
+        val busy = replacement.state as UpdateState.Notice
+        assertTrue(busy.message.contains("正在安装"))
+        assertTrue(replacement.launched.isEmpty())
+        assertEquals(0, replacement.activeLeases)
+
+        independent.pauseFinished.complete(Unit)
+        independent.updates.install(download(independent), InstallMethod.ADB)
+        runCurrent()
+        assertEquals(listOf(InstallMethod.ADB), independent.launched)
+
+        old.pauseFinished.complete(Unit)
+        runCurrent()
+        assertTrue(old.launched.isEmpty())
+        assertEquals(1, old.resumes)
+        replacement.updates.dismiss(busy)
+        replacement.updates.install(download(replacement), InstallMethod.MANUAL)
+        runCurrent()
+        assertEquals(listOf(InstallMethod.MANUAL), replacement.launched)
+        independent.returned.complete(Unit)
+        replacement.returned.complete(Unit)
+        runCurrent()
+        assertEquals(1, independent.resumes)
+        assertEquals(1, replacement.resumes)
     }
 
     @Test fun destructionWhileAcquiringOrWaitingForEitherInstallerReleasesExactlyOnce() = runTest {

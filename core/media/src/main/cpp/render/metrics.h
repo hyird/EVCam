@@ -18,6 +18,13 @@ struct RenderCounters {
 struct RenderSnapshot : RenderCounters, OutputMasks {
     bool terminal = false;
 
+    bool update(const RenderCounters& counters, OutputMasks outputs) {
+        const bool changed = online != counters.online || readyOutputs != outputs.readyOutputs ||
+                             boundOutputs != outputs.boundOutputs;
+        *this = {counters, outputs};
+        return changed;
+    }
+
     void terminate() {
         terminal = true;
         recording = false;

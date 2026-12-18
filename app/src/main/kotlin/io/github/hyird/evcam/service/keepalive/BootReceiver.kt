@@ -3,8 +3,8 @@ package io.github.hyird.evcam.service.keepalive
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.SettingsStore
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -20,7 +20,7 @@ class BootReceiver : BroadcastReceiver() {
         KeepAliveStarter.process.launch {
             try {
                 val allowed = withTimeoutOrNull(8_000L) {
-                    SettingsStore.initialize(app)
+                    app.evcam.settings.initialize()
                     action != Intent.ACTION_BOOT_COMPLETED || ManualExit.onBootCompleted(app)
                 }
                 if (allowed == null) AppLog.w("BootReceiver", "Timed out waiting for settings; skipping $action")

@@ -89,73 +89,83 @@ extern "C" int fsync(int fd) {
 
 namespace {
 
+using evcam::PublishedSegment;
+using evcam::RecordingFault;
+using evcam::RecordingStage;
+using evcam::SegmentIdentity;
+using evcam::SegmentPhase;
+using evcam::SegmentTransaction;
 using evcam::writer::SegmentFile;
 using evcam::writer::SegmentPreparation;
 using evcam::writer::SegmentTimeline;
+using evcam::RecordingPtsUs;
+using evcam::SegmentPtsUs;
+using evcam::WallMs;
+using namespace std::chrono_literals;
 using Action = SegmentTimeline::Action;
 
 void rotatesOnlyAtSyncWithoutDrifting() {
-    SegmentTimeline timeline(55500, 60000, 25);
-    auto sample = timeline.next(0, false);
+    SegmentTimeline timeline(WallMs{55500}, 60s, 25);
+    auto sample = timeline.next(RecordingPtsUs{}, false);
     assert(sample.action == Action::Skip && sample.requestSync);
-    sample = timeline.next(230400, true);
-    assert(sample.action == Action::Start && sample.wallMs == 55730 && sample.presentationUs == 0);
-    assert(timeline.remainingMs(sample.wallMs) == 4270);
-    assert(timeline.remainingMs(60301) == 0);
+    sample = timeline.next(RecordingPtsUs{230400}, true);
+    assert(sample.action == Action::Start && sample.wallMs == WallMs{55730} && sample.presentationUs == SegmentPtsUs{});
+    assert(timeline.remainingMs(sample.wallMs) == 4270ms);
+    assert(timeline.remainingMs(WallMs{60301}) == 0ms);
 
     // A keyframe just before the wall-clock boundary stays in the old file.
-    sample = timeline.next(4460000, true);
+    sample = timeline.next(RecordingPtsUs{4460ms}, true);
     assert(sample.action == Action::Append && sample.requestSync);
-    sample = timeline.next(4500000, false);
-    assert(sample.action == Action::Append && sample.presentationUs == 4269600);
-    sample = timeline.next(4713223, true);
-    assert(sample.action == Action::Start && sample.wallMs == 60213 && sample.presentationUs == 0);
-    sample = timeline.next(4813223, false);
-    assert(sample.presentationUs == 100000);
-    assert(timeline.next(64499999, true).action == Action::Append);
-    assert(timeline.next(64500000, true).action == Action::Start);
+    sample = timeline.next(RecordingPtsUs{4500ms}, false);
+    assert(sample.action == Action::Append && sample.presentationUs == SegmentPtsUs{4269600});
+    sample = timeline.next(RecordingPtsUs{4713223}, true);
+    assert(sample.action == Action::Start && sample.wallMs == WallMs{60213} && sample.presentationUs == SegmentPtsUs{});
+    sample = timeline.next(RecordingPtsUs{4813223}, false);
+    assert(sample.presentationUs == SegmentPtsUs{100ms});
+    assert(timeline.next(RecordingPtsUs{64499999}, true).action == Action::Append);
+    assert(timeline.next(RecordingPtsUs{64500ms}, true).action == Action::Start);
 
     // A stall can skip multiple buckets; do not rotate repeatedly to catch up.
-    assert(timeline.next(245000000, true).action == Action::Start);
-    assert(timeline.next(246000000, true).action == Action::Append);
+    assert(timeline.next(RecordingPtsUs{245s}, true).action == Action::Start);
+    assert(timeline.next(RecordingPtsUs{246s}, true).action == Action::Append);
     timeline.requireSync();
-    assert(timeline.next(247000000, false).action == Action::Skip);
-    assert(timeline.next(248000000, true).action == Action::Start);
+    assert(timeline.next(RecordingPtsUs{247s}, false).action == Action::Skip);
+    assert(timeline.next(RecordingPtsUs{248s}, true).action == Action::Start);
 }
 
 void presentationSurvivesMuxRoundingWithoutShiftingLaterFrames() {
-    SegmentTimeline timeline(0, 60000, 30);
-    constexpr int64_t start = 123456;
-    assert(timeline.next(start, true).presentationUs == 0);
-    int64_t previous = 0;
+    SegmentTimeline timeline(WallMs{}, 60s, 30);
+    constexpr RecordingPtsUs start{123456};
+    assert(timeline.next(start, true).presentationUs == SegmentPtsUs{});
+    SegmentPtsUs previous{};
     // Duplicate, one microsecond apart, slightly reversed, then a real capture gap.
     for (const int64_t delta : {33333, 33333, 33334, 33289, 33410, 75201, 509300}) {
-        const auto sample = timeline.next(start + delta, false);
+        const auto sample = timeline.next(start + std::chrono::microseconds{delta}, false);
         assert(sample.action == Action::Append);
         // Even after the muxer's duration adjustment, retain a distinct 90 kHz tick.
-        const auto ticks = [](int64_t us) { return (us * 9 + 50) / 100; };
-        assert(ticks(sample.presentationUs) > ticks(previous + 100));
-        if (delta >= 75201) assert(sample.presentationUs == delta);
+        const auto ticks = [](SegmentPtsUs us) { return (us.count() * 9 + 50) / 100; };
+        assert(ticks(sample.presentationUs) > ticks(previous + 100us));
+        if (delta >= 75201) assert(sample.presentationUs == SegmentPtsUs{delta});
         previous = sample.presentationUs;
     }
-    const auto rotated = timeline.next(60000000, true);
-    assert(rotated.action == Action::Start && rotated.presentationUs == 0);
-    assert(timeline.next(60016240, false).presentationUs == 16240);
+    const auto rotated = timeline.next(RecordingPtsUs{60s}, true);
+    assert(rotated.action == Action::Start && rotated.presentationUs == SegmentPtsUs{});
+    assert(timeline.next(RecordingPtsUs{60016240}, false).presentationUs == SegmentPtsUs{16240});
 }
 
 void durationChangesFromTheOpeningSync() {
-    SegmentTimeline timeline(58000, 60000, 25);
-    assert(timeline.next(0, true).action == Action::Start);
-    assert(timeline.next(2000000, false).action == Action::Append);
-    assert(timeline.next(2120000, true).action == Action::Start);
-    timeline.setDurationAtStart(30000);
-    assert(timeline.next(31999999, true).action == Action::Append);
-    assert(timeline.next(32000000, true).action == Action::Start);
-    timeline.setDurationAtStart(120000);
+    SegmentTimeline timeline(WallMs{58000}, 60s, 25);
+    assert(timeline.next(RecordingPtsUs{}, true).action == Action::Start);
+    assert(timeline.next(RecordingPtsUs{2s}, false).action == Action::Append);
+    assert(timeline.next(RecordingPtsUs{2120ms}, true).action == Action::Start);
+    timeline.setDurationAtStart(30s);
+    assert(timeline.next(RecordingPtsUs{31999999}, true).action == Action::Append);
+    assert(timeline.next(RecordingPtsUs{32s}, true).action == Action::Start);
+    timeline.setDurationAtStart(120s);
     // Align to the new wall bucket, not 120 seconds after the late keyframe.
-    assert(timeline.next(61999999, true).action == Action::Append);
-    assert(timeline.next(62000000, true).action == Action::Start);
-    assert(timeline.next(122000000, true).action == Action::Append);
+    assert(timeline.next(RecordingPtsUs{61999999}, true).action == Action::Append);
+    assert(timeline.next(RecordingPtsUs{62s}, true).action == Action::Start);
+    assert(timeline.next(RecordingPtsUs{122s}, true).action == Action::Append);
 }
 
 void budgetsActualRateWithoutExtrapolatingOneKeyframe() {
@@ -254,6 +264,9 @@ struct RecordingDirectory {
 };
 
 constexpr int64_t kWallMs = 1742300000000;
+constexpr SegmentIdentity kFirst{0x1'0000'0001LL, 0, 0};
+constexpr SegmentIdentity kNext{kFirst.sessionId, 1, 0};
+constexpr SegmentIdentity kSwitch{kFirst.sessionId, 1, 0x2'0000'0001LL};
 
 void preparedPairFollowsTheOpeningIdr() {
     RecordingDirectory storage;
@@ -261,7 +274,7 @@ void preparedPairFollowsTheOpeningIdr() {
     assert(current.create(storage.directory, kWallMs - 5000));
     SegmentPreparation next;
     assert(!next.due(60000) && next.due(2500) && !next.due(0));
-    next.start(storage.directory, kWallMs, 1 << 20);
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     assert(write(current.fd(), "C", 1) == 1);
     next.join();
     assert(!next.due(1000));
@@ -276,7 +289,7 @@ void preparedPairFollowsTheOpeningIdr() {
     struct stat video{}, index{};
     assert(stat(media.c_str(), &video) == 0 && video.st_size == 0);
     assert(stat((media + ".idx").c_str(), &index) == 0 && index.st_size == 0);
-    auto opened = next.take(storage.directory, kWallMs + 999);
+    auto opened = next.take(kNext, storage.directory, kWallMs + 999);
     assert(opened.path() == path);
     struct stat adopted{};
     assert(fstat(opened.fd(), &adopted) == 0 && adopted.st_ino == video.st_ino);
@@ -289,9 +302,9 @@ void preparedPairFollowsTheOpeningIdr() {
 
     // An IDR in another second must not inherit the forecast timestamp.
     assert(next.due(2000));
-    next.start(storage.directory, kWallMs, 1 << 20);
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     next.join();
-    assert(next.take(storage.directory, kWallMs + 1000).fd() < 0);
+    assert(next.take(kNext, storage.directory, kWallMs + 1000).fd() < 0);
     assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
     assert(access((media + ".idx").c_str(), F_OK) != 0 && errno == ENOENT);
 }
@@ -304,36 +317,47 @@ void preparationNeverTransfersAStalePair() {
     const auto index = media + ".idx";
     probe.discard();
     SegmentPreparation next;
-    next.start(storage.directory, kWallMs, 1 << 20);
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     next.join();
-    assert(next.take(changed.directory, kWallMs).fd() < 0);
+    assert(next.take(kNext, changed.directory, kWallMs).fd() < 0);
     assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
 
-    next.start(storage.directory, kWallMs, 1 << 20);
+    // Neither a new destination at the same mount path, a different segment,
+    // nor a later writer may claim a stale reservation for the same second.
+    for (const auto id : {kSwitch, kFirst, SegmentIdentity{kNext.sessionId + 1, 1, 0}}) {
+        next.start(kNext, storage.directory, kWallMs, 1 << 20);
+        next.join();
+        assert(access(media.c_str(), F_OK) == 0);
+        assert(next.take(id, storage.directory, kWallMs).fd() < 0);
+        assert(access(index.c_str(), F_OK) != 0 && errno == ENOENT);
+    }
+    assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
+
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     next.join();
     assert(unlink(index.c_str()) == 0);
     createMarker(index, 'X');
-    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    assert(next.take(kNext, storage.directory, kWallMs).fd() < 0);
     checkMarkerAndRemove(index, 'X');
     assert(access(media.c_str(), F_OK) != 0 && errno == ENOENT);
 
-    next.start(storage.directory, kWallMs, 1 << 20);
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     next.join();
     const int fd = open(media.c_str(), O_WRONLY);
     assert(fd >= 0 && write(fd, "U", 1) == 1 && close(fd) == 0);
-    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    assert(next.take(kNext, storage.directory, kWallMs).fd() < 0);
     checkMarkerAndRemove(media, 'U');
 
     // Simulate the mount path being rebound. Release our empty pair through
     // its original directory descriptor without touching either replacement.
-    next.start(storage.directory, kWallMs, 1 << 20);
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     next.join();
     const auto old = storage.directory + ".old";
     assert(rename(storage.directory.c_str(), old.c_str()) == 0);
     assert(mkdir(storage.directory.c_str(), 0700) == 0);
     createMarker(media, 'V');
     createMarker(index, 'I');
-    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    assert(next.take(kNext, storage.directory, kWallMs).fd() < 0);
     checkMarkerAndRemove(media, 'V');
     checkMarkerAndRemove(index, 'I');
     assert(rmdir(old.c_str()) == 0);
@@ -342,17 +366,17 @@ void preparationNeverTransfersAStalePair() {
 void speculativeFailureAndStopLeaveNoReservation() {
     RecordingDirectory storage;
     SegmentPreparation next;
-    next.start(storage.directory, kWallMs, INT64_MAX);
+    next.start(kNext, storage.directory, kWallMs, INT64_MAX);
     next.join();
     assert(!next.due(2000));
-    assert(next.take(storage.directory, kWallMs).fd() < 0);
+    assert(next.take(kNext, storage.directory, kWallMs).fd() < 0);
     assert(next.due(2000));
-    next.start(storage.directory, kWallMs, 1 << 20);
+    next.start(kNext, storage.directory, kWallMs, 1 << 20);
     next.join();
     next.stop();
     {
         SegmentPreparation cancelled;
-        cancelled.start(storage.directory, kWallMs, 1 << 20);
+        cancelled.start(kNext, storage.directory, kWallMs, 1 << 20);
     }
     SegmentFile retry;
     assert(retry.create(storage.directory, kWallMs));
@@ -362,11 +386,13 @@ void speculativeFailureAndStopLeaveNoReservation() {
 // The host has no NDK track. Feed sealed files through the same finalization
 // and callback handoff, including real exclusive installation and failures.
 struct SealedFile {
+    SegmentTransaction transaction;
     SegmentFile file;
     std::vector<uint8_t> thumbnail;
     std::latch* retired = nullptr;
 
-    SealedFile(const std::string& directory, uint8_t cover) : thumbnail{cover} {
+    SealedFile(SegmentIdentity id, const std::string& directory, uint8_t cover)
+        : transaction{id, SegmentPhase::Writing}, thumbnail{cover} {
         assert(file.create(directory, kWallMs));
         assert(write(file.indexFd(), &cover, 1) == 1);
     }
@@ -376,6 +402,7 @@ struct SealedFile {
     }
 
     evcam::writer::FinalizationResult finalize() {
+        transaction.phase = SegmentPhase::Publishing;
         const auto result = file.publish();
         if (!result) return {evcam::RecordingStage::Publish, result.operation};
         return {};
@@ -386,15 +413,24 @@ using Finalizer = evcam::writer::SegmentFinalizer<SealedFile>;
 
 void slowNotificationAllowsWritesButPreservesPublicationOrder() {
     RecordingDirectory storage;
-    auto first = std::make_unique<SealedFile>(storage.directory, 'A');
-    auto next = std::make_unique<SealedFile>(storage.directory, 'B');
+    auto first = std::make_unique<SealedFile>(kFirst, storage.directory, 'A');
+    auto next = std::make_unique<SealedFile>(kNext, storage.directory, 'B');
     const auto occupied = first->file.path();
     const auto second = next->file.path();
     createMarker(occupied, 'X');  // Closing must use the actual redirected path.
     assert(write(first->file.fd(), "1", 1) == 1);
     std::latch entered(1), resume(1);
     std::vector<std::pair<std::string, uint8_t>> notices;
-    Finalizer finalizer([&](const std::string& path, const std::vector<uint8_t>& cover) {
+    RecordingFault fault;
+    Finalizer finalizer(fault, [&](const SegmentTransaction& result, const PublishedSegment* published) {
+        assert(result.id == (notices.empty() ? kFirst : kNext));
+        assert(result.phase == SegmentPhase::Published && result.fault == RecordingStage::None);
+        assert(published && published->identity);
+        const auto& path = published->path;
+        const auto& cover = published->thumbnail;
+        struct stat directory{}, file{};
+        assert(stat(storage.directory.c_str(), &directory) == 0 && stat(path.c_str(), &file) == 0);
+        assert(*published->identity == evcam::storage::identityOf(directory, file));
         assert(cover.size() == 1);
         if (cover.front() == 'A') {
             entered.count_down();
@@ -402,14 +438,14 @@ void slowNotificationAllowsWritesButPreservesPublicationOrder() {
         }
         notices.emplace_back(path, cover.front());
     });
-    finalizer.rotate(std::move(first), false);
+    finalizer.rotate(std::move(first), kNext.destinationId);
     entered.wait();
-    assert(finalizer.failure().stage() == evcam::RecordingStage::None);
+    assert(!finalizer.failure());
     assert(write(next->file.fd(), "2", 1) == 1);
     assert(access(second.c_str(), F_OK) == -1 && errno == ENOENT);
     resume.count_down();
-    finalizer.finish(std::move(next));
-    finalizer.finish(nullptr);  // A drain error can call finish before shutdown.
+    finalizer.finish(std::move(next), kNext.destinationId);
+    finalizer.finish(nullptr, kNext.destinationId);  // A drain error can call finish before shutdown.
     assert(notices.size() == 2 && notices[0].second == 'A' && notices[1].second == 'B');
     assert(notices[0].first != occupied && notices[1].first == second);
     checkMarkerAndRemove(notices[0].first, '1');
@@ -417,49 +453,82 @@ void slowNotificationAllowsWritesButPreservesPublicationOrder() {
     checkMarkerAndRemove(occupied, 'X');
 }
 
-void reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(bool changedDirectory) {
-    using evcam::RecordingStage;
+void reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(SegmentIdentity id, bool changedDirectory) {
     RecordingDirectory storage, replacement;
-    auto first = std::make_unique<SealedFile>(storage.directory, 'A');
-    auto next = std::make_unique<SealedFile>(changedDirectory ? replacement.directory : storage.directory, 'B');
+    auto first = std::make_unique<SealedFile>(kFirst, storage.directory, 'A');
+    auto next = std::make_unique<SealedFile>(id, changedDirectory ? replacement.directory : storage.directory, 'B');
     const auto failed = first->file.path();
     const auto second = next->file.path();
     assert(write(first->file.fd(), "1", 1) == 1 && write(next->file.fd(), "2", 1) == 1);
     std::latch retired(1);
     first->retired = &retired;
-    std::vector<std::string> notices;
-    Finalizer finalizer([&](const std::string& path, const std::vector<uint8_t>& cover) {
-        assert(cover.size() == 1 && cover.front() == 'B');
-        notices.push_back(path);
+    RecordingFault fault;
+    std::vector<SegmentTransaction> results;
+    Finalizer finalizer(fault, [&](const SegmentTransaction& result, const PublishedSegment* published) {
+        results.push_back(result);
+        if (result.id == kFirst) {
+            assert(!published && result.phase == SegmentPhase::Publishing && result.fault == RecordingStage::Publish);
+        } else {
+            assert(published && result.phase == SegmentPhase::Published && result.fault == RecordingStage::None);
+            assert(published->thumbnail.front() == 'B' && published->path == second);
+        }
     });
     linkError = EIO;
-    finalizer.rotate(std::move(first), changedDirectory);
+    finalizer.rotate(std::move(first), id.destinationId);
     retired.wait();
-    const auto expected = changedDirectory ? RecordingStage::PreviousDestination : RecordingStage::Publish;
-    assert(finalizer.failure().stage() == expected && !finalizer.failure().message().empty());
+    const auto expected = id == kSwitch ? RecordingStage::PreviousDestination : RecordingStage::Publish;
+    assert(finalizer.failure() == &fault && fault.stage() == expected && !fault.message().empty());
+    assert(results.size() == 1 && results[0].id == kFirst);
     linkError = ENOSYS;
-    finalizer.finish(std::move(next));
-    assert(finalizer.failure().stage() == expected);
-    assert(notices.size() == 1 && notices.front() == second);
+    finalizer.finish(std::move(next), id.destinationId);
+    assert(fault.stage() == expected);
+    assert(results.size() == 2 && results[1].id == id);
     checkMarkerAndRemove(failed + ".recording", '1');
     checkMarkerAndRemove(failed + ".recording.idx", 'A');
     checkMarkerAndRemove(second, '2');
 }
 
+void bothPublicationFailuresRetainTheirOwnIdentityAndRecoveryPair() {
+    RecordingDirectory storage, other;
+    auto first = std::make_unique<SealedFile>(kFirst, storage.directory, 'A');
+    auto current = std::make_unique<SealedFile>(kSwitch, other.directory, 'B');
+    const auto oldPath = first->file.path();
+    const auto newPath = current->file.path();
+    assert(write(first->file.fd(), "1", 1) == 1 && write(current->file.fd(), "2", 1) == 1);
+    RecordingFault fault;
+    std::vector<SegmentIdentity> failed;
+    Finalizer finalizer(fault, [&](const SegmentTransaction& result, const PublishedSegment* published) {
+        assert(!published && result.phase == SegmentPhase::Publishing && result.fault == RecordingStage::Publish);
+        failed.push_back(result.id);
+    });
+    linkError = EIO;
+    finalizer.rotate(std::move(first), kSwitch.destinationId);
+    finalizer.finish(std::move(current), kSwitch.destinationId);
+    linkError = ENOSYS;
+    assert(fault.stage() == RecordingStage::PreviousDestination);
+    assert((failed == std::vector<SegmentIdentity>{kFirst, kSwitch}));
+    checkMarkerAndRemove(oldPath + ".recording", '1');
+    checkMarkerAndRemove(oldPath + ".recording.idx", 'A');
+    checkMarkerAndRemove(newPath + ".recording", '2');
+    checkMarkerAndRemove(newPath + ".recording.idx", 'B');
+}
+
 void exceptionDuringNotificationCannotReplayOrOutliveTheOwner() {
     RecordingDirectory storage;
-    auto segment = std::make_unique<SealedFile>(storage.directory, 'A');
+    auto segment = std::make_unique<SealedFile>(kFirst, storage.directory, 'A');
     const auto target = segment->file.path();
     assert(write(segment->file.fd(), "1", 1) == 1);
     std::string notified;
+    RecordingFault fault;
     {
-        Finalizer finalizer([&](const std::string& path, const std::vector<uint8_t>&) {
-            notified += path;
+        Finalizer finalizer(fault, [&](const SegmentTransaction&, const PublishedSegment* published) {
+            assert(published);
+            notified += published->path;
             throw std::runtime_error("delivery failed");
         });
-        finalizer.rotate(std::move(segment), false);
+        finalizer.rotate(std::move(segment), kFirst.destinationId);
     }
-    assert(notified == target);
+    assert(notified == target && fault.stage() == RecordingStage::Configuration);
     checkMarkerAndRemove(target, '1');
 }
 
@@ -995,57 +1064,58 @@ void truncatedMovieLimitsExtractionToWholeSamples() {
 }
 
 void flagsMissingRotationIdrsWithoutFalsePositivesAfterCameraGaps() {
-    SegmentTimeline timeline(0, 60'000, 30);
-    assert(timeline.next(0, true).action == Action::Start);
+    SegmentTimeline timeline(WallMs{}, 60s, 30);
+    assert(timeline.next(RecordingPtsUs{}, true).action == Action::Start);
     // A 5-second camera outage crossing the 60s boundary must not fail on the first P-frame back.
-    const auto afterGap = timeline.next(64'000'000, false);
+    constexpr RecordingPtsUs resumed{64s};
+    const auto afterGap = timeline.next(resumed, false);
     assert(afterGap.action == Action::Append && afterGap.requestSync && !afterGap.syncOverdue);
     for (int i = 1; i < 14; ++i) {
-        assert(!timeline.next(64'000'000 + i * 200'000LL, false).syncOverdue);
+        assert(!timeline.next(resumed + i * 200ms, false).syncOverdue);
     }
     // 15+ active non-IDR frames spanning >= 2.5s past the boundary prove IDR starvation.
-    assert(timeline.next(64'000'000 + 14 * 200'000LL, false).syncOverdue);
+    assert(timeline.next(resumed + 14 * 200ms, false).syncOverdue);
     // Once a real IDR arrives, overdue state resets cleanly for the next segment.
-    const auto rotated = timeline.next(67'000'000, true);
+    const auto rotated = timeline.next(RecordingPtsUs{67s}, true);
     assert(rotated.action == Action::Start && !rotated.syncOverdue);
-    assert(!timeline.next(68'000'000, false).syncOverdue);
+    assert(!timeline.next(RecordingPtsUs{68s}, false).syncOverdue);
 }
 
 void periodicIdrForecastHitsCrossSecondRotationForPreparedPair() {
     // Request-capable codecs still target the exact wall-clock boundary.
-    SegmentTimeline onDemand(1'742'300'010'000LL, 60'000, 30, 0);
-    assert(onDemand.next(0, true).action == Action::Start);
-    assert(onDemand.forecastStartWallMs(1'742'300'037'500LL) == 1'742'300'040'000LL);
+    SegmentTimeline onDemand(WallMs{1'742'300'010'000}, 60s, 30, 0);
+    assert(onDemand.next(RecordingPtsUs{}, true).action == Action::Start);
+    assert(onDemand.forecastStartWallMs(WallMs{1'742'300'037'500}) == WallMs{1'742'300'040'000});
 
     // Periodic-only Hantro (30-frame hardware GOP) running at ~20.8 fps (48 ms/frame = 1.44 s/GOP):
     // boundaryMs_ = 1'742'300'040'000 (:40.000), opening at :10.760.
     // GOP #20 lands at +28.80 s (:39.560 < :40.000), so GOP #21 lands at +30.24 s (:41.000, +1 second!).
     constexpr int64_t startWallMs = 1'742'300'010'760LL;
     constexpr int64_t frameUs = 48'000;
-    SegmentTimeline periodic(startWallMs, 60'000, 30, 30);
+    SegmentTimeline periodic(WallMs{startWallMs}, 60s, 30, 30);
     RecordingDirectory storage;
     SegmentPreparation prep;
     bool prepared = false;
     for (int frame = 0; frame <= 21 * 30; ++frame) {
         const int64_t ptsUs = frame * frameUs;
         const bool sync = (frame % 30) == 0;
-        const auto sample = periodic.next(ptsUs, sync);
+        const auto sample = periodic.next(RecordingPtsUs{ptsUs}, sync);
         if (frame == 0) {
             assert(sample.action == Action::Start);
             continue;
         }
-        const int64_t remaining = periodic.remainingMs(sample.wallMs);
+        const int64_t remaining = periodic.remainingMs(sample.wallMs).count();
         if (prep.due(remaining)) {
-            const int64_t forecast = periodic.forecastStartWallMs(sample.wallMs);
+            const int64_t forecast = periodic.forecastStartWallMs(sample.wallMs).count();
             // Must predict :41 rather than :40 even when triggered ~2.9 s before the boundary.
             assert(forecast / 1000 == (startWallMs + 21 * 30 * frameUs / 1000) / 1000);
-            prep.start(storage.directory, forecast, 1 << 20);
+            prep.start(kNext, storage.directory, forecast, 1 << 20);
             prep.join();
             prepared = true;
         }
         if (frame == 21 * 30) {
             assert(prepared && sample.action == Action::Start);
-            auto adopted = prep.take(storage.directory, sample.wallMs);
+            auto adopted = prep.take(kNext, storage.directory, sample.wallMs.count());
             assert(adopted.fd() >= 0);
             adopted.discard();
         } else {
@@ -1148,8 +1218,10 @@ int main() {
     preparationNeverTransfersAStalePair();
     speculativeFailureAndStopLeaveNoReservation();
     slowNotificationAllowsWritesButPreservesPublicationOrder();
-    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(false);
-    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(true);
+    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(kNext, false);
+    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(kSwitch, false);
+    reportsRetiredFileFailureBeforeJoinAndStillPublishesCurrent(kSwitch, true);
+    bothPublicationFailuresRetainTheirOwnIdentityAndRecoveryPair();
     exceptionDuringNotificationCannotReplayOrOutliveTheOwner();
     unsupportedLinksUseExclusiveRenameForRecordingAndRecovery();
     sourceChangedDuringFallbackRollsBackOnlyOurReservation();

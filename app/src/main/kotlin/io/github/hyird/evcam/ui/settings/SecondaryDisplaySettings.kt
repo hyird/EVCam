@@ -7,7 +7,7 @@ import android.view.Display
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot.SecondaryDisplay
 import io.github.hyird.evcam.platform.settings.BlindSpotSettings
-import io.github.hyird.evcam.platform.settings.SettingsStore
+import io.github.hyird.evcam.platform.settings.settingsStore
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -69,7 +69,7 @@ internal class SecondaryDisplaySettings(private val app: Context, snapshots: Flo
     }
 
     private fun update(change: (SecondaryDisplay) -> SecondaryDisplay) {
-        SettingsStore.update(app) { current ->
+        app.settingsStore.update { current ->
             val old = current.blindSpot.secondaryDisplay
             val next = change(old)
             if (old == next) current else current.copy(blindSpot = current.blindSpot.copy(secondaryDisplay = next))

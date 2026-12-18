@@ -113,7 +113,11 @@ Windows 使用 `gradlew.bat`。Release 产物为 `app/build/outputs/apk/release/
 | `:core:vehicle` | 本机 VHAL gRPC 流订阅、纯 Kotlin Protobuf Wire 解码与信号状态折叠 |
 | `:core:media` | 相机、零拷贝预览、自动帧率录制、回放索引、JNI 与 NDK C++ |
 
-`CameraForegroundService` 创建 `CameraServiceRuntime`。主界面和补盲窗口通过各自的 Binder 接口与进程内 `StateFlow` 观察服务状态，显式控制命令由 `CameraCommand` 解码，设置更新经 `SettingsStore` 内存流驱动并防抖原子落盘。主线程处理策略和 UI，`PreviewLeaseManager` 管理补盲与鱼眼预览的抢占，主屏与副屏补盲矫正统一由原生 GL 执行。媒体控制按顺序执行，独立镜头的硬件操作和回放解码按可用核心数限制并发。车辆信号、系统查询和后台 I/O 使用共享协程调度器，不参与逐帧渲染。
+`EVCamApplication` 持有设置、媒体资源和更新协调器。`CameraForegroundService` 创建 `CameraServiceRuntime`。主界面和补盲窗口通过 Binder 与 `StateFlow` 观察服务状态，显式命令由 `CameraCommand` 解码。服务重建时，新实例与旧实例共用相机访问权、录制和安装互斥状态、故障目录记录及回放仓库。主线程处理策略和 UI，`PreviewLeaseManager` 管理补盲与鱼眼预览的抢占。
+
+`CameraEngine` 从同一份设置快照生成 `PipelineConfig`，比较实际生效的配置后一次应用差异。改变鱼眼参数只更新 GL，镜头映射只重开变化的输入，编码格式只重启录制；实际分辨率改变才重建整条管线。首帧、断流、预览呈现、分段首样本和故障会唤醒控制协程。统计按秒采样，重试和预检按各自期限调度；没有逐帧 JNI 回调。
+
+`RecordingStateMachine` 根据事件和单调时间决定下一步操作，`CameraRecordingController` 执行操作并送回结果。每次录制有独立会话号，同一目录内的连续分段也有不同段号。只有通过校验并发布的文件才交给 `PlaybackRepository`。索引更新与回放编辑串行执行，缩略图任务持有对应文件身份和像素；队列满时释放被淘汰任务的像素，打开列表时仍可从录像生成封面。
 
 ```mermaid
 flowchart LR
@@ -129,7 +133,7 @@ flowchart LR
     I --> J[回放索引和缩略图]
 ```
 
-原生代码位于 `core/media/src/main/cpp/`。采集、渲染、录制与回放分别在 `camera/`、`render/`、`recording/`、`playback/`；共享的文件发布与存储规则在 `storage/`，诊断和 JNI 接口分别在 `diagnostics/`、`jni/`。`EVCamRender` 与 `EVCamEncode` 两个实时媒体线程不附着 JVM。开发和验证入口见 [AGENTS.md](AGENTS.md)。
+原生代码位于 `core/media/src/main/cpp/`。`media_time.h` 区分传感器、到帧、合成、录制、分段和墙钟时间。同一镜头连续录制保留传感器间隔，切换镜头或重连时重新对齐。切段只将 MP4 时间归零，不重置会话时间和写入延迟。采集、渲染、录制与回放分别在 `camera/`、`render/`、`recording/`、`playback/`，文件发布与存储规则在 `storage/`，诊断和 JNI 接口分别在 `diagnostics/`、`jni/`。开发和验证入口见 [AGENTS.md](AGENTS.md)。
 
 ## 排障
 

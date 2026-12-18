@@ -1,7 +1,7 @@
 package io.github.hyird.evcam.service.keepalive
 
 import android.os.PowerManager
-import io.github.hyird.evcam.platform.settings.SettingsStore
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.service.CameraForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -22,7 +22,7 @@ internal class KeepAliveOrchestrator(
         KeepAliveStarter.serviceStarted(service)
         KeepAliveStatus.recordServiceCreated(service)
         observer = scope.launch {
-            SettingsStore.persistence(service).collect { status ->
+            service.evcam.settings.persistence.collect { status ->
                 // A reopen before the exit confirmation keeps this runtime alive.
                 if (!status.runtime.manualExitActive) generation = status.runtime.manualExitGeneration
                 refresh()

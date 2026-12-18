@@ -8,24 +8,23 @@ import android.os.SystemClock
 import android.util.Size
 import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
-import io.github.hyird.evcam.domain.camera.CameraSpec
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.jni.NativeCompositor
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
-import io.github.hyird.evcam.platform.concurrent.MediaParallelism
 import io.github.hyird.evcam.platform.log.AppLog
-import io.github.hyird.evcam.platform.settings.RecordingConfig
-import io.github.hyird.evcam.platform.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
@@ -33,6 +32,8 @@ import kotlinx.coroutines.withContext
 class CameraEngine(
     context: Context,
     private val scope: CoroutineScope,
+    private val resources: MediaResources,
+    private val settings: StateFlow<SettingsSnapshot.All>,
     private val onStatus: (CameraSnapshot) -> Unit,
 ) : AutoCloseable {
     private val app = context.applicationContext
@@ -46,30 +47,38 @@ class CameraEngine(
     private var allowed = false
     private var requested = false
     private var lastStatus: CameraSnapshot? = null
-    private var nextPoll = Long.MAX_VALUE
-    private enum class Change { LENSES, CAMERAS, RECORDING, STORAGE, VISIBILITY, RECORDING_READY }
+    private val recording = resources.recording
+    private var resolving: Deferred<PipelineConfig>? = null
+    private var nextCheck = Long.MAX_VALUE
+    private enum class Change { STORAGE, VISIBILITY, SNAPSHOT }
     private data class CorrectionKey(val secondary: Boolean, val index: Int)
 
     // Service recreation may race a previous generation's asynchronous drain. Don't open a
     // second HAL session or initialize a new EGL display before that generation has retired.
-    private val worker = scope.launch(Dispatchers.IO.limitedParallelism(1)) {
-        devices.withPermit {
+    private val worker = scope.launch(Dispatchers.IO.limitedParallelism(1), start = CoroutineStart.LAZY) {
+        resources.devices.withPermit {
             try {
+                launch { recording.lifetime.changes.collect { wake() } }
                 launch {
-                    RecordingAccess.lifetime.completion.collect {
-                        mailbox.send(Change.RECORDING_READY) { nextPoll = 0 }
-                    }
+                    settings.distinctUntilChanged { a, b -> a.samePipelineSettings(b) }.collect { wake() }
                 }
                 while (isActive) {
-                    val wait = if (nextPoll == Long.MAX_VALUE) Long.MAX_VALUE else nextPoll - SystemClock.elapsedRealtime()
-                    if (wait > 0) mailbox.receive(wait)
+                    val wait = if (nextCheck == Long.MAX_VALUE) Long.MAX_VALUE else nextCheck - SystemClock.elapsedRealtime()
+                    mailbox.receive(wait)
                     ensureActive()
-                    if (SystemClock.elapsedRealtime() >= nextPoll) reconcile(this)
+                    if (SystemClock.elapsedRealtime() >= nextCheck) nextCheck = reconcile(this)
                 }
             } finally {
                 releasePipeline()
             }
         }
+    }
+
+    init { worker.start() }
+
+    // Wakes carry no state or handle. An edge from a retired owner can only cause a fresh read.
+    private fun wake() {
+        enqueue(Change.SNAPSHOT) { nextCheck = 0 }
     }
 
     private fun enqueue(key: Any? = null, action: suspend () -> Unit): Boolean {
@@ -83,7 +92,7 @@ class CameraEngine(
             if (allowed != value) AppLog.i(TAG, "cameraAccessAllowed=$value")
             allowed = value
             if (!value) releasePipeline()
-            nextPoll = 0
+            nextCheck = 0
         }
     }
 
@@ -93,46 +102,15 @@ class CameraEngine(
             AppLog.i(TAG, "recordingRequested=$value")
             requested = value
             if (!value) pipeline?.recorder?.stop()
-            nextPoll = 0
+            nextCheck = 0
         }
     }
 
-    fun applyFisheyeSettings(configuration: SettingsSnapshot.Fisheye? = null) {
-        enqueue(Change.LENSES) { pipeline?.configureLenses(configuration ?: SettingsRepository.fisheyeConfig(app)) }
-    }
-
-    fun reloadCameras() {
-        enqueue(Change.CAMERAS) {
-            pipeline?.remap()
-            nextPoll = 0
-        }
-    }
-
-    fun reloadRecording() {
-        enqueue(Change.RECORDING) {
-            val current = pipeline ?: return@enqueue
-            val next = CameraDeviceCapabilities.resolveRecordingConfig(app)
-            if (current.config.size != next.size) {
-                AppLog.i(TAG, "Recording resolution changed: ${current.config.size}->${next.size}, rebuilding pipeline")
-                releasePipeline()
-                openPipeline(current.control, next)
-            } else {
-                if (current.config.codec != next.codec) {
-                    AppLog.i(TAG, "Recording codec changed: ${current.config.codec}->${next.codec}")
-                    current.recorder.stop()
-                }
-                current.config = next
-                current.recorder.settingsChanged()
-            }
-            nextPoll = 0
-        }
-    }
-
-    fun reloadStorage(ejectedRoot: String? = null) {
-        // A later mount/settings refresh must never suppress an earlier eject.
+    fun reloadStorage(ejectedRoot: String?) {
+        // A later mount must never suppress an earlier eject.
         enqueue(if (ejectedRoot == null) Change.STORAGE else null) {
             pipeline?.recorder?.storageChanged(ejectedRoot)
-            nextPoll = 0
+            nextCheck = 0
         }
     }
 
@@ -193,75 +171,112 @@ class CameraEngine(
     fun compositePreviewFpsMilli(): Long = preview?.fpsMilli ?: 0L
 
     private fun publish(snapshot: CameraSnapshot) {
-        val completion = RecordingAccess.lifetime.completion.value
+        val completion = recording.lifetime.completion.value
         val status = if (completion == null) snapshot else snapshot.copy(completion = completion)
         if (lastStatus == status) return
         lastStatus = status
         scope.launch { if (worker.isActive) onStatus(status) }
     }
 
-    private suspend fun openPipeline(control: CoroutineScope, config: RecordingConfig? = null) = coroutineScope {
+    private fun openPipeline(control: CoroutineScope, config: PipelineConfig) {
         val startedMs = SystemClock.elapsedRealtime()
-        // Hardware capabilities, mapping and EGL setup are independent cold-start work.
-        val settings = if (config == null) async(MediaParallelism.cameraIo) {
-            CameraDeviceCapabilities.resolveRecordingConfig(app)
-        } else null
-        val specs = async(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
         val native = NativeCompositor()
         try {
-            if (native.isAvailable) {
-                val resolvedConfig = config ?: requireNotNull(settings).await()
-                val resolvedSpecs = specs.await()
-                pipeline = Pipeline(control, resolvedConfig, native, resolvedSpecs)
-                AppLog.perf(
-                    TAG,
-                    "openPipeline",
-                    SystemClock.elapsedRealtime() - startedMs,
-                    "size=${resolvedConfig.size.width}x${resolvedConfig.size.height} codec=${resolvedConfig.codec} cameras=${resolvedSpecs.joinToString(",") { "${it.name}:${it.cameraId}" }}",
-                )
-            } else AppLog.e(TAG, "Cannot initialize compositor: ${native.lastError()}")
+            if (!native.isAvailable) {
+                AppLog.e(TAG, "Cannot initialize compositor: ${native.lastError()}")
+                return
+            }
+            if (!config.matches(settings.value)) return
+            native.subscribe(::wake)
+            pipeline = Pipeline(control, config, native)
+            AppLog.perf(
+                TAG, "openPipeline", SystemClock.elapsedRealtime() - startedMs,
+                "size=${config.recording.size} codec=${config.recording.codec} cameras=${config.specs.joinToString(",") { "${it.name}:${it.cameraId}" }}",
+            )
         } finally {
             if (pipeline == null) native.close()
         }
     }
 
-    private suspend fun reconcile(control: CoroutineScope) {
-        if (!allowed) {
-            nextPoll = Long.MAX_VALUE
-            publishOffline(CameraUnavailable.DISPLAY_OFF)
-            return
-        }
-        val granted = app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        if (!granted) releasePipeline()
-        else if (pipeline == null) openPipeline(control)
+    // At most one HAL lookup. While it suspends, stop, eject and lease commands remain executable.
+    private suspend fun configure(control: CoroutineScope) {
         val current = pipeline
-        val interval = if (current == null) {
-            val reason = if (granted) CameraUnavailable.INIT_FAILED else CameraUnavailable.NO_PERMISSION
-            publishOffline(reason)
-            3_000L
-        } else {
-            val readStarted = SystemClock.uptimeMillis()
-            val metrics = current.native.metrics()
-            if (metrics.terminal) {
-                AppLog.e(TAG, "Render loop terminated; retiring pipeline before reconnect")
-                releasePipeline()
-                publishOffline(CameraUnavailable.INIT_FAILED)
-                1_000L
-            } else {
-                current.poll(metrics, readStarted)
-                if (requested) 250L else 500L
+        val snapshot = settings.value
+        val previous = current?.config
+        val lookup = resolving ?: run {
+            if (previous?.matches(snapshot) == true) return
+            control.async(start = CoroutineStart.UNDISPATCHED) {
+                var resolved = PipelineConfig.resolve(manager, snapshot, previous)
+                // A slider may move during a HAL query. Reuse the discovered capabilities
+                // but never execute an intermediate plan or mix it with a newer revision.
+                while (true) {
+                    ensureActive()
+                    val latest = settings.value
+                    if (resolved.matches(latest)) break
+                    resolved = PipelineConfig.resolve(manager, latest, resolved)
+                }
+                resolved
+            }.also { job ->
+                resolving = job
+                if (!job.isCompleted) job.invokeOnCompletion { if (it == null) wake() }
             }
         }
-        nextPoll = SystemClock.elapsedRealtime() + interval
+        if (!lookup.isCompleted) return
+        resolving = null
+        val next = lookup.await()
+        if (!next.matches(settings.value)) {
+            wake()
+            return
+        }
+        if (current != null) {
+            val plan = next.planFrom(current.config)
+            if (!plan.rebuild) {
+                current.apply(next, plan)
+                return
+            }
+            AppLog.i(TAG, "Recording resolution changed: ${current.config.recording.size}->${next.recording.size}")
+            releasePipeline()
+        }
+        if (next.matches(settings.value)) openPipeline(control, next)
+    }
+
+    private suspend fun reconcile(control: CoroutineScope): Long {
+        if (!allowed) {
+            publishOffline(CameraUnavailable.DISPLAY_OFF)
+            return Long.MAX_VALUE
+        }
+        if (app.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            releasePipeline()
+            publishOffline(CameraUnavailable.NO_PERMISSION)
+            return SystemClock.elapsedRealtime() + INIT_RETRY_MS
+        }
+        configure(control)
+        val current = pipeline
+        if (current == null) {
+            if (resolving != null) return Long.MAX_VALUE
+            publishOffline(CameraUnavailable.INIT_FAILED)
+            return SystemClock.elapsedRealtime() + INIT_RETRY_MS
+        }
+        val readStarted = SystemClock.uptimeMillis()
+        val metrics = current.native.metrics()
+        if (metrics.terminal) {
+            AppLog.e(TAG, "Render loop terminated; retiring pipeline before reconnect")
+            releasePipeline()
+            publishOffline(CameraUnavailable.INIT_FAILED)
+            return SystemClock.elapsedRealtime() + WATCHDOG_MS
+        }
+        return current.poll(metrics, readStarted)
     }
 
     private fun publishOffline(reason: CameraUnavailable) {
         val offline = CameraSnapshot.offline(reason, requested)
-        val retiring = RecordingAccess.lifetime.retiring
+        val retiring = recording.lifetime.retiring
         publish(if (retiring != null) offline.copy(phase = retiring) else offline)
     }
 
     private suspend fun releasePipeline() {
+        resolving?.cancel()
+        resolving = null
         val current = pipeline ?: return
         val startedMs = SystemClock.elapsedRealtime()
         preview = null
@@ -294,52 +309,44 @@ class CameraEngine(
 
     private inner class Pipeline(
         val control: CoroutineScope,
-        var config: RecordingConfig,
+        var config: PipelineConfig,
         val native: NativeCompositor,
-        specs: List<CameraSpec>,
     ) {
-        val recorder = CameraRecordingController(app, native, control) {
-            enqueue(Change.RECORDING_READY) { nextPoll = 0 }
-        }
-        val slots = specs.mapIndexedTo(ArrayList()) { i, spec -> CameraSlot(i, spec, native) }
-        private val sizeLabel = "${config.size.width}×${config.size.height}"
+        val recorder = CameraRecordingController(app, native, control, resources, config.storage, ::wake)
+        val slots = MutableList(config.specs.size) { config.slot(it, native, ::wake) }
+        private val size = config.recording.size
+        private val sizeLabel = "${size.width}×${size.height}"
         private var descriptions = descriptions()
-        private var nextReport = 0L
         private val inputs = InputBatch()
         private var lastPollUptime = -1L
         private var lastPollElapsed = 0L
         private var nextGapReport = 0L
         private var liveMask = 0
-        private var lastNotice: RecordingNotice? = null
 
         init {
-            configureLenses(SettingsRepository.fisheyeConfig(app))
+            configureLenses(config.fisheye)
             outputs.bind(native)
         }
 
         private fun descriptions() = Array(slots.size) { i -> slots[i].spec.let { "${it.label}/${it.cameraId}" } }
 
-        fun configureLenses(lenses: SettingsSnapshot.Fisheye) {
+        private fun configureLenses(lenses: SettingsSnapshot.Fisheye) {
             if (!native.configure(lenses)) AppLog.e(TAG, "Lens configuration failed: ${native.lastError()}")
         }
 
-        suspend fun remap() {
-            val next = withContext(MediaParallelism.cameraIo) { cameraSpecs(app, manager) }
-            var changed = 0
-            coroutineScope {
-                for (i in slots.indices) if (slots[i].spec != next[i]) {
-                    changed++
-                    launch {
-                        slots[i].close()
-                        slots[i] = CameraSlot(i, next[i], native)
-                    }
+        suspend fun apply(next: PipelineConfig, plan: PipelinePlan) {
+            if (plan.restartRecording) recorder.stop()
+            if (plan.storage) recorder.applyStorage(next.storage)
+            if (plan.nextSegment) recorder.settingsChanged()
+            if (plan.lenses) configureLenses(next.fisheye)
+            if (slots.indices.any(plan::replaceInput)) {
+                coroutineScope {
+                    for (i in slots.indices) if (plan.replaceInput(i)) launch { slots[i].close() }
                 }
+                for (i in slots.indices) if (plan.replaceInput(i)) slots[i] = next.slot(i, native, ::wake)
+                descriptions = descriptions()
             }
-            if (changed > 0) {
-                AppLog.i(TAG, "Remapped $changed camera slot(s): ${next.joinToString(",") { "${it.name}:${it.cameraId}" }}")
-            }
-            descriptions = descriptions()
-            nextReport = 0
+            config = next
         }
 
         private fun pollInputs(metrics: NativeMetricsSnapshot, elapsed: Long, readStarted: Long) {
@@ -352,7 +359,7 @@ class CameraEngine(
             var changes: StringBuilder? = null
             var warning = false
             for (slot in slots) {
-                val change = slot.poll(control, manager, config.size, metrics, now)
+                val change = slot.poll(control, manager, size, metrics, now)
                 inputs.include(slot.index, slot.monitor, now)
                 if (change == null) continue
                 if (changes == null) changes = StringBuilder()
@@ -382,41 +389,37 @@ class CameraEngine(
             if (warning || slow) AppLog.w(TAG, message) else AppLog.i(TAG, message)
         }
 
-        suspend fun poll(metrics: NativeMetricsSnapshot, readStarted: Long) {
+        suspend fun poll(metrics: NativeMetricsSnapshot, readStarted: Long): Long {
             val now = SystemClock.elapsedRealtime()
             outputs.observe(metrics, now)
             pollInputs(metrics, now, readStarted)
+            liveMask = inputs.liveMask
             preview = PreviewSnapshot(
                 sizeLabel,
                 descriptions,
-                config.size,
+                size,
                 LongArray(slots.size) { if (outputs.ready(it)) metrics.previewFrames(it) else 0L },
                 metrics.compositeFrames,
                 metrics.compositeFpsMilli,
             )
-            if (requested) {
-                if (!inputs.deferDrain(metrics.active)) recorder.poll(config, slots, metrics, now)
-            }
-            if (now >= nextReport || lastStatus?.previewLease != outputs.readyLease || inputs.liveMask != liveMask ||
-                lastStatus?.phase != recorder.phase || lastNotice != recorder.notice ||
-                lastStatus?.completion != RecordingAccess.lifetime.completion.value
-            ) {
-                RecordingAccess.reportDestination(recorder.destinationState())
-                liveMask = inputs.liveMask
-                lastNotice = recorder.notice
-                nextReport = now + 500L
-                publish(
-                    cameraStatus(
-                        slots = slots,
-                        recorder = recorder,
-                        now = now,
-                        compositeSizeLabel = sizeLabel,
-                        compositeFrames = metrics.compositeFrames,
-                        compositeFpsMilli = metrics.compositeFpsMilli,
-                        previewLease = outputs.readyLease,
-                    ),
-                )
-            }
+            val driveWriter = requested && !inputs.deferDrain(metrics.active)
+            if (driveWriter) recorder.poll(config.recording, slots, metrics, now)
+            recording.reportDestination(recorder.destinationState())
+            publish(
+                cameraStatus(
+                    slots = slots,
+                    recorder = recorder,
+                    now = now,
+                    compositeSizeLabel = sizeLabel,
+                    compositeFrames = metrics.compositeFrames,
+                    compositeFpsMilli = metrics.compositeFpsMilli,
+                    previewLease = outputs.readyLease,
+                ),
+            )
+            return controlDeadline(
+                now, lastPollUptime, slots.minOf { it.nextDeadlineMs() }, outputs.deadlineMs,
+                if (driveWriter) recorder.nextDeadlineMs(now) else Long.MAX_VALUE,
+            )
         }
     }
 
@@ -431,6 +434,6 @@ class CameraEngine(
 
     private companion object {
         const val TAG = "CameraEngine"
-        val devices = Semaphore(1)
+        const val INIT_RETRY_MS = 3_000L
     }
 }

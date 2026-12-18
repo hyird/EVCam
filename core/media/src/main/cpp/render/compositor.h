@@ -37,6 +37,7 @@ public:
     Compositor& operator=(const Compositor&) = delete;
 
     bool ready() const;
+    int subscribe() const { return events_->subscribe(); }
     bool invoke(const Command& command, bool redraw = false);
     bool configure(const Scene& scene);
     void signal(const ImageReaderHandle& source);
@@ -72,6 +73,7 @@ private:
     // read the writer's own synchronized state between commands.
     std::unique_ptr<SegmentWriter> writer_;
     std::unique_ptr<EncoderSurface> encoder_;
+    const std::shared_ptr<ControlEvents> events_ = std::make_shared<ControlEvents>();
     std::shared_ptr<RecordingFault> fault_;
     std::shared_ptr<const LensPlan> lenses_;
     bool supportsLut_ = false;
@@ -79,7 +81,7 @@ private:
     // Render thread only.
     RenderCounters counters_;
     MosaicClock mosaic_;
-    RecordingClock recordingClock_{0};
+    RecordingClock recordingClock_{MonotonicNs{}};
     int64_t fpsFrames_ = 0;
     Clock::time_point fpsStart_{};
     WarningGate slowTickWarning_;

@@ -14,6 +14,10 @@
 
 namespace {
 using namespace std::chrono_literals;
+using evcam::RecordingPtsNs;
+using evcam::RecordingPtsUs;
+using evcam::SegmentPtsUs;
+using evcam::WallMs;
 using evcam::writer::BitrateControl;
 using Change = BitrateControl::Result;
 using evcam::writer::GopOrder;
@@ -105,38 +109,40 @@ void periodicRotationWaitsForAnActualGopAfterTheLastIdr() {
     using Action = SegmentTimeline::Action;
     const auto period = GopOrder::periodicFrames("OMX.hantro.video.encoder.hevc");
     // 提示 30 fps，实际 10 fps。边界前最后一帧是 IDR，超时 2.5 秒时仅收到 26 帧。
-    SegmentTimeline timeline(0, 60'000, 30, period);
-    assert(timeline.next(0, true).action == Action::Start);
-    assert(timeline.next(59'900'000, true).action == Action::Append);
+    SegmentTimeline timeline(WallMs{}, 60s, 30, period);
+    assert(timeline.next(RecordingPtsUs{}, true).action == Action::Start);
+    constexpr RecordingPtsUs lastIdr{59'900ms};
+    assert(timeline.next(lastIdr, true).action == Action::Append);
     for (int i = 1; i < group; ++i) {
-        const auto sample = timeline.next(59'900'000 + i * 100'000LL, false);
+        const auto sample = timeline.next(lastIdr + i * 100ms, false);
         assert(sample.action == Action::Append && !sample.requestSync && !sample.syncOverdue);
     }
     auto missing = timeline;
-    assert(timeline.next(62'900'000, true).action == Action::Start);
-    assert(missing.next(62'900'000, false).syncOverdue);
+    assert(timeline.next(RecordingPtsUs{62'900ms}, true).action == Action::Start);
+    assert(missing.next(RecordingPtsUs{62'900ms}, false).syncOverdue);
 
     // 周期跨越边界时，边界前已出的四帧也算在内，不能一律再等 30 帧。
-    SegmentTimeline starved(0, 60'000, 10, GopOrder::periodicFrames("OMX.hantro.video.encoder.avc"));
-    assert(starved.next(59'500'000, true).action == Action::Start);
+    SegmentTimeline starved(WallMs{}, 60s, 10, GopOrder::periodicFrames("OMX.hantro.video.encoder.avc"));
+    constexpr RecordingPtsUs earlyIdr{59'500ms};
+    assert(starved.next(earlyIdr, true).action == Action::Start);
     for (int i = 1; i < group; ++i)
-        assert(!starved.next(59'500'000 + i * 100'000LL, false).syncOverdue);
-    assert(starved.next(62'500'000, false).syncOverdue);
+        assert(!starved.next(earlyIdr + i * 100ms, false).syncOverdue);
+    assert(starved.next(RecordingPtsUs{62'500ms}, false).syncOverdue);
 
-    SegmentTimeline ordinary(0, 60'000, 10, GopOrder::periodicFrames("other.hevc"));
-    assert(ordinary.next(59'900'000, true).action == Action::Start);
+    SegmentTimeline ordinary(WallMs{}, 60s, 10, GopOrder::periodicFrames("other.hevc"));
+    assert(ordinary.next(lastIdr, true).action == Action::Start);
     for (int i = 1; i <= 25; ++i)
-        assert(!ordinary.next(59'900'000 + i * 100'000LL, false).syncOverdue);
-    assert(ordinary.next(62'500'000, false).syncOverdue);
+        assert(!ordinary.next(lastIdr + i * 100ms, false).syncOverdue);
+    assert(ordinary.next(RecordingPtsUs{62'500ms}, false).syncOverdue);
 }
 
 void waitingForIdrSurvivesEmptyPollsButNotStorageOrDrain() {
     using Stage = evcam::RecordingStage;
     evcam::MuxActivity activity;
-    SegmentTimeline timeline(0, 60'000, 10);
+    SegmentTimeline timeline(WallMs{}, 60s, 10);
     assert(activity.reported() == Stage::Codec);
     for (int i = 0; i <= 50; ++i) {
-        const auto sample = timeline.next(i * 100'000LL, evcam::writer::startsWithIdr(avcP, false));
+        const auto sample = timeline.next(RecordingPtsUs{i * 100ms}, evcam::writer::startsWithIdr(avcP, false));
         activity.waitForIdr(sample.action == SegmentTimeline::Action::Skip);
         activity.enter(Stage::Codec);
         assert(activity.reported() == Stage::Keyframe && activity.operation() == Stage::Codec);
@@ -147,7 +153,7 @@ void waitingForIdrSurvivesEmptyPollsButNotStorageOrDrain() {
         activity.enter(Stage::Codec);
         assert(activity.reported() == Stage::Keyframe);
     }
-    const auto first = timeline.next(5'100'000, evcam::writer::startsWithIdr(avcIdr, false));
+    const auto first = timeline.next(RecordingPtsUs{5100ms}, evcam::writer::startsWithIdr(avcIdr, false));
     assert(first.action == SegmentTimeline::Action::Start);
     activity.waitForIdr(first.action == SegmentTimeline::Action::Skip);
     activity.enter(Stage::Write);
@@ -217,7 +223,7 @@ void congestedLanesCannotOverwriteUnfinishedGroups() {
     assert(!order.matches(20'000 * group, true, avcIdr, false));
     constexpr int64_t blocked = 2 * group * 20'000;
     constexpr int64_t resumed = blocked + 400'000;
-    SegmentTimeline timeline(0, group * 20, 50);
+    SegmentTimeline timeline(WallMs{}, group * 20ms, 50);
     for (int i = 0; i < 2 * group; ++i) {
         if (i < group) {
             assert(!order.canSubmit());
@@ -231,9 +237,9 @@ void congestedLanesCannotOverwriteUnfinishedGroups() {
         const bool sync = i % group == 0;
         if (sync) assert(!order.matches(20'000 * i, false, avcP, false));
         assert(order.matches(20'000 * i, sync, avcIdr, false));
-        const auto sample = timeline.next(20'000 * i, sync);
+        const auto sample = timeline.next(RecordingPtsUs{20ms * i}, sync);
         assert((sample.action == SegmentTimeline::Action::Start) == sync);
-        assert(sample.presentationUs == 20'000 * (i % group));
+        assert(sample.presentationUs == SegmentPtsUs{20ms * (i % group)});
         order.complete();
     }
     assert(!order.empty() && order.outputLane() == 0);
@@ -261,9 +267,9 @@ void renderHintDoesNotReserveAnInputOrOverrideALateBoundary() {
 void backlogAllowsBothCodecsToWorkBeforeAnyOutput() {
     evcam::CodecBacklog backlog;
     for (int i = 0; i < group + 3; ++i)
-        assert(backlog.admit(15'000'000 * i, i, 0, group));
-    assert(!backlog.admit(15'000'000LL * (group + 3), group + 3, 0, group));
-    assert(backlog.admit(15'000'000LL * (group + 4), group + 3, 1, group));
+        assert(backlog.admit(RecordingPtsNs{15ms * i}, i, 0, group));
+    assert(!backlog.admit(RecordingPtsNs{15ms * (group + 3)}, group + 3, 0, group));
+    assert(backlog.admit(RecordingPtsNs{15ms * (group + 4)}, group + 3, 1, group));
 }
 
 void concurrentReuseKeepsIrregularCaptureTimes() {
@@ -277,14 +283,14 @@ void concurrentReuseKeepsIrregularCaptureTimes() {
             assert(lane == (i / group) % 2);
         }
     });
-    SegmentTimeline timeline(0, 600'000, 30);
+    SegmentTimeline timeline(WallMs{}, 600s, 30);
     for (int i = 0; i < count; ++i) {
         while (order.empty()) std::this_thread::yield();
         assert(order.outputLane() == (i / group) % 2);
         const bool sync = i % group == 0;
         assert(!order.matches(pts(i + 1), sync, hevcIdr, true));
         assert(order.matches(pts(i), sync, hevcIdr, true));
-        assert(timeline.next(pts(i), sync).presentationUs == pts(i));
+        assert(timeline.next(RecordingPtsUs{pts(i)}, sync).presentationUs == SegmentPtsUs{pts(i)});
         order.complete();
     }
     encoder.join();

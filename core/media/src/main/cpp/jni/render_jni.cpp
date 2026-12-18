@@ -5,6 +5,7 @@
 #include "render/compositor.h"
 #include "render/native_window.h"
 #include "render/watermark.h"
+#include "storage/storage.h"
 
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -33,32 +35,43 @@ struct SegmentListener {
     JavaVM* vm = nullptr;
     jobject target = nullptr;
     jmethodID method = nullptr;
+    jclass identityType = nullptr;
+    jmethodID identityConstructor = nullptr;
 
     ~SegmentListener() {
         JNIEnv* env = nullptr;
-        if (target && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
-            env->DeleteGlobalRef(target);
+        if (vm && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+            if (target) env->DeleteGlobalRef(target);
+            if (identityType) env->DeleteGlobalRef(identityType);
         }
     }
 
-    void notify(const std::string& path, const std::vector<uint8_t>& rgba) const {
+    void notify(const SegmentTransaction& transaction, const PublishedSegment* published) const {
         JNIEnv* env = nullptr;
         bool attachedHere = false;
         const jint state = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
         if (state == JNI_EDETACHED) {
             JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("EVCamPublish"), nullptr};
             if (vm->AttachCurrentThread(&env, &args) != JNI_OK) {
-                setError("Cannot attach segment notification thread");
-                return;
+                throw std::runtime_error("Cannot attach segment notification thread");
             }
             attachedHere = true;
         } else if (state != JNI_OK) {
-            setError("Cannot obtain JNIEnv for segment notification");
-            return;
+            throw std::runtime_error("Cannot obtain JNIEnv for segment notification");
         }
-        if (auto text = env->NewStringUTF(path.c_str())) {
-            jbyteArray pixels = nullptr;
-            if (!rgba.empty()) {
+        auto path = published ? env->NewStringUTF(published->path.c_str()) : nullptr;
+        jobject identity = nullptr;
+        jbyteArray pixels = nullptr;
+        if (path && published->identity) {
+            const auto& id = *published->identity;
+            identity = env->NewObject(identityType, identityConstructor, path,
+                static_cast<jlong>(id.directoryDevice), static_cast<jlong>(id.directoryInode),
+                static_cast<jlong>(id.device), static_cast<jlong>(id.inode), static_cast<jlong>(id.length),
+                static_cast<jlong>(id.modifiedSeconds), static_cast<jlong>(id.modifiedNanos),
+                static_cast<jlong>(id.changedSeconds), static_cast<jlong>(id.changedNanos));
+            if (!identity) env->ExceptionClear();  // The path is still indexable without a cover.
+            const auto& rgba = published->thumbnail;
+            if (identity && !rgba.empty()) {
                 pixels = env->NewByteArray(static_cast<jsize>(rgba.size()));
                 if (pixels) {
                     env->SetByteArrayRegion(pixels, 0, static_cast<jsize>(rgba.size()),
@@ -67,16 +80,24 @@ struct SegmentListener {
                     env->ExceptionClear();
                 }
             }
-            env->CallVoidMethod(target, method, text, pixels);
-            if (pixels) env->DeleteLocalRef(pixels);
-            env->DeleteLocalRef(text);
         }
-        if (env->ExceptionCheck()) {
+        if (!env->ExceptionCheck()) {
+            const auto& id = transaction.id;
+            env->CallVoidMethod(target, method, static_cast<jlong>(id.sessionId),
+                static_cast<jlong>(id.segmentId), static_cast<jlong>(id.destinationId),
+                static_cast<jint>(transaction.phase), static_cast<jint>(transaction.fault),
+                path, pixels, identity);
+        }
+        const bool failed = env->ExceptionCheck();
+        if (failed) {
             env->ExceptionDescribe();
             env->ExceptionClear();
-            setError("Segment index notification failed");
         }
+        if (pixels) env->DeleteLocalRef(pixels);
+        if (identity) env->DeleteLocalRef(identity);
+        if (path) env->DeleteLocalRef(path);
         if (attachedHere) vm->DetachCurrentThread();
+        if (failed) throw std::runtime_error("Cannot deliver segment result");
     }
 };
 
@@ -260,6 +281,11 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_create(JNIEnv*, jobject) {
     return 0;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_hyird_evcam_media_jni_GlesNative_subscribe(JNIEnv*, jobject, jlong handle) {
+    return owner(handle).subscribe();
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_hyird_evcam_media_jni_GlesNative_release(JNIEnv*, jobject, jlong handle) {
     std::unique_ptr<Compositor> compositor(reinterpret_cast<Compositor*>(handle));
@@ -375,15 +401,30 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_startRecordingNative(
     }
     auto listenerType = env->GetObjectClass(listener);
     if (!listenerType) return invalid;
-    callback->method = env->GetMethodID(listenerType, "onNativeSegmentFinalized", "(Ljava/lang/String;[B)V");
+    const auto bind = env->GetMethodID(listenerType, "bindNativeSession", "()J");
+    if (bind) callback->method = env->GetMethodID(listenerType, "onNativeSegmentResult",
+        "(JJJIILjava/lang/String;[BLio/github/hyird/evcam/domain/storage/PlaybackIdentity;)V");
     env->DeleteLocalRef(listenerType);
-    if (!callback->method || env->ExceptionCheck()) {
+    if (callback->method) {
+        if (auto type = env->FindClass("io/github/hyird/evcam/domain/storage/PlaybackIdentity")) {
+            callback->identityConstructor = env->GetMethodID(type, "<init>", "(Ljava/lang/String;JJJJJJJJJ)V");
+            if (callback->identityConstructor) callback->identityType = static_cast<jclass>(env->NewGlobalRef(type));
+            env->DeleteLocalRef(type);
+        }
+    }
+    if (!callback->identityType || env->ExceptionCheck()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        setError("Cannot locate segment notification callback");
+        setError("Cannot locate segment result protocol");
         return invalid;
     }
     callback->target = env->NewGlobalRef(listener);
     if (!callback->target) return invalid;
+    config.sessionId = env->CallLongMethod(listener, bind);
+    if (env->ExceptionCheck() || config.sessionId <= 0) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        setError("Segment listener already bound to another writer");
+        return invalid;
+    }
 
     WatermarkAtlas atlas;
     if (!bakeWatermarkAtlas(env, config.width, config.height, atlas))
@@ -391,7 +432,9 @@ Java_io_github_hyird_evcam_media_jni_GlesNative_startRecordingNative(
 
     const RecordingStage stage = owner(handle).startRecording(
         config, std::move(atlas),
-        [callback](const std::string& name, const std::vector<uint8_t>& rgba) { callback->notify(name, rgba); });
+        [callback](const SegmentTransaction& transaction, const PublishedSegment* published) {
+            callback->notify(transaction, published);
+        });
     return static_cast<jint>(stage);
 }
 

@@ -15,12 +15,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.hyird.evcam.domain.settings.RecordingCodec
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import io.github.hyird.evcam.domain.storage.PlaybackIdentity
 import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeCompositor
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
 import io.github.hyird.evcam.media.playback.PlaybackImages
+import io.github.hyird.evcam.media.playback.SegmentListener
 import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.EncodingProfiles
 import io.github.hyird.evcam.media.recording.RecordingStage
@@ -142,9 +143,10 @@ class RecordingSurfaceTest {
                 codecName = "", hevc = false, hardware = false, dual = false,
                 width = 320, height = 240, rateHint = 60, bitrates = 2_000_000..2_000_000,
             )
+            val published = mutableListOf<PlaybackIdentity?>()
+            val listener = SegmentListener(1) { _, _, identity -> published += identity }
             val stage = GlesNative.startRecording(
-                handle, output.absolutePath, requested, 60_000, 1_704_067_200_000L, 0,
-                PlaybackCacheMaintainer.SegmentListener(context),
+                handle, output.absolutePath, requested, 60_000, 1_704_067_200_000L, 0, listener,
             )
             // Reported instance counts do not guarantee sufficient resources at runtime.
             if (profile != null) assumeTrue(GlesNative.getLastError(), stage != RecordingStage.CODEC)
@@ -190,10 +192,17 @@ class RecordingSurfaceTest {
             assertEquals(RecordingStage.NONE, result)
             val entry = NativePlayback.scan(arrayOf(output.absolutePath), photos = false).single()
             val file = File(entry.path)
+            assertEquals(entry.identity, published.single())
+            assertEquals(file, listener.latest)
             verifySamples(file, captures, profile)
             verifyMosaic(file)
-            assertTrue(PlaybackImages.generateThumbnail(file))
-            val thumbnail = BitmapFactory.decodeFile(File(output, "${entry.key}.jpg").absolutePath)
+            val jpeg = File(output, "${entry.key}.jpg")
+            val stale = entry.identity.copy(directoryInode = entry.identity.directoryInode + 1)
+            assertFalse(PlaybackImages.generateThumbnail(stale, ByteArray(320 * 180 * 4)))
+            assertFalse(jpeg.exists())
+            assertFalse(output.listFiles()!!.any { it.name.startsWith(".evcam-") })
+            assertTrue(PlaybackImages.generateThumbnail(entry.identity))
+            val thumbnail = BitmapFactory.decodeFile(jpeg.absolutePath)
             assertTrue(thumbnail.width > 0 && thumbnail.height > 0)
             thumbnail.recycle()
         } finally {

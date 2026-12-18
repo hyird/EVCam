@@ -3,13 +3,11 @@ package io.github.hyird.evcam.service.preview
 import android.content.Context
 import android.provider.Settings
 import android.view.Surface
-import io.github.hyird.evcam.media.camera.CameraEngine
 import io.github.hyird.evcam.platform.settings.SettingsRepository
 import io.github.hyird.evcam.ui.fisheye.FisheyePreviewOverlay
 
 internal class FisheyePreviewController(
     private val context: Context,
-    private val engine: CameraEngine,
     private val leases: PreviewLeaseManager<Surface>,
     private val isDisplayPowerOn: () -> Boolean,
     private val showToast: (String) -> Unit,
@@ -21,7 +19,6 @@ internal class FisheyePreviewController(
         if (!Settings.canDrawOverlays(context)) return showToast("鱼眼预览需要悬浮窗权限")
         if (leases.session != null) return showToast("补盲显示中，暂不打开鱼眼预览")
         val config = SettingsRepository.fisheyeConfig(context)
-        engine.applyFisheyeSettings(config)
         val label = config.paramsForIndex(index).label
         val current = active
         if (current?.index == index) return current.view.show(label, index)

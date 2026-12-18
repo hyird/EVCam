@@ -7,7 +7,7 @@ import android.content.IntentFilter
 import android.os.Environment
 import android.os.storage.StorageManager
 import androidx.core.content.ContextCompat
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
@@ -22,6 +22,7 @@ internal class StorageEvents(
     onChange: (ejectedRoot: String?) -> Unit,
 ) : BroadcastReceiver(), AutoCloseable {
     private var registered = false
+    private val playback = context.evcam.media.playback
     private val events = VolumeEvents(
         scope,
         verifyMount = { root -> withContext(Dispatchers.IO) { isWritableUsb(root) } },
@@ -29,8 +30,8 @@ internal class StorageEvents(
             StoragePathHelper.clearCache()
             onChange(root)
         },
-        recover = { PlaybackCacheMaintainer.recover(context) },
-        refresh = { PlaybackCacheMaintainer.scheduleRefresh(context) },
+        recover = playback::recover,
+        refresh = playback::scheduleRefresh,
     )
 
     fun start() {
@@ -44,7 +45,7 @@ internal class StorageEvents(
         ContextCompat.registerReceiver(context, this, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         registered = true
         StoragePathHelper.clearCache()
-        PlaybackCacheMaintainer.recover(context)
+        playback.recover()
     }
 
     override fun onReceive(context: Context, intent: Intent) {

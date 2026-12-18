@@ -22,6 +22,8 @@ internal class CameraSlot(
     val index: Int,
     val spec: CameraSpec,
     private val compositor: NativeCompositor,
+    private val source: CameraSource,
+    private val wake: () -> Unit,
 ) {
     private var transition: Job? = null
     private var camera = 0L
@@ -34,6 +36,18 @@ internal class CameraSlot(
     var unsupportedSize: Size? = null
         private set
 
+    fun nextDeadlineMs(): Long = when {
+        transition?.isCompleted == false || unsupportedSize != null || live -> Long.MAX_VALUE
+        camera == 0L -> monitor.retryAt
+        else -> monitor.deadlineMs
+    }
+
+    private fun transition(control: CoroutineScope, action: suspend () -> Unit) {
+        transition = control.launch { action() }.also { job ->
+            job.invokeOnCompletion { cause -> if (cause == null) wake() }
+        }
+    }
+
     // Polling never joins a slow HAL. Independent camera opens and closes run on cameraIo.
     fun poll(
         control: CoroutineScope, manager: CameraManager, requestedSize: Size, metrics: NativeMetricsSnapshot, now: Long,
@@ -45,7 +59,7 @@ internal class CameraSlot(
             val change = monitor.observe(now, metrics.online(index), latched)
             if (change == InputChange.Reconnect || change == InputChange.FirstFrameTimeout) {
                 if (change == InputChange.FirstFrameTimeout) timedOut = activePlan?.format
-                transition = control.launch { releaseCamera() }
+                transition(control) { releaseCamera() }
             } else if (firstFrame && monitor.live) {
                 AppLog.perf(TAG, "firstFrame", now - monitor.openedAt, "${spec.name}/${spec.cameraId}")
             }
@@ -54,7 +68,7 @@ internal class CameraSlot(
         // A different size or camera mapping creates a fresh slot. Retrying the same
         // unsupported stream configuration cannot make it available.
         if (requestedSize != unsupportedSize && monitor.mayOpen(now)) {
-            transition = control.launch {
+            transition(control) {
                 open(manager, requestedSize)
                 val finishedAt = SystemClock.uptimeMillis()
                 if (camera != 0L) monitor.opened(finishedAt, latched)
@@ -66,7 +80,7 @@ internal class CameraSlot(
 
     private suspend fun open(manager: CameraManager, requestedSize: Size) {
         val plans = try {
-            withContext(hardware) { CameraDeviceCapabilities.inputs(manager, spec.cameraId, requestedSize, timedOut) }
+            withContext(hardware) { source.inputs(manager, requestedSize, timedOut) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: CameraAccessException) {

@@ -2,7 +2,6 @@
 
 #include "segment_name.h"
 #include "staged_video.h"
-#include "storage.h"
 
 #include <cerrno>
 #include <ctime>
@@ -48,6 +47,7 @@ SegmentFile& SegmentFile::operator=(SegmentFile&& other) noexcept {
         flushedEnd_ = std::exchange(other.flushedEnd_, 0);
         hintedEnd_ = std::exchange(other.hintedEnd_, 0);
         identity_ = other.identity_;
+        published_ = std::exchange(other.published_, std::nullopt);
         stem_ = std::move(other.stem_);
         staging_ = std::move(other.staging_);
         index_ = std::move(other.index_);
@@ -59,6 +59,7 @@ SegmentFile& SegmentFile::operator=(SegmentFile&& other) noexcept {
 SegmentFile::~SegmentFile() { discard(); }
 
 bool SegmentFile::create(const std::string& directory, int64_t wallMs, int64_t preallocateBytes) {
+    published_.reset();
     char timestamp[16];
     if (!timestampAt(wallMs, timestamp)) return false;
     stem_ = directory;
@@ -203,6 +204,16 @@ Publication SegmentFile::publish() {
     // 拔盘或换盘时，检查、占位和改名必须落在同一个目录实例。
     if (result && !currentDirectory(directoryFd_, parent)) result = {"stat-directory", errno};
     if (result) result = publishExclusive(directoryFd_, base, target);
+    if (result) {
+        // Capture ctime after installation and link cleanup, through the very
+        // directory we committed to. A lost identity only drops the cover.
+        struct stat directory{}, installed{};
+        if (fstat(directoryFd_, &directory) == 0 &&
+            fstatat(directoryFd_, target.c_str() + base, &installed, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(installed.st_mode) && installed.st_nlink == 1 && unchanged(identity_, installed)) {
+            published_ = storage::identityOf(directory, installed);
+        }
+    }
     close(std::exchange(directoryFd_, -1));
     retireStaging(path_);
     if (result.installed()) path_ = std::move(target);

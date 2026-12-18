@@ -2,6 +2,8 @@ package io.github.hyird.evcam.platform.storage
 
 import android.content.Context
 import android.os.Environment
+import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import io.github.hyird.evcam.platform.settings.settingsStore
 import java.io.File
 
 object StoragePathHelper {
@@ -11,30 +13,35 @@ object StoragePathHelper {
     private const val RECORDINGS_DIR = "recordings"
     private const val PHOTO_DIR_NAME = "EVCam_Photo"
 
-    fun preferredLocation(context: Context): StorageLocation =
-        StorageLocationSettings.selectedLocation(context)
+    fun preferredLocation(storage: SettingsSnapshot.Storage): StorageLocation =
+        StorageLocation.entries.firstOrNull { it.name == storage.location } ?: StorageLocation.INTERNAL
 
     fun clearCache() = UsbStorageDetector.clearCache()
 
     fun availableUsbMount(context: Context): File? =
-        UsbStorageDetector.availableUsbVideoDir(context, OUTPUT_DIR_NAME)
+        UsbStorageDetector.availableUsbVideoDir(context, context.settingsStore.current.storage, OUTPUT_DIR_NAME)
 
     fun availableUsbPhotoMount(context: Context): File? =
-        UsbStorageDetector.availableUsbPhotoDir(context, PHOTO_DIR_NAME)
+        UsbStorageDetector.availableUsbPhotoDir(context, context.settingsStore.current.storage, PHOTO_DIR_NAME)
 
     fun storageDebugInfo(context: Context): List<String> =
-        UsbStorageDetector.debugInfo(context, OUTPUT_DIR_NAME)
+        UsbStorageDetector.debugInfo(context, context.settingsStore.current.storage, OUTPUT_DIR_NAME)
 
     data class RecordingTarget(val location: StorageLocation, val directory: File)
 
-    fun recordingTarget(context: Context, location: StorageLocation = preferredLocation(context)): RecordingTarget {
+    fun recordingTarget(
+        context: Context,
+        storage: SettingsSnapshot.Storage,
+        location: StorageLocation = preferredLocation(storage),
+    ): RecordingTarget {
         val root = when (location) {
-            StorageLocation.USB -> availableUsbMount(context) ?: return recordingTarget(context, StorageLocation.INTERNAL)
+            StorageLocation.USB -> UsbStorageDetector.availableUsbVideoDir(context, storage, OUTPUT_DIR_NAME)
             StorageLocation.INTERNAL -> internalDir(context)
             StorageLocation.PUBLIC_DCIM -> publicDcimDir()
         }
         // Rolling cleanup is scoped to the new recording directory, never the old library.
-        return RecordingTarget(location, File(root, RECORDINGS_DIR).apply { mkdirs() })
+        val directory = File(root ?: internalDir(context), RECORDINGS_DIR).apply { mkdirs() }
+        return RecordingTarget(if (root == null) StorageLocation.INTERNAL else location, directory)
     }
 
     fun playbackScanDirs(context: Context): List<File> {

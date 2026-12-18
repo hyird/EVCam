@@ -127,7 +127,7 @@ void ImageAcquirer::bind(std::shared_ptr<ImageReaderHandle> input) {
     input_ = std::move(input);
     clock_ = {};
     health_ = {};
-    lastSensorNs_.store(0, std::memory_order_release);
+    lastSensorNs_.store({}, std::memory_order_release);
     fenceWarnings_ = {};
     acquireWarnings_ = {};
     lastLatchNs_ = 0;
@@ -183,13 +183,13 @@ bool ImageAcquirer::synchronize(const ImageImportContext& context, PendingImage&
     return result != AcquireWait::Failed;
 }
 
-std::optional<int64_t> ImageAcquirer::latch(ImageImportContext& context, int64_t arrivalNs) {
+std::optional<MappedNs> ImageAcquirer::latch(ImageImportContext& context, MonotonicNs arrivalNs) {
     if (!input_) return std::nullopt;
     ++perf_.attempts;
-    const int64_t start = monotonicNs();
-    perf_.queueMaxNs = std::max(perf_.queueMaxNs, start - arrivalNs);
+    const MonotonicNs start = Clock::now();
+    perf_.queueMaxNs = std::max<int64_t>(perf_.queueMaxNs, (start - arrivalNs).count());
     PendingImage pending(*input_);
-    perf_.acquireMaxNs = std::max(perf_.acquireMaxNs, pending.acquiredNs - start);
+    perf_.acquireMaxNs = std::max<int64_t>(perf_.acquireMaxNs, pending.acquiredNs - start.time_since_epoch().count());
     if (pending.status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
         ++perf_.empty;
         return std::nullopt;
@@ -207,7 +207,8 @@ std::optional<int64_t> ImageAcquirer::latch(ImageImportContext& context, int64_t
         acquireError(acquireWarnings_, input_->slot, "AImage_getTimestamp", result);
         return std::nullopt;
     }
-    if (lastLatchNs_ && sensorNs == lastSensorNs_.load(std::memory_order_relaxed)) {
+    const SensorNs sensor{sensorNs};
+    if (lastLatchNs_ && sensor == lastSensorNs_.load(std::memory_order_relaxed)) {
         ++perf_.duplicate;
         return std::nullopt;
     }
@@ -225,16 +226,16 @@ std::optional<int64_t> ImageAcquirer::latch(ImageImportContext& context, int64_t
 
     if (currentFrame_) currentFrame_->replacedNs = monotonicNs();
     currentFrame_ = std::move(frame);
-    const auto timestamp = clock_.latch(sensorNs, arrivalNs);
+    const auto timestamp = clock_.latch(sensor, arrivalNs);
     if (timestamp) {
         ++perf_.latched;
         lastLatchNs_ = monotonicNs();
         perf_.importMaxNs = std::max(perf_.importMaxNs, lastLatchNs_ - importStart);
         // Sensor clocks need not match CLOCK_MONOTONIC. Only measure excess
         // delivery delay above FrameClock's estimated baseline.
-        perf_.jitterMaxNs = std::max(perf_.jitterMaxNs, arrivalNs - *timestamp);
-        lastSensorNs_.store(sensorNs, std::memory_order_release);
-        health_.received(InputHealth::Time(std::chrono::nanoseconds(arrivalNs)));
+        perf_.jitterMaxNs = std::max<int64_t>(perf_.jitterMaxNs, (mappedAt(arrivalNs) - *timestamp).count());
+        lastSensorNs_.store(sensor, std::memory_order_release);
+        health_.received(arrivalNs);
     }
     return timestamp;
 }

@@ -21,7 +21,8 @@ constexpr int64_t kDefaultDrainMs = 2'000;
 
 struct SegmentWriter::Impl {
     Impl(const RecordingConfig& config, Finalized finalized, const std::shared_ptr<RecordingFault>& fault)
-        : fault(fault), drain(config, queue), muxer(config, std::move(finalized), activity),
+        : fault(fault), activity(fault->events()), drain(config, queue),
+          muxer(config, std::move(finalized), activity, *fault),
           input(config, activity, muxer) {}
 
     ~Impl() { stop(kDefaultDrainMs); }
@@ -105,7 +106,7 @@ struct SegmentWriter::Impl {
 
 std::unique_ptr<SegmentWriter> SegmentWriter::start(const RecordingConfig& config, Finalized finalized,
                                                      const std::shared_ptr<RecordingFault>& fault) {
-    if (config.width <= 0 || config.height <= 0 || config.bitrate <= 0 || config.rateHint <= 0 ||
+    if (config.sessionId <= 0 || config.width <= 0 || config.height <= 0 || config.bitrate <= 0 || config.rateHint <= 0 ||
         config.segmentDurationMs <= 0 || config.startWallMs < 0 || config.reservedBytes < 0) {
         setError("Invalid recording configuration");
         fault->record(Stage::Configuration, lastError());
@@ -137,7 +138,7 @@ bool SegmentWriter::storageBackedUp() const {
     ++impl_->storageDrops;
     return true;
 }
-bool SegmentWriter::failed() const { return impl_->failed.load(); }
+bool SegmentWriter::failed() const { return impl_->fault->stage() != Stage::None; }
 RecordingFault& SegmentWriter::fault() const { return *impl_->fault; }
 
 WriterProgress SegmentWriter::progress() const {

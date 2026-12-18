@@ -2,8 +2,10 @@ package io.github.hyird.evcam.media.playback
 
 import io.github.hyird.evcam.domain.storage.PlaybackEditResult
 import io.github.hyird.evcam.media.playback.PlaybackMaintenance.Refresh
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -61,9 +63,10 @@ class PlaybackMaintenanceTest {
     }
 
     @Test fun indexHintsCannotSuppressDiscoveryOfUnindexedRecordingsWhileRecording() {
-        val state = PlaybackMaintenance()
+        var recording = false
+        val state = PlaybackMaintenance { recording }
         assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
-        state.recordingActive = true
+        recording = true
         assertFalse(state.requestRefresh(Refresh.INDEX, 2))
         assertEquals(Refresh.INDEX, state.beginRefresh(3))
         state.finishRefresh()
@@ -71,17 +74,23 @@ class PlaybackMaintenanceTest {
     }
 
     @Test fun recoveryUpgradesPendingRefreshAndAMountDuringRepairGetsOneMorePass() = runTest {
-        val state = PlaybackMaintenance()
+        lateinit var recovery: RecoveryCoordinator
+        val state = PlaybackMaintenance { recovery.busy }
+        val repaired = mutableListOf<Int>()
+        var volume = 1
+        recovery = RecoveryCoordinator(this, recoverFiles = {
+            repaired += volume
+            if (volume == 1) {
+                volume = 2
+                repeat(200) { recovery.request() }
+            }
+        }, settled = {
+            assertFalse(state.requestRefresh(Refresh.RECOVERY, 2))
+        }, report = { throw it })
         assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
-        assertTrue(state.requestRecovery())
-        assertFalse(state.requestRecovery())
-        state.beginRecovery()
-        assertTrue(state.requestRecovery())
-        assertFalse(state.requestRecovery())
-        assertFalse(state.finishRecovery())
-        state.beginRecovery()
-        assertTrue(state.finishRecovery())
-        assertFalse(state.requestRefresh(Refresh.RECOVERY, 2))
+        repeat(200) { recovery.request() }
+        testScheduler.runCurrent()
+        assertEquals(listOf(1, 2), repaired)
         assertEquals(Refresh.RECOVERY, state.beginRefresh(3))
         assertTrue(state.requestRefresh(Refresh.RECOVERY, 4))
         state.finishRefresh()
@@ -89,55 +98,81 @@ class PlaybackMaintenanceTest {
     }
 
     @Test fun interruptedRecoveryWaitsForTheLastStopAndCoalescesNewMounts() = runTest {
-        val state = PlaybackMaintenance()
-        assertTrue(state.requestRecovery())
-        state.beginRecovery()
-        state.recordingActive = true
-        assertFalse(state.finishRecovery())
-        assertTrue(state.requestRecovery())
-        val retry = launch(start = CoroutineStart.UNDISPATCHED) { state.beginRecovery() }
-        assertFalse(retry.isCompleted)
-        assertFalse(state.requestRecovery())
-        state.recordingActive = false
-        state.recordingActive = true
+        val results = mutableListOf<String>()
+        lateinit var recovery: RecoveryCoordinator
+        recovery = RecoveryCoordinator(this, recoverFiles = {
+            results += "repair"
+            if (results.size == 1) recovery.recordingActive = true
+        }, settled = { results += "refresh" }, report = { throw it })
+        recovery.request()
         testScheduler.runCurrent()
-        assertFalse(retry.isCompleted)
-        state.recordingActive = false
-        retry.join()
-        assertTrue(state.finishRecovery())
+        repeat(200) { recovery.request() }
+        recovery.recordingActive = false
+        recovery.recordingActive = true
+        testScheduler.runCurrent()
+        assertEquals(listOf("repair"), results)
+        recovery.recordingActive = false
+        testScheduler.runCurrent()
+        assertEquals(listOf("repair", "repair", "refresh"), results)
+        assertFalse(recovery.busy)
     }
 
     @Test fun cancellingAParkedRecoveryReleasesTheQueueForTheNextMount() = runTest {
-        val state = PlaybackMaintenance()
-        state.recordingActive = true
-        assertTrue(state.requestRecovery())
-        val parked = launch(start = CoroutineStart.UNDISPATCHED) { state.beginRecovery() }
-        parked.cancel()
-        parked.join()
-        state.recordingActive = false
-        assertTrue(state.requestRecovery())
-        state.beginRecovery()
-        assertTrue(state.finishRecovery())
+        val owner = Job()
+        val results = mutableListOf<String>()
+        val recovery = RecoveryCoordinator(CoroutineScope(coroutineContext + owner),
+            { results += "repair" }, { results += "refresh" }, { throw it })
+        recovery.recordingActive = true
+        recovery.request()
+        testScheduler.runCurrent()
+        owner.cancelChildren()
+        testScheduler.runCurrent()
+        recovery.recordingActive = false
+        assertFalse(recovery.busy)
+        recovery.request()
+        testScheduler.runCurrent()
+        assertEquals(listOf("repair", "refresh"), results)
+        owner.complete()
     }
 
     @Test fun failedWriterStartupBeforeNativeRecoveryReturnsStillRequiresAFreshPass() = runTest {
-        val state = PlaybackMaintenance()
-        assertTrue(state.requestRecovery())
-        state.beginRecovery()
-        state.recordingActive = true
-        state.recordingActive = false
-        assertFalse(state.finishRecovery())
-        assertTrue(state.requestRecovery())
-        state.beginRecovery()
-        assertTrue(state.finishRecovery())
+        lateinit var recovery: RecoveryCoordinator
+        var passes = 0
+        var refreshedAt = 0
+        recovery = RecoveryCoordinator(this, recoverFiles = {
+            if (++passes == 1) {
+                recovery.recordingActive = true
+                recovery.recordingActive = false
+            }
+        }, settled = { refreshedAt = passes }, report = { throw it })
+        recovery.request()
+        testScheduler.runCurrent()
+        assertEquals(2, refreshedAt)
+    }
+
+    @Test fun unmountDuringRepairRefreshesPartialResultsAndDoesNotSuppressNextMount() = runTest {
+        var mounted = false
+        val events = mutableListOf<String>()
+        val recovery = RecoveryCoordinator(this, recoverFiles = {
+            if (!mounted) throw IOException("unmounted")
+            events += "repaired"
+        }, settled = { events += "refresh" }, report = { events += it.message!! })
+        recovery.request()
+        testScheduler.runCurrent()
+        assertFalse(recovery.busy)
+        mounted = true
+        recovery.request()
+        testScheduler.runCurrent()
+        assertEquals(listOf("unmounted", "refresh", "repaired", "refresh"), events)
     }
 
     @Test fun periodicRefreshRechecksRecordingAndRecentForegroundScanAtExecution() {
-        val state = PlaybackMaintenance()
+        var recording = false
+        val state = PlaybackMaintenance { recording }
         assertTrue(state.requestRefresh(Refresh.PERIODIC, 1))
-        state.recordingActive = true
+        recording = true
         assertNull(state.beginRefresh(2))
-        state.recordingActive = false
+        recording = false
         assertTrue(state.requestRefresh(Refresh.PERIODIC, 3))
         state.scanned(4)
         assertNull(state.beginRefresh(5))

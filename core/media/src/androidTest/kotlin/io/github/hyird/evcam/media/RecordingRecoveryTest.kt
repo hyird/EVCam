@@ -9,7 +9,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.hyird.evcam.media.jni.GlesNative
 import io.github.hyird.evcam.media.jni.NativeMetricsSnapshot
 import io.github.hyird.evcam.media.jni.NativePlayback
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.playback.SegmentListener
 import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.RecordingStage
 import kotlinx.coroutines.runBlocking
@@ -40,6 +40,8 @@ class RecordingRecoveryTest {
                 GlesNative.getLastError()
             }
             surface = producer
+            var sessionId = 0L
+            val published = mutableListOf<String>()
             fun startIn(target: File) {
                 val profile = EncodingProfile(
                     codecName = "", hevc = false, hardware = false, dual = false,
@@ -47,7 +49,7 @@ class RecordingRecoveryTest {
                 )
                 val stage = GlesNative.startRecording(
                     handle, target.absolutePath, profile, 60_000, 1_704_067_200_000L, 0,
-                    PlaybackCacheMaintainer.SegmentListener(context),
+                    SegmentListener(++sessionId) { path, _, _ -> published += path },
                 )
                 check(stage == RecordingStage.NONE) { "$stage: ${GlesNative.getLastError()}" }
                 val metrics = NativeMetricsSnapshot()
@@ -74,6 +76,7 @@ class RecordingRecoveryTest {
                 assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
                 ByteArray(stream.length().toInt()).also { stream.readFully(it) }
             }
+            assertEquals(final.path, published.single())
             val samples = timestamps(final)
             assertTrue(samples.size >= 4)
             val complete = final.readBytes()
@@ -89,6 +92,8 @@ class RecordingRecoveryTest {
             assertTrue(live.isFile && !final.exists())
             assertArrayEquals(journal, File(live.path + ".idx").readBytes())
             assertEquals(RecordingStage.NONE, runBlocking { GlesNative.stopRecording(handle, 2_000) {} })
+            assertEquals(2, published.size)
+            assertTrue(published.last().startsWith(File(root, "other").path + "/"))
             val broken = File(directory, "20240201_000001.mp4.recording")
             val corrupt = File(directory, "20240201_000002.mp4.recording")
             val tail = File(directory, "20240201_000003.mp4.recording")

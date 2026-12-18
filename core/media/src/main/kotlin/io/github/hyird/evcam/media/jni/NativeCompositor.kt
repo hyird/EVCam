@@ -5,7 +5,7 @@ import io.github.hyird.evcam.domain.camera.CAMERA_SLOT_COUNT
 import io.github.hyird.evcam.domain.settings.BlindSpotCorrection
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.media.camera.CapturePlan
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
+import io.github.hyird.evcam.media.playback.SegmentListener
 import io.github.hyird.evcam.media.recording.EncodingProfile
 import io.github.hyird.evcam.media.recording.RecordingStage
 import java.io.File
@@ -15,6 +15,12 @@ internal class NativeCompositor : AutoCloseable {
     private var handle = if (GlesNative.isLoaded) GlesNative.create() else 0L
     val isAvailable: Boolean get() = handle != 0L
     private val metrics = NativeMetricsSnapshot()
+    private var events: ControlSubscription? = null
+
+    fun subscribe(wake: () -> Unit) {
+        check(isAvailable && events == null)
+        events = ControlSubscription.open(handle, wake)
+    }
 
     fun configure(lenses: SettingsSnapshot.Fisheye): Boolean {
         if (!isAvailable) return false
@@ -49,7 +55,7 @@ internal class NativeCompositor : AutoCloseable {
 
     fun startRecording(
         directory: File, profile: EncodingProfile, durationMs: Long, wallMs: Long, reserve: Long,
-        listener: PlaybackCacheMaintainer.SegmentListener,
+        listener: SegmentListener,
     ): RecordingStage = if (isAvailable) {
         GlesNative.startRecording(handle, directory.absolutePath, profile, durationMs, wallMs, reserve, listener)
     } else RecordingStage.PRESENT
@@ -70,6 +76,8 @@ internal class NativeCompositor : AutoCloseable {
     fun lastError(): String = if (GlesNative.isLoaded) GlesNative.getLastError() else "Media library unavailable"
 
     override fun close() {
+        events?.close()
+        events = null
         if (isAvailable) GlesNative.release(handle)
         handle = 0L
     }

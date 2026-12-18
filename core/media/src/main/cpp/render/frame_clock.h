@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media_time.h"
 #include "renderer.h"
 
 #include <algorithm>
@@ -15,68 +16,77 @@ namespace evcam {
 // first-frame Looper jitter cannot permanently skew cross-camera timestamps.
 class FrameClock {
 public:
-    static constexpr int64_t kMaxDriftNs = 500'000'000;
+    static constexpr std::chrono::nanoseconds kMaxDriftNs{500'000'000};
 
-    std::optional<int64_t> latch(int64_t sensorNs, int64_t arrivalNs) {
+    std::optional<MappedNs> latch(SensorNs sensorNs, MonotonicNs arrivalNs) {
         if (sensorNs == previousNs_) return std::nullopt;
-        const int64_t candidate = arrivalNs - sensorNs;
-        if (previousNs_ < 0 || sensorNs < previousNs_ ||
-            candidate - offsetNs_ > kMaxDriftNs || offsetNs_ - candidate > kMaxDriftNs) {
-            offsetNs_ = candidate;
-        } else if (candidate < offsetNs_) {
-            const int64_t step = (sensorNs - previousNs_) / 4;
-            offsetNs_ -= std::min(offsetNs_ - candidate, step);
+        // The first observation (or a clock jump) establishes a new pair of
+        // anchors. Never subtract a sensor timestamp from a callback timestamp.
+        auto mapped = mappedAt(arrivalNs);
+        if (previousNs_ >= SensorNs{} && sensorNs > previousNs_) {
+            const auto interval = sensorNs - previousNs_;
+            const auto drift = (mapped - previousMapped_) - interval;
+            if (drift >= -kMaxDriftNs && drift <= kMaxDriftNs) {
+                const auto correction = std::clamp(-drift, std::chrono::nanoseconds{}, interval / 4);
+                mapped = previousMapped_ + (interval - correction);
+            }
         }
         previousNs_ = sensorNs;
-        return sensorNs + offsetNs_;
+        previousMapped_ = mapped;
+        return mapped;
     }
 
 private:
-    int64_t previousNs_ = -1, offsetNs_ = 0;
+    SensorNs previousNs_{-1};
+    MappedNs previousMapped_{};
 };
 
 // The mapped clock chooses a leader and anchors it to the recording session.
 // Its delivery-delay corrections must not shorten intervals within that stream.
 class RecordingClock {
 public:
-    explicit RecordingClock(int64_t startNs) : startNs_(startNs) {}
+    explicit RecordingClock(MonotonicNs startNs) : startNs_(mosaicAt(mappedAt(startNs))) {}
 
     void forget(int slot) {
         if (slot == leader_) leader_ = -1;
     }
 
-    std::optional<int64_t> advance(int slot, int64_t sensorNs, int64_t mappedNs) {
-        if (mappedNs < startNs_) return std::nullopt;
-        const int64_t sensorDelta = sensorNs - sensorNs_;
-        const int64_t mappedDelta = mappedNs - mappedNs_;
-        if (slot == leader_ && sensorDelta > 0 &&
-            sensorDelta - mappedDelta <= FrameClock::kMaxDriftNs &&
-            mappedDelta - sensorDelta <= FrameClock::kMaxDriftNs) {
-            ptsNs_ += sensorDelta;
+    std::optional<RecordingPtsNs> advance(int slot, SensorNs sensorNs, MosaicNs mosaicNs) {
+        if (mosaicNs < startNs_) return std::nullopt;
+        const auto mosaicDelta = mosaicNs - mosaicNs_;
+        // Even two sensor points are comparable only while the source is unchanged.
+        const auto sensorDelta = slot == leader_ && sensorNs > sensorNs_
+            ? sensorNs - sensorNs_ : std::chrono::nanoseconds{};
+        if (sensorDelta > std::chrono::nanoseconds{} &&
+            sensorDelta - mosaicDelta <= FrameClock::kMaxDriftNs &&
+            mosaicDelta - sensorDelta <= FrameClock::kMaxDriftNs) {
+            ptsNs_ = ptsNs_ + sensorDelta;
         } else {
             // A calibrated peer may still be behind the outgoing leader's PTS.
             // Keep the observed transition gap rather than squeezing it to 1 us.
-            const int64_t elapsed = mappedNs - startNs_;
-            ptsNs_ = elapsed > ptsNs_ ? elapsed : ptsNs_ + mappedDelta;
+            const RecordingPtsNs elapsed{mosaicNs - startNs_};
+            ptsNs_ = elapsed > ptsNs_ ? elapsed : ptsNs_ + mosaicDelta;
         }
         leader_ = slot;
         sensorNs_ = sensorNs;
-        mappedNs_ = mappedNs;
+        mosaicNs_ = mosaicNs;
         return ptsNs_;
     }
 
 private:
     int leader_ = -1;
-    int64_t startNs_, sensorNs_ = 0, mappedNs_ = 0, ptsNs_ = -1;
+    MosaicNs startNs_, mosaicNs_{};
+    SensorNs sensorNs_{};
+    RecordingPtsNs ptsNs_{-1};
 };
 
 // Keep the first wake deadline fixed, but pair acquireLatestImageAsync with
 // the newest callback. A burst must not backdate capture PTS or input health.
 struct ArrivalBatch {
     unsigned dirty = 0;
-    std::array<int64_t, kCameraCount> firstNs{}, latestNs{};
+    std::array<MonotonicNs, kCameraCount> firstNs{}, latestNs{};
 
-    bool queue(int slot, int64_t arrivalNs) {
+    bool queue(int slot, MonotonicNs arrivalNs) {
         const unsigned bit = 1u << slot;
         latestNs[slot] = arrivalNs;
         if (dirty & bit) return false;
@@ -92,68 +102,71 @@ struct ArrivalBatch {
 // composite or headless background recording; asynchronous peers render with zero delay.
 class ArrivalCoalescer {
 public:
-    static constexpr int64_t kWindowNs = 1'500'000;
-    static constexpr int64_t kCompositeWindowNs = 6'000'000;
-    static constexpr int64_t kBackgroundWindowNs = 8'000'000;
-    static constexpr int64_t kMinPeriodNs = 5'000'000;
-    static constexpr int64_t kMaxLeaderHoldNs = 16'000'000;
+    static constexpr std::chrono::nanoseconds kWindowNs{1'500'000};
+    static constexpr std::chrono::nanoseconds kCompositeWindowNs{6'000'000};
+    static constexpr std::chrono::nanoseconds kBackgroundWindowNs{8'000'000};
+    static constexpr std::chrono::nanoseconds kMinPeriodNs{5'000'000};
+    static constexpr std::chrono::nanoseconds kMaxLeaderHoldNs{16'000'000};
+
+    ArrivalCoalescer() { lastArrivalNs_.fill(MonotonicNs::min()); }
 
     void forget(int slot) {
         if (slot < 0 || slot >= kCameraCount) return;
-        lastArrivalNs_[slot] = -1;
-        periodNs_[slot] = 0;
+        lastArrivalNs_[slot] = MonotonicNs::min();
+        periodNs_[slot] = {};
     }
 
-    void consumed(unsigned dirtyMask, const std::array<int64_t, kCameraCount>& arrivalNs) {
+    void consumed(unsigned dirtyMask, const std::array<MonotonicNs, kCameraCount>& arrivalNs) {
         for (int i = 0; i < kCameraCount; ++i) {
             if (!(dirtyMask & (1u << i))) continue;
-            const int64_t stamp = arrivalNs[i];
-            if (lastArrivalNs_[i] >= 0 && stamp > lastArrivalNs_[i]) {
-                const int64_t delta = stamp - lastArrivalNs_[i];
+            const auto stamp = arrivalNs[i];
+            if (lastArrivalNs_[i] != MonotonicNs::min() && stamp > lastArrivalNs_[i]) {
+                const auto delta = stamp - lastArrivalNs_[i];
                 if (delta >= kMinPeriodNs && delta <= kMaxPeriodNs) {
-                    periodNs_[i] = periodNs_[i] > 0 ? (periodNs_[i] * 3 + delta) / 4 : delta;
+                    periodNs_[i] = periodNs_[i] > std::chrono::nanoseconds{} ? (periodNs_[i] * 3 + delta) / 4 : delta;
                 } else {
-                    periodNs_[i] = 0;
+                    periodNs_[i] = {};
                 }
             }
             lastArrivalNs_[i] = stamp;
         }
     }
 
-    std::optional<int64_t> deadlineNs(unsigned dirtyMask, unsigned onlineMask,
-                                      const std::array<int64_t, kCameraCount>& pendingArrivalNs,
-                                      int64_t nowNs, int64_t windowNs = kWindowNs,
-                                      int mosaicLeader = -1) const {
-        if (!dirtyMask || windowNs <= 0 || (dirtyMask & onlineMask) == onlineMask) return std::nullopt;
-        int64_t earliestDirty = nowNs;
+    std::optional<MonotonicNs> deadlineNs(unsigned dirtyMask, unsigned onlineMask,
+                                          const std::array<MonotonicNs, kCameraCount>& pendingArrivalNs,
+                                          MonotonicNs nowNs, std::chrono::nanoseconds windowNs = kWindowNs,
+                                          int mosaicLeader = -1) const {
+        using std::chrono::nanoseconds;
+        if (!dirtyMask || windowNs <= nanoseconds{} || (dirtyMask & onlineMask) == onlineMask) return std::nullopt;
+        auto earliestDirty = nowNs;
         for (int i = 0; i < kCameraCount; ++i) {
             if (dirtyMask & (1u << i)) earliestDirty = std::min(earliestDirty, pendingArrivalNs[i]);
         }
 
-        int64_t anchor = earliestDirty;
-        int64_t maxSafeLimit = INT64_MAX;
+        auto anchor = earliestDirty;
+        auto maxSafeLimit = MonotonicNs::max();
         if (mosaicLeader >= 0 && mosaicLeader < kCameraCount) {
             const unsigned leaderBit = 1u << mosaicLeader;
-            const int64_t leaderPeriod = periodNs_[mosaicLeader];
-            if ((onlineMask & leaderBit) && leaderPeriod > 0 && lastArrivalNs_[mosaicLeader] >= 0) {
+            const auto leaderPeriod = periodNs_[mosaicLeader];
+            if ((onlineMask & leaderBit) && leaderPeriod > nanoseconds{}) {
                 bool compatible = true;
                 for (int i = 0; i < kCameraCount; ++i) {
                     if (!(dirtyMask & (1u << i))) continue;
-                    if (periodNs_[i] <= 0 || periodNs_[i] * 5 < leaderPeriod * 4) {
+                    if (periodNs_[i] <= nanoseconds{} || periodNs_[i] * 5 < leaderPeriod * 4) {
                         compatible = false;
                         break;
                     }
                     // Never hold an un-acquired frame in AImageReader past half a sensor
                     // period: while a buffer sits un-acquired, AImageReader suppresses
                     // onImageAvailable for the next frame and acquireLatest silently drops it.
-                    const int64_t maxHold = std::min(periodNs_[i] / 2, kMaxLeaderHoldNs);
+                    const auto maxHold = std::min(periodNs_[i] / 2, kMaxLeaderHoldNs);
                     maxSafeLimit = std::min(maxSafeLimit, pendingArrivalNs[i] + maxHold);
                 }
                 if (compatible) {
                     if (!(dirtyMask & leaderBit)) {
-                        const int64_t expectedLeader = lastArrivalNs_[mosaicLeader] + leaderPeriod;
-                        const int64_t grace = std::min(kWindowNs, leaderPeriod / 4);
-                        const int64_t limit = expectedLeader + grace;
+                        const auto expectedLeader = lastArrivalNs_[mosaicLeader] + leaderPeriod;
+                        const auto grace = std::min(kWindowNs, leaderPeriod / 4);
+                        const auto limit = expectedLeader + grace;
                         if (limit > nowNs && limit <= maxSafeLimit) return limit;
                     } else {
                         anchor = pendingArrivalNs[mosaicLeader];
@@ -162,28 +175,26 @@ public:
             }
         }
 
-        int64_t matchedLimit = 0;
+        auto matchedLimit = nowNs;
         for (int i = 0; i < kCameraCount; ++i) {
             const unsigned bit = 1u << i;
-            if (!(onlineMask & bit) || (dirtyMask & bit) || periodNs_[i] <= 0 || lastArrivalNs_[i] < 0)
-                continue;
-            const int64_t cap = std::min(windowNs, periodNs_[i] / 4);
-            if (cap <= 0) continue;
-            int64_t limit = anchor + cap;
+            if (!(onlineMask & bit) || (dirtyMask & bit) || periodNs_[i] <= nanoseconds{}) continue;
+            const auto cap = std::min(windowNs, periodNs_[i] / 4);
+            auto limit = anchor + cap;
             if (anchor != earliestDirty) limit = std::min(limit, maxSafeLimit);
             if (nowNs >= limit) continue;
-            const int64_t expected = lastArrivalNs_[i] + periodNs_[i];
+            const auto expected = lastArrivalNs_[i] + periodNs_[i];
             if (expected >= anchor - cap && expected <= limit) {
                 matchedLimit = std::max(matchedLimit, limit);
             }
         }
-        return matchedLimit > nowNs ? std::optional<int64_t>(matchedLimit) : std::nullopt;
+        return matchedLimit > nowNs ? std::optional{matchedLimit} : std::nullopt;
     }
 
 private:
-    static constexpr int64_t kMaxPeriodNs = 100'000'000;
-    std::array<int64_t, kCameraCount> lastArrivalNs_{-1, -1, -1, -1};
-    std::array<int64_t, kCameraCount> periodNs_{};
+    static constexpr std::chrono::nanoseconds kMaxPeriodNs{100'000'000};
+    std::array<MonotonicNs, kCameraCount> lastArrivalNs_;
+    std::array<std::chrono::nanoseconds, kCameraCount> periodNs_{};
 };
 
 // Only a newly latched sensor timestamp extends the deadline. A callback by
@@ -209,7 +220,7 @@ private:
 // A different camera can lead on its next frame or when the leader stalls.
 class MosaicClock {
 public:
-    using Captures = std::array<std::optional<int64_t>, kCameraCount>;
+    using Captures = std::array<std::optional<MappedNs>, kCameraCount>;
 
     int leader() const { return leader_; }
 
@@ -217,13 +228,13 @@ public:
         last_[slot].reset();
         if (leader_ == slot) {
             leader_ = -1;
-            periodNs_ = 0;
+            periodNs_ = {};
         }
     }
 
-    std::optional<int64_t> advance(const Captures& captures) {
+    std::optional<MosaicNs> advance(const Captures& captures) {
         int next = -1;
-        int64_t interval = 0;
+        std::chrono::nanoseconds interval{};
         for (int i = 0; i < kCameraCount; ++i) {
             if (!captures[i]) continue;
             const auto stamp = *captures[i];
@@ -233,20 +244,20 @@ public:
             if (leader_ >= 0 && i != leader_ && !canLead(previous, stamp)) continue;
             if (next < 0 || i == leader_ || (next != leader_ && stamp > *captures[next])) {
                 next = i;
-                interval = previous ? stamp - *previous : 0;
+                interval = previous ? stamp - *previous : std::chrono::nanoseconds{};
             }
         }
         if (next < 0) return std::nullopt;
-        periodNs_ = interval > 0 ? interval : 0;
+        periodNs_ = std::max(interval, std::chrono::nanoseconds{});
         leader_ = next;
         startNs_ = *captures[next];
-        return startNs_;
+        return mosaicAt(startNs_);
     }
 
 private:
-    bool canLead(std::optional<int64_t> previous, int64_t stamp) const {
+    bool canLead(std::optional<MappedNs> previous, MappedNs stamp) const {
         // At startup any slot in the first batch may be the only one to continue.
-        if (!periodNs_) return previous.has_value();
+        if (periodNs_ == std::chrono::nanoseconds{}) return previous.has_value();
         // Two fresh captures inside one observed period indicate a faster input.
         if (stamp - startNs_ < periodNs_) return previous && *previous >= startNs_;
 
@@ -258,7 +269,8 @@ private:
 
     Captures last_{};
     int leader_ = -1;
-    int64_t startNs_ = -1, periodNs_ = 0;
+    MappedNs startNs_{-1};
+    std::chrono::nanoseconds periodNs_{};
 };
 
 }  // namespace evcam

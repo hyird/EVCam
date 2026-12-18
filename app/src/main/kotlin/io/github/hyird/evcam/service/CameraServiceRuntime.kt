@@ -6,8 +6,8 @@ import android.view.Surface
 import io.github.hyird.evcam.domain.camera.CameraCommand
 import io.github.hyird.evcam.domain.camera.RecordingIntentPolicy
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.media.camera.CameraEngine
-import io.github.hyird.evcam.media.camera.RecordingAccess
 import io.github.hyird.evcam.permissions.AdbPermissionHelper
 import io.github.hyird.evcam.platform.log.AppLog
 import io.github.hyird.evcam.platform.settings.SettingsRepository
@@ -43,7 +43,8 @@ internal class CameraServiceRuntime(
     private var closed = false
     private var lastWanted: Boolean? = null
     private var lastRequested: Boolean? = null
-    private val engine = CameraEngine(service, scope, status::publish)
+    private val media = service.evcam.media
+    private val engine = CameraEngine(service, scope, media, service.evcam.settings.flow, status::publish)
     private val storage = StorageEvents(service, scope, engine::reloadStorage)
     private val display = DisplayPowerController(
         service, scope, requireNotNull(service.getSystemService(PowerManager::class.java)).isInteractive,
@@ -52,7 +53,7 @@ internal class CameraServiceRuntime(
     )
     private val ui = UiVisibilityOrchestrator(service, engine::setMainPreviewVisible)
     private val leases = PreviewLeaseManager(EnginePreviewCommands(engine, display::isOn))
-    private val fisheye = FisheyePreviewController(service, engine, leases, display::isOn, status::showToast)
+    private val fisheye = FisheyePreviewController(service, leases, display::isOn, status::showToast)
     private val blindSpot = BlindSpotController(
         context = service,
         scope = scope,
@@ -106,7 +107,6 @@ internal class CameraServiceRuntime(
     )
     private val settings = SettingsRuntimeCoordinator(
         context = service,
-        engine = engine,
         blindSpot = blindSpot,
         signals = signals,
         avoidance = avoidance,
@@ -135,7 +135,7 @@ internal class CameraServiceRuntime(
         storage.start()
         powerPolicy.start()
         scope.launch {
-            RecordingAccess.paused.collect { if (!closed) applyRecordingIntent() }
+            media.recording.paused.collect { if (!closed) applyRecordingIntent() }
         }
         settings.start(scope)
         signals.setActive(display.isOn())
@@ -182,7 +182,7 @@ internal class CameraServiceRuntime(
     }
 
     private fun applyRecordingIntent() {
-        val requested = recording.requested && !RecordingAccess.paused.value
+        val requested = recording.requested && !media.recording.paused.value
         if (lastWanted != recording.wanted || lastRequested != requested) {
             lastWanted = recording.wanted
             lastRequested = requested

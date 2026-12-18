@@ -5,24 +5,18 @@ import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import kotlinx.coroutines.flow.StateFlow
 
 object SettingsRepository {
-    fun flow(context: Context): StateFlow<SettingsSnapshot.All> = SettingsStore.flow(context)
+    fun flow(context: Context): StateFlow<SettingsSnapshot.All> = context.settingsStore.flow
 
-    fun snapshot(context: Context): SettingsSnapshot.All = SettingsStore.current(context)
-
-    fun vehicleConfig(context: Context): SettingsSnapshot.Vehicle =
-        SettingsStore.current(context).vehicle.resolve()
-
-    fun recordingSettings(context: Context): SettingsSnapshot.Recording =
-        SettingsStore.current(context).recording
+    fun snapshot(context: Context): SettingsSnapshot.All = context.settingsStore.current
 
     fun fisheyeConfig(context: Context): SettingsSnapshot.Fisheye =
-        SettingsStore.current(context).fisheye
+        snapshot(context).fisheye
 
     fun avoidanceConfig(context: Context): SettingsSnapshot.Avoidance =
-        SettingsStore.current(context).avoidance
+        snapshot(context).avoidance
 
     fun blindSpotConfig(context: Context): SettingsSnapshot.BlindSpot =
-        SettingsStore.current(context).blindSpot
+        snapshot(context).blindSpot
 
     fun blindSpotOverlayConfig(
         context: Context,
@@ -32,12 +26,12 @@ object SettingsRepository {
         defaultWidth: Int,
         defaultHeight: Int,
     ): SettingsSnapshot.BlindSpotOverlay =
-        SettingsStore.current(context).blindSpot.overlayFor(side)
+        snapshot(context).blindSpot.overlayFor(side)
             ?: SettingsSnapshot.BlindSpotOverlay(defaultX, defaultY, defaultWidth, defaultHeight)
 
     fun customKeyConfig(context: Context): SettingsSnapshot.CustomKey =
-        SettingsStore.current(context).customKey
+        snapshot(context).customKey
 
     fun startupPolicy(context: Context): SettingsSnapshot.Startup =
-        SettingsStore.current(context).startup
+        snapshot(context).startup
 }

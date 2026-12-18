@@ -24,6 +24,7 @@ internal class PreviewOutputs {
         OutputBinding<Target>(bit) { target -> apply(bit, target) }
     }
     val readyLease: Long get() = outputs[0].presented?.lease ?: 0L
+    val deadlineMs get() = outputs.minOf { it.deadlineMs }
     fun ready(index: Int) = outputs[1 + index].presented != null
 
     fun bind(next: NativeCompositor?) {

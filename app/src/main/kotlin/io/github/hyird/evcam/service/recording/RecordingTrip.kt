@@ -1,7 +1,7 @@
 package io.github.hyird.evcam.service.recording
 
 import android.content.Context
-import io.github.hyird.evcam.platform.settings.SettingsStore
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.service.keepalive.ManualExit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -16,7 +16,7 @@ internal class RecordingTrip(
     private val boot = ManualExit.bootCount(context)
 
     fun restore(): Boolean? {
-        val runtime = SettingsStore.current(context).runtime
+        val runtime = context.evcam.settings.current.runtime
         return if (boot >= 0 && runtime.tripBoot == boot) runtime.tripRecordingWanted else null
     }
 
@@ -25,7 +25,7 @@ internal class RecordingTrip(
             showToast("无法读取开机次数，手动录制选择仅在本次服务中有效")
             return
         }
-        val commit = SettingsStore.commit(context) { current ->
+        val commit = context.evcam.settings.commit { current ->
             current.copy(
                 runtime = current.runtime.copy(
                     tripBoot = boot,

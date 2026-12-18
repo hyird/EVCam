@@ -2,7 +2,6 @@ package io.github.hyird.evcam.service
 
 import android.content.Context
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
-import io.github.hyird.evcam.media.camera.CameraEngine
 import io.github.hyird.evcam.platform.settings.SettingsRepository
 import io.github.hyird.evcam.service.avoidance.AvoidanceController
 import io.github.hyird.evcam.service.preview.BlindSpotController
@@ -14,7 +13,6 @@ import kotlinx.coroutines.launch
 /** Observes the in-memory [SettingsRepository.flow] directly without disk round-trips or broadcast categories. */
 internal class SettingsRuntimeCoordinator(
     private val context: Context,
-    private val engine: CameraEngine,
     private val blindSpot: BlindSpotController,
     private val signals: VehicleSignals,
     private val avoidance: AvoidanceController,
@@ -48,19 +46,6 @@ internal class SettingsRuntimeCoordinator(
             if (!old.startup.autoOptimizeG2d && next.startup.autoOptimizeG2d) {
                 onAutoOptimizeG2dEnabled()
             }
-        }
-        if (old.vehicle != next.vehicle) {
-            engine.reloadCameras()
-            if (!next.recording.hasExplicitResolution) engine.reloadRecording()
-        }
-        if (old.recording != next.recording) {
-            engine.reloadRecording()
-        }
-        if (old.storage != next.storage) {
-            engine.reloadStorage()
-        }
-        if (old.fisheye != next.fisheye) {
-            engine.applyFisheyeSettings(next.fisheye)
         }
         if (old.avoidance != next.avoidance) {
             avoidance.updateConfig(next.avoidance)

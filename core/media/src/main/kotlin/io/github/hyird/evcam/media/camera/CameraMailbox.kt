@@ -5,6 +5,17 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal const val WATCHDOG_MS = 1_000L
+
+/** Translate the HAL uptime deadline once, at the snapshot boundary. Deep sleep advances
+ * elapsed time (storage/recording health), not uptime (camera callbacks and retries). */
+internal fun controlDeadline(
+    elapsed: Long, uptime: Long, inputUptime: Long, outputElapsed: Long, writerElapsed: Long,
+): Long {
+    val inputDelay = (inputUptime - uptime).coerceIn(0L, WATCHDOG_MS)
+    return minOf(elapsed + inputDelay, outputElapsed, writerElapsed)
+}
+
 /** One consumer, even across suspension. Replace slider/settings updates, not leases or storage ejects. */
 internal class CameraMailbox {
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -18,7 +29,8 @@ internal class CameraMailbox {
     }
 
     suspend fun receive(timeoutMs: Long) {
-        if (timeoutMs == Long.MAX_VALUE) wake.receive()
+        if (timeoutMs <= 0) wake.tryReceive()
+        else if (timeoutMs == Long.MAX_VALUE) wake.receive()
         // A receive racing the deadline may consume its wakeup and then be cancelled.
         // Always check the batch before returning to a potentially unbounded wait.
         else withTimeoutOrNull(timeoutMs) { wake.receive() }

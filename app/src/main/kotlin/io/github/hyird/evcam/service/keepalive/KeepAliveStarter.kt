@@ -6,7 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
-import io.github.hyird.evcam.platform.settings.SettingsStore
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.service.CameraForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,8 +33,9 @@ internal object KeepAliveStarter {
     fun observe(context: Context) {
         val app = context.applicationContext
         process.launch {
-            SettingsStore.initialize(app)
-            SettingsStore.persistence(app).collect {
+            val settings = app.evcam.settings
+            settings.initialize()
+            settings.persistence.collect {
                 val generation = ManualExit.generation(app)
                 setEnabled(app, ManualExit.canRestart(app, generation), generation)
             }

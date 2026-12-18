@@ -1,7 +1,10 @@
 #pragma once
 
+#include "control_events.h"
+
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -17,6 +20,9 @@ enum class RecordingStage : int64_t {
 // 只有封装线程改变操作和等待状态。等样本时仍可处于等 IDR 状态。
 class MuxActivity {
 public:
+    explicit MuxActivity(const ControlEvents* events = nullptr) : events_(events) {}
+    void segmentStarted() const { if (events_) events_->notify(); }
+
     void enter(RecordingStage operation) {
         operation_ = operation;
         const bool waiting = waitingForIdr_ && operation == RecordingStage::Codec;
@@ -33,6 +39,7 @@ public:
     RecordingStage reported() const { return reported_.load(std::memory_order_relaxed); }
 
 private:
+    const ControlEvents* const events_;
     RecordingStage operation_ = RecordingStage::Codec;
     bool waitingForIdr_ = false;
     std::atomic<RecordingStage> reported_{RecordingStage::Codec};
@@ -42,17 +49,23 @@ private:
 // before the stage: cleanup errors must not overwrite the initiating fault.
 class RecordingFault {
 public:
+    explicit RecordingFault(const std::shared_ptr<ControlEvents>& events = {}) : events_(events) {}
+    const ControlEvents* events() const { return events_.get(); }
+
     void record(RecordingStage stage, const std::string& message) {
         std::scoped_lock lock(mutex_);
         if (stage_.load(std::memory_order_relaxed) != RecordingStage::None) return;
         message_ = message;
         stage_.store(stage, std::memory_order_release);
+        if (events_) events_->notify();
     }
 
     RecordingStage stage() const { return stage_.load(std::memory_order_acquire); }
     std::string message() const { return stage() == RecordingStage::None ? std::string{} : message_; }
 
 private:
+    // A detached file may finish after the compositor and its subscription are gone.
+    const std::shared_ptr<ControlEvents> events_;
     std::mutex mutex_;
     std::atomic<RecordingStage> stage_{RecordingStage::None};
     std::string message_;

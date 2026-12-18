@@ -80,7 +80,7 @@ bool EncoderSurface::initialize(const WatermarkAtlas& atlas) {
     return true;
 }
 
-bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsNs, const SegmentWriter& writer,
+bool EncoderSurface::offer(const Renderer& renderer, std::optional<RecordingPtsNs> ptsNs, const SegmentWriter& writer,
                            int64_t& dropped) {
     const auto selection = frames_.select(ptsNs);
     if (selection.dropped) ++dropped;
@@ -94,14 +94,14 @@ bool EncoderSurface::offer(const Renderer& renderer, std::optional<int64_t> ptsN
     if (extraFrames_) {
         // Measure lost capture time, not time spent sleeping on Render (it never waits).
         if (!writer.canSubmit()) {
-            if (blockedSinceNs_ < 0) blockedSinceNs_ = selection.write->ptsNs;
+            if (blockedSinceNs_ < RecordingPtsNs{}) blockedSinceNs_ = selection.write->ptsNs;
             ++gopRejected_;
             ++dropped;
             return true;
         }
-        if (blockedSinceNs_ >= 0) {
-            gopWaitUs_ += (selection.write->ptsNs - blockedSinceNs_) / 1000;
-            blockedSinceNs_ = -1;
+        if (blockedSinceNs_ >= RecordingPtsNs{}) {
+            gopWaitUs_ += elapsedUs(selection.write->ptsNs - blockedSinceNs_);
+            blockedSinceNs_ = RecordingPtsNs{-1};
         }
     }
     if (!backlog_.admit(selection.write->ptsNs, presented(), writer.dequeuedSamples(), extraFrames_)) {
@@ -207,7 +207,7 @@ bool EncoderSurface::present(EncoderEglContext& egl, ThumbnailReadback& thumbnai
     });
     if (!drawn) return false;
     thumbnail.captureIfRequested(scene_, images_, watermark_);
-    if (!egl.setPresentationTime(frame.ptsNs)) return false;
+    if (!egl.setPresentationTime(frame.ptsNs.count())) return false;
     GpuFence fallbackFence;
     if (!prepareReadFence(capture, fallbackFence)) return false;
     const auto swapStart = Clock::now();
@@ -259,7 +259,7 @@ void EncoderSurface::consume(SegmentWriter& writer, EncoderEglContext& egl, cons
             ++ispRejected_;
             return true;
         }
-        const int lane = writer.submitInput(frame.ptsNs);
+        const int lane = writer.submitInput(frame.ptsNs.count());
         if (lane < 0) {
             frame.image.clear();
             ++skipped_;

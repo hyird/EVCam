@@ -33,6 +33,11 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
         private set
     val overloaded get() = overloadedSince?.let { sampledAt - it >= 5_000L } == true
 
+    val nextDeadlineMs: Long get() = minOf(
+        sampledAt + SAMPLE_MS,
+        writtenAt + if (phase == RecordingPhase.RECOVERING) STALL_MS else SILENCE_MS,
+    )
+
     /** NONE means keep the current generation. A timeout identifies the blocked stage, not a codec verdict. */
     fun update(now: Long, metrics: RecordingMetrics): RecordingStage {
         val newFrames = metrics.requestedFrames > requested
@@ -46,14 +51,14 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
         }
         val silence = now - writtenAt
         phase = when {
-            silence >= 2_000L -> RecordingPhase.RECOVERING
+            silence >= SILENCE_MS -> RecordingPhase.RECOVERING
             written == 0L -> RecordingPhase.STARTING
             else -> RecordingPhase.RECORDING
         }
-        if (silence >= 5_000L) return when {
+        if (silence >= STALL_MS) return when {
             metrics.muxStage.storage -> metrics.muxStage
             metrics.muxStage == RecordingStage.KEYFRAME -> RecordingStage.KEYFRAME
-            now - requestedAt >= 5_000L -> RecordingStage.CAPTURE
+            now - requestedAt >= STALL_MS -> RecordingStage.CAPTURE
             metrics.renderedFrames <= metrics.dequeuedSamples -> RecordingStage.PRESENT
             else -> RecordingStage.CODEC
         }
@@ -62,7 +67,7 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
             lagSamples++
         }
         val elapsed = now - sampledAt
-        if (elapsed < 1_000L) return RecordingStage.NONE
+        if (elapsed < SAMPLE_MS) return RecordingStage.NONE
         val arrivals = metrics.requestedFrames - sample.requestedFrames
         val dropped = metrics.droppedFrames - sample.droppedFrames
         val saved = metrics.writtenSamples - sample.writtenSamples
@@ -87,6 +92,12 @@ internal class RecordingProgress(val startedAt: Long, private val bitrates: IntR
         sampledAt = now
         sample = metrics
         return RecordingStage.NONE
+    }
+
+    private companion object {
+        const val SAMPLE_MS = 1_000L
+        const val SILENCE_MS = 2_000L
+        const val STALL_MS = 5_000L
     }
 
     private fun resetLoad() {

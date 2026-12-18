@@ -72,6 +72,17 @@ abstract class GenerateMediaProtocol : DefaultTask() {
             appendLine("    }")
             appendLine("}")
         }
+        val phases = declarations("segment_phase").map { it.args("PHASE") }
+        require(phases.distinctBy { it[2].toInt() }.size == phases.size) { "Duplicate segment phase code" }
+        write("recording", "SegmentPhase") {
+            appendLine("internal enum class SegmentPhase(val code: Int) {")
+            for ((_, name, code) in phases) appendLine("    $name($code),")
+            appendLine("    ;")
+            appendLine("    companion object {")
+            appendLine("        fun fromCode(code: Int): SegmentPhase? = entries.firstOrNull { it.code == code }")
+            appendLine("    }")
+            appendLine("}")
+        }
         write("camera", "CaptureFormat") {
             appendLine("internal enum class CaptureFormat(val code: Int) {")
             for (line in declarations("capture_format")) {

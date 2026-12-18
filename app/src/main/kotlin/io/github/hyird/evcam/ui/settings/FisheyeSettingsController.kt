@@ -6,7 +6,7 @@ import io.github.hyird.evcam.domain.camera.CameraCommand.Side
 import io.github.hyird.evcam.domain.settings.FisheyeParams
 import io.github.hyird.evcam.domain.settings.SettingsSnapshot
 import io.github.hyird.evcam.platform.settings.FisheyeSettings
-import io.github.hyird.evcam.platform.settings.SettingsStore
+import io.github.hyird.evcam.platform.settings.settingsStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -68,12 +68,12 @@ internal class FisheyeSettingsController(
     }
 
     fun adjust(index: Int, field: LensField, value: Float) {
-        SettingsStore.update(app) { it.copy(fisheye = group.adjust(it.fisheye, index, field, value)) }
+        app.settingsStore.update { it.copy(fisheye = group.adjust(it.fisheye, index, field, value)) }
     }
 
     fun reset(index: Int) {
         require(index in group.indices)
-        SettingsStore.update(app) {
+        app.settingsStore.update {
             val next = when (group) {
                 LensGroup.PREVIEW -> it.fisheye.resetPreviewParam(index)
                 LensGroup.BLIND_SPOT -> it.fisheye.resetBlindSpotParam(index)

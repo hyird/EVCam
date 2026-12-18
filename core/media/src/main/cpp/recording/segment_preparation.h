@@ -1,6 +1,7 @@
 #pragma once
 
 #include "segment_space.h"
+#include "segment_transaction.h"
 #include "storage/segment_file.h"
 
 #ifdef __ANDROID__
@@ -25,8 +26,9 @@ public:
         return remainingMs > 0 && remainingMs <= 3'000 && !attempted_ && state_.load() == State::Idle;
     }
 
-    void start(std::string directory, int64_t wallMs, int64_t target) {
+    void start(SegmentIdentity id, std::string directory, int64_t wallMs, int64_t target) {
         attempted_ = true;
+        id_ = id;
         join();  // A previously cancelled worker has already finished cleanup.
         state_ = State::Running;
         try {
@@ -54,13 +56,13 @@ public:
 
     // A late worker (e.g. a withdrawn USB switch) cleans up its own pair.
     // Never wait for its storage I/O to start writing to the live destination.
-    SegmentFile take(const std::string& directory, int64_t wallMs) {
+    SegmentFile take(SegmentIdentity id, const std::string& directory, int64_t wallMs) {
         attempted_ = false;
         auto running = State::Running;
         if (state_.compare_exchange_strong(running, State::Cancelled) || running != State::Ready) return {};
         join();
         state_ = State::Idle;
-        if (staged_.reusable(directory, wallMs)) return std::move(staged_);
+        if (id == id_ && staged_.reusable(directory, wallMs)) return std::move(staged_);
         staged_.discardUnused();
         return {};
     }
@@ -79,6 +81,7 @@ private:
     enum class State { Idle, Running, Ready, Cancelled };
     bool attempted_ = false;
     std::atomic<State> state_{State::Idle};
+    SegmentIdentity id_{};
     SegmentFile staged_;
     std::thread worker_;
 };

@@ -1,7 +1,6 @@
 package io.github.hyird.evcam.media.camera
 
 import io.github.hyird.evcam.domain.camera.RecordingPhase
-import io.github.hyird.evcam.media.playback.PlaybackCacheMaintainer
 import io.github.hyird.evcam.media.recording.RecordingStage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -25,8 +25,8 @@ internal suspend fun Deferred<Unit>.awaitEncoderRelease(onSlow: () -> Unit) {
 }
 
 /** A package replacement and a writer (including one from a previous service) are mutually exclusive. */
-object RecordingAccess {
-    internal val lifetime = RecordingLifetime(PlaybackCacheMaintainer::setRecordingActive)
+class RecordingAccess internal constructor(activity: (Boolean) -> Unit) {
+    internal val lifetime = RecordingLifetime(activity)
     val paused: StateFlow<Boolean> get() = lifetime.paused
     private val target = MutableStateFlow<RecordingDestinationState?>(null)
     val destination = target.asStateFlow()
@@ -38,6 +38,7 @@ object RecordingAccess {
 internal class RecordingLifetime(private val activity: (Boolean) -> Unit) {
     private enum class Owner { FREE, WRITER, ENCODER_DRAIN, FILE_DRAIN }
     private val owner = MutableStateFlow(Owner.FREE)
+    val changes = owner.map { Unit }
     private val installing = MutableStateFlow(false)
     val paused = installing.asStateFlow()
     val available get() = owner.value == Owner.FREE && !installing.value
@@ -62,16 +63,17 @@ internal class RecordingLifetime(private val activity: (Boolean) -> Unit) {
     }
 
     suspend fun pauseForInstall(): AutoCloseable? {
-        val draining = synchronized(this) {
+        val before = synchronized(this) {
             if (installing.value) return null
-            val busy = owner.value != Owner.FREE
+            val previous = completed.value
             installing.value = true
-            busy
+            previous
         }
         var accepted = false
         try {
             owner.first { it == Owner.FREE }
-            if (draining && completed.value?.failed == true) return null
+            val outcome = completed.value
+            if (outcome !== before && outcome?.failed == true) return null
             accepted = true
             return object : AutoCloseable {
                 private var closed = false
@@ -107,10 +109,16 @@ internal class RecordingLifetime(private val activity: (Boolean) -> Unit) {
                 } finally {
                     release()
                 }
-                val last = this@RecordingLifetime.completed
-                last.value = RecordingCompletion((last.value?.sequence ?: 0) + 1, result != RecordingStage.NONE)
-                end()
-                completed(result)
+                try {
+                    // Commit protection and quarantine before a replacement can start a storage probe.
+                    completed(result)
+                } finally {
+                    synchronized(this@RecordingLifetime) {
+                        val last = this@RecordingLifetime.completed
+                        last.value = RecordingCompletion((last.value?.sequence ?: 0) + 1, result != RecordingStage.NONE)
+                        end()
+                    }
+                }
             }
         }
         return inputs

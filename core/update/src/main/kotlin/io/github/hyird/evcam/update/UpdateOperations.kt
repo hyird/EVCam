@@ -2,6 +2,7 @@ package io.github.hyird.evcam.update
 
 import android.content.Context
 import android.content.pm.PackageManager
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -24,7 +25,7 @@ internal interface UpdateOperations {
 
 internal class InvalidApk : Exception()
 
-internal class AndroidUpdateOperations(context: Context) : UpdateOperations {
+internal class AndroidUpdateOperations(context: Context, private val updateIo: CoroutineDispatcher) : UpdateOperations {
     private val app = context.applicationContext
 
     @Suppress("DEPRECATION")
@@ -76,10 +77,5 @@ internal class AndroidUpdateOperations(context: Context) : UpdateOperations {
             // A blocked read may ignore interruption. Don't queue its close behind it.
             if (!worker.isCompleted) withContext(NonCancellable + Dispatchers.IO) { client.disconnect() }
         }
-    }
-
-    private companion object {
-        // A replacement activity can target the same APK while a cancelled download unwinds.
-        val updateIo = Dispatchers.IO.limitedParallelism(1)
     }
 }

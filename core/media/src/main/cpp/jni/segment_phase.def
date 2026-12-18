@@ -1,0 +1,9 @@
+// The last phase reached by a transaction. Only Published carries a playback path.
+PHASE(Preparing, PREPARING, 0)
+PHASE(Reserved, RESERVED, 1)
+PHASE(Staged, STAGED, 2)
+PHASE(Writing, WRITING, 3)
+PHASE(Finalizing, FINALIZING, 4)
+PHASE(Validating, VALIDATING, 5)
+PHASE(Publishing, PUBLISHING, 6)
+PHASE(Published, PUBLISHED, 7)

@@ -204,6 +204,31 @@ class PlaybackLoadsTest {
         assertEquals(listOf("two: second", "three: third", "new: first"), delivered)
     }
 
+    @Test fun pausedOverloadKeepsActiveSlotsAndPreviewButNotRecycledRecipients() {
+        val decoded = mutableListOf<Int>()
+        val shown = mutableListOf<Int>()
+        val queue = PlaybackImageQueue<Int, Int>(parallelism = 2) { decoded += it }
+        queue.start()
+        val detach = queue.request(0, false) { error("recycled recipient") }
+        queue.request(1, false) { shown += it!! }
+        queue.stop()
+        queue.finish(0, 0)
+        queue.finish(1, 1)
+        detach?.invoke()
+        queue.request(2, true) { shown += it!! }
+        for (key in 3..150) queue.request(key, false) { shown += it!! }
+        assertEquals(listOf(0, 1), decoded)
+        assertTrue(shown.isEmpty())
+        queue.start()
+        assertEquals(listOf(1), shown)
+        assertEquals(2, decoded[2])
+        queue.finish(2, 2)
+        for (key in 3..150) if (key in decoded) queue.finish(key, key)
+        assertEquals(listOf(1, 2), shown.take(2))
+        assertFalse(3 in shown)
+        assertEquals((shown[2]..150).toList(), shown.drop(2))
+    }
+
     @Test fun noImageIsDeliveredWhileStoppedOrAfterTeardown() {
         val decoded = mutableListOf<String>()
         val delivered = mutableListOf<String?>()

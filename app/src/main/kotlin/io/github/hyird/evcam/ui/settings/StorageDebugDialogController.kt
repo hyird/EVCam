@@ -6,7 +6,7 @@ import android.content.Context
 import android.text.InputType
 import android.widget.Toast
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import io.github.hyird.evcam.media.camera.RecordingAccess
+import io.github.hyird.evcam.evcam
 import io.github.hyird.evcam.permissions.PermissionStatusChecker
 import io.github.hyird.evcam.platform.storage.StorageLocationSettings
 import io.github.hyird.evcam.platform.storage.StoragePathHelper
@@ -36,7 +36,7 @@ internal class StorageDebugDialogController(
             append("\n=== 当前检测 ===\n")
             append(if (usbDir != null) "已检测到U盘 ✓\n" else "未检测到U盘 ✗\n")
             append("U盘候选目录: ${usbDir?.absolutePath ?: "不可用"}\n")
-            appendLine(destinationSummary(RecordingAccess.destination.value))
+            appendLine(destinationSummary(context.evcam.media.recording.destination.value))
             append("\n")
             StoragePathHelper.storageDebugInfo(context).forEach { append(it).append('\n') }
         }

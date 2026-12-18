@@ -11,6 +11,7 @@ internal class OutputBinding<T : Any>(bit: Int, private val apply: (T?) -> Boole
     var presented: T? = null
         private set
     val bound get() = attached != null && attached === desired
+    val deadlineMs get() = if (connected && attached !== desired) retryAt else Long.MAX_VALUE
 
     fun bind(connected: Boolean) {
         this.connected = connected
