@@ -107,6 +107,7 @@ bool Compositor::bindInput(int slot, std::shared_ptr<ImageReaderHandle> input) {
             coalesceDeadline_ = Clock::time_point::min();
         }
         mosaic_.forget(slot);
+        recordingClock_.forget(slot);
         counters_.online &= ~(1u << slot);
         return true;
     });
@@ -124,6 +125,7 @@ void Compositor::destroyInput(int slot, const ImageReaderHandle* expected) {
             coalesceDeadline_ = Clock::time_point::min();
         }
         mosaic_.forget(slot);
+        recordingClock_.forget(slot);
         counters_.online &= ~(1u << slot);
         return true;
     }, true);
@@ -214,7 +216,7 @@ RecordingStage Compositor::startRecording(const RecordingConfig& config, Waterma
     const bool attached = started && invoke([this, &writer, &encoder, start](Renderer&) {
         writer_ = std::move(writer);
         encoder_ = std::move(encoder);
-        startNs_ = start;
+        recordingClock_ = RecordingClock(start);
         counters_.requested = counters_.dropped = 0;
         counters_.captureUs = 0;
         counters_.recording = true;
@@ -376,6 +378,7 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
         const bool expired = renderer.expireInput(i, now);
         if (expired) {
             mosaic_.forget(i);
+            recordingClock_.forget(i);
             outcome.expiredMask |= bit;
         }
         const auto deadline = renderer.inputDeadline(i);
@@ -404,8 +407,11 @@ Compositor::DrawOutcome Compositor::draw(Renderer& renderer, const ArrivalBatch&
     if (counters_.recording && online) {
         ScopedTrace offerTrace("EVCamRender::offer");
         std::optional<int64_t> input;
-        if (captureNs && *captureNs >= startNs_) {
-            input = *captureNs - startNs_;
+        if (captureNs) {
+            const int slot = mosaic_.leader();
+            input = recordingClock_.advance(slot, renderer.inputTimestamp(slot), *captureNs);
+        }
+        if (input) {
             counters_.captureUs = *input / 1000;
             ++counters_.requested;
             ++tickStats_.requests;

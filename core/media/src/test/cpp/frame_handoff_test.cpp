@@ -219,6 +219,52 @@ void rotationKeepsTheDequeuedSyncFrameOutOfTheCodecQueue() {
     assert(present(171));
 }
 
+void recordingPreservesSensorIntervalsWhileMosaicDelayConverges() {
+    FrameClock camera;
+    MosaicClock mosaic;
+    constexpr int64_t start = 8'000'000'000;
+    constexpr int64_t sensor = 42'000'000'000;
+    evcam::RecordingClock recording(start);
+    evcam::writer::SegmentTimeline timeline(10'000, 60'000, 60);
+    const auto capture = [&](int64_t delta, int64_t delay) {
+        const auto mapped = mosaic.advance({camera.latch(sensor + delta, start + delta + delay)});
+        assert(mapped);
+        return recording.advance(mosaic.leader(), sensor + delta, *mapped);
+    };
+    assert(!capture(-50'000'000, 30'000'000));
+    const auto verify = [&](int64_t delta, int64_t delay) {
+        const auto pts = capture(delta, delay);
+        assert(pts && *pts == 24'000'000 + delta);
+        const auto sample = timeline.next(*pts / 1000, delta == 0);
+        assert(sample.presentationUs == delta / 1000);
+    };
+    verify(0, 24'000'000);
+    verify(17'000'000, 23'950'000);
+    verify(97'000'000, 2'000'000);
+    verify(128'000'000, 0);
+    verify(253'000'000, 8'000'000);
+    verify(1'253'000'000, 0);
+}
+
+void recordingReanchorsOnSourceAndTimeBaseChanges() {
+    evcam::RecordingClock recording(100'000'000);
+    assert(recording.advance(0, 500'000'000, 124'000'000) == 24'000'000);
+    assert(recording.advance(0, 600'000'000, 200'000'000) == 124'000'000);
+    // The new source is ahead in mosaic time but behind in recording time.
+    assert(recording.advance(1, 7'000'000'000, 210'000'000) == 134'000'000);
+    recording.forget(0);
+    assert(recording.advance(1, 7'033'000'000, 241'000'000) == 167'000'000);
+    recording.forget(1);
+    assert(recording.advance(1, 7'050'000'000, 310'000'000) == 210'000'000);
+    assert(recording.advance(1, 1, 350'000'000) == 250'000'000);
+
+    FrameClock restarted;
+    assert(restarted.latch(1, 350'000'000) == 350'000'000);
+    const auto jumped = restarted.latch(60'000'000'000, 390'000'000);
+    assert(jumped && recording.advance(1, 60'000'000'000, *jumped) == 290'000'000);
+    assert(recording.advance(1, 60'010'000'000, 1'000'000'000) == 900'000'000);
+}
+
 void preservesCaptureTimeThroughJitterAndGaps() {
     FrameClock camera;
     FrameHandoff<int> frames;
@@ -671,6 +717,8 @@ int main() {
     anyPrimedCameraCanContinueAlone();
     staggeredCamerasKeepOneMosaicPerCapturePeriod();
     rotationKeepsTheDequeuedSyncFrameOutOfTheCodecQueue();
+    recordingPreservesSensorIntervalsWhileMosaicDelayConverges();
+    recordingReanchorsOnSourceAndTimeBaseChanges();
     preservesCaptureTimeThroughJitterAndGaps();
     blockedEncoderNeverOwnsThePreviewLoop();
     codecBacklogDropsOnlyRecordingWorkAndReleasesOnProgress();

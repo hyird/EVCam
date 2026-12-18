@@ -2,6 +2,7 @@
 
 #include "renderer.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -14,10 +15,13 @@ namespace evcam {
 // first-frame Looper jitter cannot permanently skew cross-camera timestamps.
 class FrameClock {
 public:
+    static constexpr int64_t kMaxDriftNs = 500'000'000;
+
     std::optional<int64_t> latch(int64_t sensorNs, int64_t arrivalNs) {
         if (sensorNs == previousNs_) return std::nullopt;
         const int64_t candidate = arrivalNs - sensorNs;
-        if (previousNs_ < 0 || sensorNs < previousNs_ || candidate - offsetNs_ > kMaxDriftNs) {
+        if (previousNs_ < 0 || sensorNs < previousNs_ ||
+            candidate - offsetNs_ > kMaxDriftNs || offsetNs_ - candidate > kMaxDriftNs) {
             offsetNs_ = candidate;
         } else if (candidate < offsetNs_) {
             const int64_t step = (sensorNs - previousNs_) / 4;
@@ -28,8 +32,42 @@ public:
     }
 
 private:
-    static constexpr int64_t kMaxDriftNs = 500'000'000;
     int64_t previousNs_ = -1, offsetNs_ = 0;
+};
+
+// The mapped clock chooses a leader and anchors it to the recording session.
+// Its delivery-delay corrections must not shorten intervals within that stream.
+class RecordingClock {
+public:
+    explicit RecordingClock(int64_t startNs) : startNs_(startNs) {}
+
+    void forget(int slot) {
+        if (slot == leader_) leader_ = -1;
+    }
+
+    std::optional<int64_t> advance(int slot, int64_t sensorNs, int64_t mappedNs) {
+        if (mappedNs < startNs_) return std::nullopt;
+        const int64_t sensorDelta = sensorNs - sensorNs_;
+        const int64_t mappedDelta = mappedNs - mappedNs_;
+        if (slot == leader_ && sensorDelta > 0 &&
+            sensorDelta - mappedDelta <= FrameClock::kMaxDriftNs &&
+            mappedDelta - sensorDelta <= FrameClock::kMaxDriftNs) {
+            ptsNs_ += sensorDelta;
+        } else {
+            // A calibrated peer may still be behind the outgoing leader's PTS.
+            // Keep the observed transition gap rather than squeezing it to 1 us.
+            const int64_t elapsed = mappedNs - startNs_;
+            ptsNs_ = elapsed > ptsNs_ ? elapsed : ptsNs_ + mappedDelta;
+        }
+        leader_ = slot;
+        sensorNs_ = sensorNs;
+        mappedNs_ = mappedNs;
+        return ptsNs_;
+    }
+
+private:
+    int leader_ = -1;
+    int64_t startNs_, sensorNs_ = 0, mappedNs_ = 0, ptsNs_ = -1;
 };
 
 // Keep the first wake deadline fixed, but pair acquireLatestImageAsync with

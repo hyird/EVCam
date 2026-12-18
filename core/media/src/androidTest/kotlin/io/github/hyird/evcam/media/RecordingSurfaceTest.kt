@@ -161,13 +161,22 @@ class RecordingSurfaceTest {
                 send(0, color)
                 expectPreview(color)
                 captures += GlesNative.inputTimestamp(handle, 0)
-                // Don't overwrite a pending image: this case tests timestamp fidelity, not saturation.
+                // A successful swap doesn't imply output, especially during codec startup.
+                // Pace the single encoder at its backlog limit; allow the normal 250 ms
+                // probe for codecs that need more input. Never skip a sample assertion.
                 val deadline = SystemClock.elapsedRealtime() + 2_000
+                var probeAt = Long.MAX_VALUE
                 while (true) {
                     metrics.read(handle)
-                    if (metrics.recording().renderedFrames == captures.size.toLong()) break
-                    check(metrics.active && SystemClock.elapsedRealtime() < deadline) {
-                        "${metrics.recording()}: ${GlesNative.recordingError(handle)}"
+                    val stats = metrics.recording()
+                    val now = SystemClock.elapsedRealtime()
+                    if (stats.renderedFrames == captures.size.toLong()) {
+                        if (requested.dual || index == intervals.lastIndex ||
+                            stats.renderedFrames - stats.dequeuedSamples < 3 || now >= probeAt) break
+                        if (probeAt == Long.MAX_VALUE) probeAt = now + 250
+                    }
+                    check(metrics.active && stats.droppedFrames == 0L && now < deadline) {
+                        "$stats: ${GlesNative.recordingError(handle)}"
                     }
                     SystemClock.sleep(2)
                 }

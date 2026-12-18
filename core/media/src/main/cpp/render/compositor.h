@@ -79,7 +79,8 @@ private:
     // Render thread only.
     RenderCounters counters_;
     MosaicClock mosaic_;
-    int64_t startNs_ = 0, fpsFrames_ = 0;
+    RecordingClock recordingClock_{0};
+    int64_t fpsFrames_ = 0;
     Clock::time_point fpsStart_{};
     WarningGate slowTickWarning_;
     TimingWindow tickTiming_;
